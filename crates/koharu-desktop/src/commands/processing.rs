@@ -1,33 +1,38 @@
-//! The pipeline's runs on the open project.
+//! The pipeline's runs on the calling window's open project.
 
 use std::{collections::BTreeSet, sync::Arc};
 
 use koharu_pipeline::{Area, Event, Inpainter, PipelineConfig, RunId, Stage, Target};
-use tauri::State;
+use tauri::{State, Window};
+use tauri_runtime_cef::CefRuntime;
 
 use super::Result;
 use crate::app::App;
 
-/// Runs `stages` on `target`; each run's events go out as `pipeline`.
+/// Runs `stages` on `target` in the calling window's project; each run's
+/// events go out as `pipeline` to that window.
 #[tauri::command]
 #[specta::specta]
-pub fn run_pipeline(app: State<'_, Arc<App>>, target: Target, stages: Vec<Stage>) -> Result<RunId> {
-    Ok(app.process(target, stages.into_iter().collect(), None)?)
+pub fn run_pipeline(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    target: Target,
+    stages: Vec<Stage>,
+) -> Result<RunId> {
+    Ok(app.process(window.label(), target, stages.into_iter().collect(), None)?)
 }
 
-/// Fills the area the marquee, the lasso, and the magic wand marked with
-/// `model` after `prompt`, or the inpainter's own prompt when there's none, as
-/// Photoshop's Generative Fill does with the model its bar shows; `None` while
-/// no area is marked. The model is this run's only, in the settings' place.
+/// Fills the area marked on the calling window's canvas with `model`.
 #[tauri::command]
 #[specta::specta]
 pub async fn fill(
     app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
     prompt: Option<String>,
     model: Inpainter,
 ) -> Result<Option<RunId>> {
-    tracing::info!(prompted = prompt.is_some(), %model, "fill");
-    let Some((page, rect, pixels)) = app.screen.area().await.ok().flatten() else {
+    tracing::info!(prompted = prompt.is_some(), %model, window = window.label(), "fill");
+    let Some((page, rect, pixels)) = app.screen(window.label()).area().await.ok().flatten() else {
         return Ok(None);
     };
     let mut config = koharu_config::get::<PipelineConfig>()?;
@@ -39,22 +44,25 @@ pub async fn fill(
         layer: None,
     };
     Ok(Some(app.process(
+        window.label(),
         target,
         BTreeSet::from([Stage::Inpaint]),
         Some(config),
     )?))
 }
 
-/// Stops every run, running and queued; what they finished stays.
+/// Stops a single run when `run` is given, or every run on the calling window's
+/// open project when `None`; what they finished stays.
 #[tauri::command]
 #[specta::specta]
-pub fn stop_pipeline(app: State<'_, Arc<App>>) {
-    app.pipeline.stop();
+pub fn stop_pipeline(app: State<'_, Arc<App>>, window: Window<CefRuntime>, run: Option<RunId>) {
+    match run {
+        Some(id) => app.pipeline.stop_run(id),
+        None => app.stop_window_runs(window.label()),
+    }
 }
 
-/// Unloads every model the pipeline loaded once the GPU's current call ends,
-/// freeing its memory as Photoshop's Edit → Purge frees memory; each loads
-/// again when a stage next needs it.
+/// Unloads every model the pipeline loaded once the GPU's current call ends.
 #[tauri::command]
 #[specta::specta]
 pub fn unload(app: State<'_, Arc<App>>) {
@@ -62,9 +70,9 @@ pub fn unload(app: State<'_, Arc<App>>) {
     app.pipeline.unload();
 }
 
-/// What every run told so far, for an interface that loaded late.
+/// What the calling window's runs told so far, for an interface that loaded late.
 #[tauri::command]
 #[specta::specta]
-pub fn get_pipeline_events(app: State<'_, Arc<App>>) -> Vec<Event> {
-    app.pipeline.told()
+pub fn get_pipeline_events(app: State<'_, Arc<App>>, window: Window<CefRuntime>) -> Vec<Event> {
+    app.pipeline_events_for(window.label())
 }

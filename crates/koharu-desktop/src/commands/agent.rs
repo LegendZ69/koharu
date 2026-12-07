@@ -13,7 +13,8 @@ use koharu_llm::{Context, Size};
 use rig_agent::tool::ToolSet;
 use serde::Serialize;
 use specta::Type;
-use tauri::{State, ipc::Channel};
+use tauri::{State, Window, ipc::Channel};
+use tauri_runtime_cef::CefRuntime;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument as _;
 
@@ -50,6 +51,7 @@ pub enum AgentEvent {
 #[specta::specta]
 pub async fn run_agent(
     app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
     prompt: String,
     on_event: Channel<AgentEvent>,
 ) -> Result<u64> {
@@ -58,16 +60,19 @@ pub async fn run_agent(
         .model
         .clone()
         .context("no agent model is set in the preferences")?;
-    let span = tracing::info_span!("agent run", sentry.op = "agent.run", model,);
+    let label = window.label().to_owned();
+    let span = tracing::info_span!("agent run", sentry.op = "agent.run", model, window = label);
     let id = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut project = app.project.lock();
+    let ws = app.workspace(&label);
+    let mut project = ws.project.lock();
     let project = project.as_mut().context("no project is open")?;
     let running = Arc::clone(&app);
+    let run_label = label.clone();
     let task = tokio::spawn(
         async move {
             let events = on_event.clone();
             let result = async {
-                let conversation = conversation(&running, &model).await?;
+                let conversation = conversation(&running, &run_label, &model).await?;
                 let mut agent = conversation.lock().await;
                 agent.set_config(config);
                 anyhow::Ok(
@@ -85,7 +90,8 @@ pub async fn run_agent(
                     error: format!("{error:#}"),
                 },
             });
-            if let Some(project) = running.project.lock().as_mut()
+            let ws = running.workspace(&run_label);
+            if let Some(project) = ws.project.lock().as_mut()
                 && project.run.as_ref().is_some_and(|(going, _)| *going == id)
             {
                 // The task is past its last await, so its own abort is moot.
@@ -101,8 +107,9 @@ pub async fn run_agent(
 
 #[tauri::command]
 #[specta::specta]
-pub fn stop_agent(app: State<'_, Arc<App>>, run: u64) {
-    if let Some(project) = app.project.lock().as_mut()
+pub fn stop_agent(app: State<'_, Arc<App>>, window: Window<CefRuntime>, run: u64) {
+    let ws = app.workspace(window.label());
+    if let Some(project) = ws.project.lock().as_mut()
         && project.run.as_ref().is_some_and(|(going, _)| *going == run)
     {
         project.run = None;
@@ -113,8 +120,9 @@ pub fn stop_agent(app: State<'_, Arc<App>>, run: u64) {
 /// does: the run going stops, and the next run begins a new conversation.
 #[tauri::command]
 #[specta::specta]
-pub fn reset_agent(app: State<'_, Arc<App>>) {
-    if let Some(project) = app.project.lock().as_mut() {
+pub fn reset_agent(app: State<'_, Arc<App>>, window: Window<CefRuntime>) {
+    let ws = app.workspace(window.label());
+    if let Some(project) = ws.project.lock().as_mut() {
         project.run = None;
         project.conversation = None;
     }
@@ -122,9 +130,14 @@ pub fn reset_agent(app: State<'_, Arc<App>>) {
 
 /// The open project's conversation with the agent on `model`, made on its
 /// first run.
-async fn conversation(app: &App, model: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<Agent>>> {
+async fn conversation(
+    app: &App,
+    label: &str,
+    model: &str,
+) -> anyhow::Result<Arc<tokio::sync::Mutex<Agent>>> {
+    let ws = app.workspace(label);
     let (session, tools) = {
-        let project = app.project.lock();
+        let project = ws.project.lock();
         let project = project.as_ref().context("no project is open")?;
         if let Some((made, conversation)) = &project.conversation
             && made == model
@@ -142,7 +155,7 @@ async fn conversation(app: &App, model: &str) -> anyhow::Result<Arc<tokio::sync:
     )));
     // Kept only while its project is still the open one: one made during a
     // close goes with the run that made it.
-    if let Some(project) = app.project.lock().as_mut()
+    if let Some(project) = ws.project.lock().as_mut()
         && Arc::ptr_eq(&project.session, &session)
     {
         project.conversation = Some((model.to_owned(), Arc::clone(&conversation)));

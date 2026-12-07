@@ -64,9 +64,7 @@ pub async fn save_preferences(
         app.pipeline.set_config(saved.pipeline.clone());
         // The preferences are saved by now, so a page that fails to redraw
         // with them doesn't fail the save.
-        if let Err(error) = app.refresh() {
-            tracing::error!("failed to show the project: {error:#}");
-        }
+        app.refresh_all();
         Ok(saved)
     })
     .await??)

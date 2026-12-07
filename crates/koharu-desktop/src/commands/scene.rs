@@ -5,34 +5,46 @@
 use std::sync::Arc;
 
 use koharu_scene::{Answer, Change, Edit, Query};
-use tauri::State;
+use tauri::{State, Window};
+use tauri_runtime_cef::CefRuntime;
 
 use super::Result;
 use crate::app::App;
 
 #[tauri::command]
 #[specta::specta]
-pub async fn query(app: State<'_, Arc<App>>, query: Query) -> Result<Answer> {
+pub async fn query(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    query: Query,
+) -> Result<Answer> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        Ok(app.session()?.lock().query(query)?)
+        Ok(app.session(&label)?.lock().query(query)?)
     })
     .await??)
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn edit(app: State<'_, Arc<App>>, edit: Edit) -> Result<Change> {
+pub async fn edit(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    edit: Edit,
+) -> Result<Change> {
     let app = Arc::clone(&app);
-    Ok(tokio::task::spawn_blocking(move || app.edit(edit)).await??)
+    let label = window.label().to_owned();
+    Ok(tokio::task::spawn_blocking(move || app.edit(&label, edit)).await??)
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn undo(app: State<'_, Arc<App>>) -> Result<()> {
+pub async fn undo(app: State<'_, Arc<App>>, window: Window<CefRuntime>) -> Result<()> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        app.session()?.lock().undo()?;
+        app.session(&label)?.lock().undo()?;
         Ok(())
     })
     .await??)
@@ -40,10 +52,11 @@ pub async fn undo(app: State<'_, Arc<App>>) -> Result<()> {
 
 #[tauri::command]
 #[specta::specta]
-pub async fn redo(app: State<'_, Arc<App>>) -> Result<()> {
+pub async fn redo(app: State<'_, Arc<App>>, window: Window<CefRuntime>) -> Result<()> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        app.session()?.lock().redo()?;
+        app.session(&label)?.lock().redo()?;
         Ok(())
     })
     .await??)
@@ -53,10 +66,15 @@ pub async fn redo(app: State<'_, Arc<App>>) -> Result<()> {
 /// Photoshop's History panel does; 0 is the project as it opened.
 #[tauri::command]
 #[specta::specta]
-pub async fn go_to(app: State<'_, Arc<App>>, step: usize) -> Result<()> {
+pub async fn go_to(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    step: usize,
+) -> Result<()> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        app.session()?.lock().go_to(step)?;
+        app.session(&label)?.lock().go_to(step)?;
         Ok(())
     })
     .await??)

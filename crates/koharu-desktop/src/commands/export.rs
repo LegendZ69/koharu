@@ -163,7 +163,9 @@ pub async fn export(
     pages: Option<Vec<PageId>>,
     format: ExportFormat,
 ) -> Result<()> {
+    let label = window.label().to_owned();
     let name = app
+        .workspace(&label)
         .project
         .lock()
         .as_ref()
@@ -189,10 +191,10 @@ pub async fn export(
         return Ok(());
     };
     // What's being typed is exported too.
-    app.screen.finish_typing(Arc::clone(&app)).await;
+    app.screen(&label).finish_typing(Arc::clone(&app)).await;
     let app = Arc::clone(&app);
     tokio::task::spawn_blocking(move || {
-        let session = app.session()?;
+        let session = app.session(&label)?;
         write(
             &session,
             &app.renderer,

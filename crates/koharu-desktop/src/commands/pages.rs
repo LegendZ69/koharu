@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, ensure};
 use koharu_scene::PageId;
-use tauri::State;
+use tauri::{State, Window};
+use tauri_runtime_cef::CefRuntime;
 
 use super::{Bytes, Result};
 use crate::{
@@ -24,10 +25,15 @@ const WEBP_WIDEST: u32 = 16_383;
 /// edges are jagged drawn at that size.
 #[tauri::command]
 #[specta::specta]
-pub async fn get_page_thumbnail(app: State<'_, Arc<App>>, page: PageId) -> Result<Bytes> {
+pub async fn get_page_thumbnail(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    page: PageId,
+) -> Result<Bytes> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     Ok(tokio::task::spawn_blocking(move || {
-        let session = app.session()?;
+        let session = app.session(&label)?;
         let frame = app.renderer.passing().render(&session.lock(), page)?;
         let area = frame.area();
         ensure!(!area.is_zero_area(), "the page is empty");
@@ -54,8 +60,12 @@ pub async fn get_page_thumbnail(app: State<'_, Arc<App>>, page: PageId) -> Resul
 /// The page the canvas shows.
 #[tauri::command]
 #[specta::specta]
-pub fn get_shown_page(app: State<'_, Arc<App>>) -> Option<PageId> {
-    app.project.lock().as_ref().and_then(|project| project.page)
+pub fn get_shown_page(app: State<'_, Arc<App>>, window: Window<CefRuntime>) -> Option<PageId> {
+    app.workspace(window.label())
+        .project
+        .lock()
+        .as_ref()
+        .and_then(|project| project.page)
 }
 
 /// Shows `page` on the canvas, with `facing` beside it in a two-page spread.
@@ -63,18 +73,22 @@ pub fn get_shown_page(app: State<'_, Arc<App>>) -> Option<PageId> {
 #[specta::specta]
 pub async fn show(
     app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
     page: PageId,
     facing: Option<FacingPage>,
 ) -> Result<()> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
+    let screen = app.screen(&label);
     // The interface's frame with a new layout waits for the page.
-    let showing = app.screen.showing();
+    let showing = screen.showing();
     // Typing on the page shown commits before the page changes.
-    app.screen.finish_typing(Arc::clone(&app)).await;
+    screen.finish_typing(Arc::clone(&app)).await;
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _showing = showing;
+        let ws = app.workspace(&label);
         let alone = {
-            let mut project = app.project.lock();
+            let mut project = ws.project.lock();
             let project = project.as_mut().context("no project is open")?;
             let pages = project.session.lock().project();
             pages.page(page)?;
@@ -88,12 +102,12 @@ pub async fn show(
             project.facing = facing;
             alone
         };
-        app.emit(events::PAGE, Some(page));
+        app.emit_to(&label, events::PAGE, Some(page));
         if alone {
-            app.screen.show_alone();
+            screen.show_alone();
             Ok(())
         } else {
-            app.refresh()
+            app.refresh(&label)
         }
     })
     .await??)

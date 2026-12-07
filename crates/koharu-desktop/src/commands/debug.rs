@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager as _, State};
+use tauri::{AppHandle, Manager as _, State, Window};
 use tauri_runtime_cef::CefRuntime;
 
 use crate::{
@@ -17,13 +17,15 @@ use crate::{
 pub fn debug_pointer(
     handle: AppHandle<CefRuntime>,
     app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
     pointer: Pointer,
     ctrl: bool,
     alt: bool,
     shift: bool,
 ) -> Result<(), String> {
     let app = Arc::clone(&app);
+    let label = window.label().to_owned();
     handle
-        .run_on_main_thread(move || screen::feed(&app, pointer, ctrl, alt, shift))
+        .run_on_main_thread(move || screen::feed(&app, &label, pointer, ctrl, alt, shift))
         .map_err(|error| error.to_string())
 }

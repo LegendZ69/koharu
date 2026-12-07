@@ -1,26 +1,34 @@
-//! The app's state: the projects folder, the open project and what runs on
-//! it, the renderer and the pipeline, and the window. The open project's
-//! session tells every change, whichever writer made it, and the app shows
-//! and tells each.
+//! The app's state: the projects folder, each open window's workspace (its
+//! own project, canvas, undo history, and agent), the shared renderer, and the
+//! shared pipeline. Each project may be open in at most one window at a time;
+//! opening it from another window focuses the window that holds it.
 
 use std::{
-    collections::BTreeSet,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result};
 use futures::StreamExt as _;
 use koharu_agent::{Agent, McpServer, Tools};
 use koharu_canvas::{Canvas, Effect, Facing, Side, Snapshot};
-use koharu_pipeline::{Area, Pipeline, PipelineConfig, Request, RunId, Stage, Target};
-use koharu_renderer::Renderer;
+use koharu_pipeline::{
+    Area, Event as PipelineEvent, Pipeline, PipelineConfig, Request, RunId, Stage, Target,
+};
+use koharu_renderer::{Gpu, Renderer};
 use koharu_scene::{Change, EXTENSION, Edit, PageId, Session};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _};
 use tauri_runtime_cef::CefRuntime;
-use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::sync::{
+    broadcast::{Receiver, error::RecvError},
+    oneshot,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
@@ -30,17 +38,43 @@ use crate::{
     screen::{self, Screen},
 };
 
+/// One editor window's independent workspace: its native screen and open project.
+pub struct Workspace {
+    pub label: String,
+    pub screen: Screen,
+    pub project: Mutex<Option<Project>>,
+}
+
+impl Workspace {
+    fn new(label: impl Into<String>) -> Self {
+        let label = label.into();
+        Self {
+            screen: Screen::new(label.clone()),
+            label,
+            project: Mutex::new(None),
+        }
+    }
+}
+
 pub struct App {
     pub library: Library,
     pub renderer: Renderer,
     pub pipeline: Pipeline,
-    pub screen: Screen,
-    pub project: Mutex<Option<Project>>,
+    workspaces: Mutex<HashMap<String, Arc<Workspace>>>,
+    /// Label of the most recently focused editor window.
+    focused: Mutex<String>,
+    /// Counter for secondary window labels (`workspace-1`, `workspace-2`, ...).
+    next_window: AtomicU64,
+    /// Which window started each pipeline run, so pipeline events stay scoped
+    /// to the window that owns that run.
+    run_owners: Mutex<HashMap<RunId, String>>,
     /// Held while it opens what the system asked, one request at a time.
     opening: Mutex<()>,
-    /// Set once the window's app starts, before anything is told.
+    /// Set once the app starts, before anything is told.
     handle: OnceLock<AppHandle<CefRuntime>>,
-    /// Set once it listens; serves the open project.
+    /// Shared GPU handle and whether CEF uses shared textures, for new windows.
+    graphics: OnceLock<(Arc<Gpu>, bool)>,
+    /// Set once it listens; serves the focused window's open project.
     mcp: OnceLock<McpServer>,
     /// Kept from first use, as X11 serves copied text from the handle that
     /// copied it, and that text goes with the handle unless a clipboard
@@ -56,11 +90,11 @@ pub struct FacingPage {
     pub side: Side,
 }
 
-/// What the canvas shows of the open project: its session, its page, and
+/// What the canvas shows of an open project: its session, its page, and
 /// the page facing that one in a spread.
 type Shown = (Arc<Mutex<Session>>, Option<PageId>, Option<FacingPage>);
 
-/// The open project, and what runs on it, which go when it closes.
+/// The open project in a window, and what runs on it, which go when it closes.
 pub struct Project {
     pub name: String,
     pub session: Arc<Mutex<Session>>,
@@ -80,17 +114,62 @@ pub struct Project {
 
 impl App {
     pub fn new(library: Library, renderer: Renderer, pipeline: Pipeline) -> Self {
+        let mut workspaces = HashMap::new();
+        workspaces.insert(
+            screen::MAIN.to_owned(),
+            Arc::new(Workspace::new(screen::MAIN)),
+        );
         Self {
             library,
             renderer,
-            screen: Screen::default(),
             pipeline,
-            project: Mutex::new(None),
+            workspaces: Mutex::new(workspaces),
+            focused: Mutex::new(screen::MAIN.to_owned()),
+            next_window: AtomicU64::new(1),
+            run_owners: Mutex::new(HashMap::new()),
             opening: Mutex::new(()),
             handle: OnceLock::new(),
+            graphics: OnceLock::new(),
             mcp: OnceLock::new(),
             clipboard: Mutex::new(None),
         }
+    }
+
+    pub fn set_graphics(&self, gpu: Arc<Gpu>, shared: bool) {
+        let _ = self.graphics.set((gpu, shared));
+    }
+
+    /// Returns the workspace for `label`, inserting a detached one if none
+    /// exists yet (e.g., before a window opens or in tests).
+    pub fn workspace(&self, label: &str) -> Arc<Workspace> {
+        let mut workspaces = self.workspaces.lock();
+        Arc::clone(
+            workspaces
+                .entry(label.to_owned())
+                .or_insert_with(|| Arc::new(Workspace::new(label))),
+        )
+    }
+
+    /// Screen for window `label`.
+    pub fn screen(&self, label: &str) -> Screen {
+        self.workspace(label).screen.clone()
+    }
+
+    /// The most recently focused live editor window label, if any.
+    pub fn active_label(&self) -> String {
+        let workspaces = self.workspaces.lock();
+        let focused = self.focused.lock().clone();
+        if workspaces.contains_key(&focused) {
+            return focused;
+        }
+        if workspaces.contains_key(screen::MAIN) {
+            return screen::MAIN.to_owned();
+        }
+        workspaces
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| screen::MAIN.to_owned())
     }
 
     /// Uses the clipboard, made on first use.
@@ -106,14 +185,17 @@ impl App {
         f(clipboard)
     }
 
-    /// Lets the clipboard go as Koharu quits, as X11 then hands its copied
-    /// text to a clipboard manager. The app itself is never dropped: it
-    /// holds the window's app, which holds it.
+    /// Lets the clipboard go as Koharu quits.
     pub fn let_go_of_clipboard(&self) {
         self.clipboard.lock().take();
     }
 
-    /// Starts telling the interface every run's events and every download,
+    /// Captures a screenshot of the currently focused window for Sentry.
+    pub fn screenshot(&self) -> Option<Vec<u8>> {
+        self.screen(&self.active_label()).screenshot()
+    }
+
+    /// Starts forwarding pipeline events (per-window) and downloads (global),
     /// and serving MCP.
     pub fn start(self: &Arc<Self>, handle: AppHandle<CefRuntime>) {
         let _ = self.handle.set(handle);
@@ -122,7 +204,13 @@ impl App {
         tauri::async_runtime::spawn(async move {
             loop {
                 match runs.recv().await {
-                    Ok(event) => app.emit(events::PIPELINE, event),
+                    Ok(event) => {
+                        let owner = app.run_owners.lock().get(&event_run(&event)).cloned();
+                        match owner {
+                            Some(label) => app.emit_to(&label, events::PIPELINE, event),
+                            None => app.emit(events::PIPELINE, event),
+                        }
+                    }
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
                 }
@@ -137,13 +225,10 @@ impl App {
         });
         let app = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            // The `serve` example's port, fixed so a client's configuration
-            // stays valid from one launch to the next.
             match McpServer::start(7878, agent::toolset()).await {
                 Ok(server) => {
-                    let server = app.mcp.get_or_init(|| server);
-                    let project = app.project.lock();
-                    server.open(project.as_ref().map(|project| app.tools(project)));
+                    let _ = app.mcp.set(server);
+                    app.sync_mcp();
                 }
                 Err(error) => {
                     tracing::warn!("couldn't serve MCP on port 7878: {error:#}");
@@ -152,19 +237,157 @@ impl App {
         });
     }
 
-    /// Tells the interface `payload`, once it can be told.
+    fn sync_mcp(&self) {
+        let Some(server) = self.mcp.get() else {
+            return;
+        };
+        let ws = self.workspace(&self.active_label());
+        let project = ws.project.lock();
+        server.open(project.as_ref().map(|project| self.tools(project)));
+    }
+
+    /// Called when window `label` gains focus.
+    pub fn window_focused(&self, label: &str) {
+        *self.focused.lock() = label.to_owned();
+        self.sync_mcp();
+    }
+
+    /// Called when window `label` is destroyed.
+    pub fn window_closed(&self, label: &str) {
+        self.close(label);
+        self.workspaces.lock().remove(label);
+        self.run_owners.lock().retain(|_, owner| owner != label);
+        self.sync_mcp();
+    }
+
+    /// Tells every window's interface `payload`.
     pub fn emit<T: Serialize + Clone>(&self, event: Event<T>, payload: T) {
         if let Some(handle) = self.handle.get() {
             event.tell(handle, payload);
         }
     }
 
-    /// Opens `files`, which the system asked Koharu to open with a
-    /// double-click or Open With: the last project file where it is, unless
-    /// it's open, as Photoshop opens a document; the rest into the open
-    /// project, or the one named after the first. One request at a time, so
-    /// pages asked for together go into one project. A failure is only
-    /// logged: no command asked.
+    /// Tells only window `label`'s interface `payload`.
+    pub fn emit_to<T: Serialize + Clone>(&self, label: &str, event: Event<T>, payload: T) {
+        if let Some(handle) = self.handle.get() {
+            event.tell_window(handle, label, payload);
+        }
+    }
+
+    /// Window label that currently has managed project `name` open, if any.
+    pub fn find_project_window(&self, name: &str) -> Option<String> {
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces.into_iter().find_map(|ws| {
+            ws.project
+                .lock()
+                .as_ref()
+                .is_some_and(|project| project.name == name)
+                .then_some(ws.label.clone())
+        })
+    }
+
+    /// Window label that currently has project file `path` open, if any.
+    pub fn find_project_path_window(&self, path: &Path) -> Option<String> {
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces.into_iter().find_map(|ws| {
+            ws.project
+                .lock()
+                .as_ref()
+                .is_some_and(|project| project.session.lock().path() == path)
+                .then_some(ws.label.clone())
+        })
+    }
+
+    /// Whether any window currently holds managed project `name`.
+    pub fn is_project_open(&self, name: &str) -> bool {
+        self.find_project_window(name).is_some()
+    }
+
+    /// Brings window `label` forward and focuses it.
+    pub fn focus_window(&self, label: &str) {
+        if let Some(window) = self
+            .handle
+            .get()
+            .and_then(|handle| handle.get_window(label))
+        {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+
+    /// Brings the most recently focused editor window forward.
+    pub fn bring_forward(&self) {
+        self.focus_window(&self.active_label());
+    }
+
+    /// Opens a brand-new editor window, optionally opening managed `project`
+    /// inside it. If `project` is already open in another window, focuses that
+    /// window instead.
+    pub async fn new_window(self: &Arc<Self>, project: Option<String>) -> Result<String> {
+        if let Some(ref name) = project
+            && let Some(owner) = self.find_project_window(name)
+        {
+            self.focus_window(&owner);
+            return Ok(owner);
+        }
+        let handle = self
+            .handle
+            .get()
+            .context("the app handle is not ready")?
+            .clone();
+        let (gpu, shared) = self
+            .graphics
+            .get()
+            .context("graphics state is not initialized")?
+            .clone();
+        let session = match project.clone() {
+            Some(name) => {
+                let app = Arc::clone(self);
+                Some((
+                    name.clone(),
+                    tokio::task::spawn_blocking(move || app.library.open(&name)).await??,
+                ))
+            }
+            None => None,
+        };
+        let label = format!(
+            "workspace-{}",
+            self.next_window.fetch_add(1, Ordering::Relaxed)
+        );
+        let ws = Arc::new(Workspace::new(label.clone()));
+        self.workspaces
+            .lock()
+            .insert(label.clone(), Arc::clone(&ws));
+        let screen = ws.screen.clone();
+        let open_handle = handle.clone();
+        let (done, finished) = oneshot::channel();
+        handle
+            .run_on_main_thread(move || {
+                let _ = done.send(screen::open(&open_handle, &screen, gpu, shared));
+            })
+            .map_err(anyhow::Error::from)?;
+        match finished.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.workspaces.lock().remove(&label);
+                return Err(error);
+            }
+            Err(_) => {
+                self.workspaces.lock().remove(&label);
+                anyhow::bail!("the main thread exited before creating window {label}");
+            }
+        }
+        if let Some((name, session)) = session {
+            let app = Arc::clone(self);
+            let target = label.clone();
+            tokio::task::spawn_blocking(move || app.open(&target, name, session)).await??;
+        }
+        Ok(label)
+    }
+
+    /// Opens `files` from OS double-click / Open With in the active window (or
+    /// focuses the window that already holds the `.khr` project).
     pub fn opened(self: &Arc<Self>, files: impl IntoIterator<Item = PathBuf>) {
         let (projects, pages): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
             file.extension()
@@ -180,22 +403,28 @@ impl App {
                     .into_owned()
             };
             let open = || -> Result<()> {
-                if let Some(path) = projects.last()
-                    && !app
-                        .project
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|project| project.session.lock().path() == path)
-                {
-                    app.open(stem(path), app.library.load(path)?)?;
+                let mut target = app.active_label();
+                if let Some(path) = projects.last() {
+                    if let Some(owner) = app.find_project_path_window(path) {
+                        app.focus_window(&owner);
+                        target = owner;
+                    } else {
+                        app.open(&target, stem(path), app.library.load(path)?)?;
+                    }
                 }
                 if let Some(first) = pages.first() {
-                    if app.project.lock().is_none() {
+                    let ws = app.workspace(&target);
+                    if ws.project.lock().is_none() {
                         let name = stem(first);
-                        let session = app.library.open_or_create(&name)?;
-                        app.open(name, session)?;
+                        if let Some(owner) = app.find_project_window(&name) {
+                            app.focus_window(&owner);
+                            target = owner;
+                        } else {
+                            let session = app.library.open_or_create(&name)?;
+                            app.open(&target, name, session)?;
+                        }
                     }
-                    import::from_paths(&app, pages)?;
+                    import::from_paths(&app, &target, pages)?;
                 }
                 Ok(())
             };
@@ -205,32 +434,32 @@ impl App {
         });
     }
 
-    /// Brings the window forward, for Koharu launched again while it runs.
-    pub fn bring_forward(&self) {
-        if let Some(window) = self
-            .handle
-            .get()
-            .and_then(|handle| handle.get_window(screen::MAIN))
-        {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
+    /// Opens managed project `name` in window `label`, or focuses whichever
+    /// other window already holds it.
+    pub fn open_managed(self: &Arc<Self>, label: &str, name: String) -> Result<()> {
+        if let Some(owner) = self.find_project_window(&name) {
+            self.focus_window(&owner);
+            return Ok(());
         }
+        let session = self.library.open(&name)?;
+        self.open(label, name, session)
     }
 
-    /// Opens `session` in place of the open project, at its first page.
-    pub fn open(self: &Arc<Self>, name: String, session: Session) -> Result<()> {
-        self.close();
+    /// Opens `session` in window `label` in place of its open project, at its
+    /// first page.
+    pub fn open(self: &Arc<Self>, label: &str, name: String, session: Session) -> Result<()> {
+        self.close(label);
+        let ws = self.workspace(label);
         let page = session.project().pages().next().map(|page| page.id);
-        let relay = self.relay(session.subscribe());
+        let relay = self.relay(label.to_owned(), session.subscribe());
         let session = Arc::new(Mutex::new(session));
-        self.screen.set_canvas(Some(Canvas::new(
+        ws.screen.set_canvas(Some(Canvas::new(
             Arc::clone(&session),
             self.renderer.clone(),
         )));
         {
-            let mut project = self.project.lock();
-            let opened = project.insert(Project {
+            let mut project = ws.project.lock();
+            *project = Some(Project {
                 name: name.clone(),
                 session,
                 page,
@@ -240,37 +469,39 @@ impl App {
                 loading: None,
                 _relay: relay,
             });
-            if let Some(server) = self.mcp.get() {
-                server.open(Some(self.tools(opened)));
-            }
         }
-        self.emit(events::PROJECT, Some(name));
-        self.emit(events::PAGE, page);
-        self.refresh()
+        self.sync_mcp();
+        self.emit_to(label, events::PROJECT, Some(name));
+        self.emit_to(label, events::PAGE, page);
+        self.refresh(label)
     }
 
-    /// Closes the open project, if one is, and stops what runs on it, so
-    /// nothing writes to a closed session.
-    pub fn close(&self) {
-        let project = {
-            let mut project = self.project.lock();
-            if let Some(server) = self.mcp.get() {
-                server.open(None);
-            }
-            project.take()
+    /// Closes window `label`'s open project, stopping only that project's runs
+    /// so other windows' jobs continue uninterrupted.
+    pub fn close(&self, label: &str) {
+        let ws = {
+            let workspaces = self.workspaces.lock();
+            workspaces.get(label).cloned()
         };
-        self.pipeline.stop();
-        self.screen.set_canvas(None);
+        let Some(ws) = ws else {
+            return;
+        };
+        let project = ws.project.lock().take();
+        ws.screen.set_canvas(None);
         if let Some(project) = project {
-            self.pipeline.close(project.session.lock().id());
-            self.emit(events::PROJECT, None);
-            self.emit(events::PAGE, None);
+            let project_id = project.session.lock().id();
+            self.pipeline.stop_project(project_id);
+            self.pipeline.close(project_id);
+            self.emit_to(label, events::PROJECT, None);
+            self.emit_to(label, events::PAGE, None);
         }
+        self.sync_mcp();
     }
 
-    /// The open project's session.
-    pub fn session(&self) -> Result<Arc<Mutex<Session>>> {
-        self.project
+    /// Window `label`'s open project session.
+    pub fn session(&self, label: &str) -> Result<Arc<Mutex<Session>>> {
+        self.workspace(label)
+            .project
             .lock()
             .as_ref()
             .map(|project| Arc::clone(&project.session))
@@ -286,37 +517,70 @@ impl App {
         )
     }
 
-    /// Runs `stages` on `target` in the open project, with `config` in the
-    /// pipeline's settings' place when given. The pipeline traces the run
-    /// under whatever asked for it.
+    /// Runs `stages` on `target` in window `label`'s open project.
     pub fn process(
         &self,
+        label: &str,
         target: Target,
         stages: BTreeSet<Stage>,
         config: Option<PipelineConfig>,
     ) -> Result<RunId> {
-        Ok(self.pipeline.run(
-            self.session()?,
+        let session = self.session(label)?;
+        // Hold `run_owners` across `pipeline.run` so `Event::Queued` is always
+        // routed to `label` before the broadcast relay inspects the map.
+        let mut owners = self.run_owners.lock();
+        let id = self.pipeline.run(
+            session,
             Request {
                 target,
                 stages,
                 config,
             },
-        )?)
+        )?;
+        owners.insert(id, label.to_owned());
+        Ok(id)
     }
 
-    /// Runs `edit` on the open project as one undo step.
-    pub fn edit(&self, edit: Edit) -> Result<Change> {
-        tracing::info!(label = %edit.label, ops = edit.ops.len(), "edit");
-        Ok(self.session()?.lock().apply(edit)?)
+    /// Stops all runs of window `label`'s open project (or all runs if none is open).
+    pub fn stop_window_runs(&self, label: &str) {
+        let project_id = self
+            .workspace(label)
+            .project
+            .lock()
+            .as_ref()
+            .map(|project| project.session.lock().id());
+        match project_id {
+            Some(id) => self.pipeline.stop_project(id),
+            None => self.pipeline.stop(),
+        }
     }
 
-    /// Tells the interface `session`'s changes, and shows them on the canvas
-    /// one redraw at a time: a burst, and what comes during a redraw, shows
-    /// once. The shown page settles before the interface hears of a change,
-    /// as it reads the shown page again for one: a page the change removed
-    /// would otherwise be the one it asks for.
-    fn relay(self: &Arc<Self>, mut changes: Receiver<Change>) -> AbortOnDropHandle<()> {
+    /// Pipeline events belonging to runs owned by window `label` (plus any
+    /// external/MCP runs with no window owner).
+    pub fn pipeline_events_for(&self, label: &str) -> Vec<PipelineEvent> {
+        let owners = self.run_owners.lock();
+        self.pipeline
+            .told()
+            .into_iter()
+            .filter(|event| {
+                owners
+                    .get(&event_run(event))
+                    .is_none_or(|owner| owner == label)
+            })
+            .collect()
+    }
+
+    /// Runs `edit` on window `label`'s open project as one undo step.
+    pub fn edit(&self, label: &str, edit: Edit) -> Result<Change> {
+        tracing::info!(label = %edit.label, ops = edit.ops.len(), window = label, "edit");
+        Ok(self.session(label)?.lock().apply(edit)?)
+    }
+
+    fn relay(
+        self: &Arc<Self>,
+        label: String,
+        mut changes: Receiver<Change>,
+    ) -> AbortOnDropHandle<()> {
         let app = Arc::clone(self);
         AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
@@ -333,42 +597,51 @@ impl App {
                     told.push(change);
                 }
                 let showing = Arc::clone(&app);
+                let target = label.clone();
                 let shown = tokio::task::spawn_blocking(move || {
-                    let shown = showing.settle();
-                    // The interface missed changes: it reads the project again.
+                    let shown = showing.settle(&target);
                     if lagged {
                         let name = showing
+                            .workspace(&target)
                             .project
                             .lock()
                             .as_ref()
                             .map(|open| open.name.clone());
-                        showing.emit(events::PROJECT, name);
+                        showing.emit_to(&target, events::PROJECT, name);
                     }
                     for change in told {
-                        showing.emit(events::CHANGE, change);
+                        showing.emit_to(&target, events::CHANGE, change);
                     }
-                    shown.map_or(Ok(()), |shown| showing.show(shown))
+                    shown.map_or(Ok(()), |shown| showing.show(&target, shown))
                 })
                 .await;
                 if let Err(error) = shown.map_err(anyhow::Error::from).and_then(|result| result) {
-                    tracing::error!("failed to show the project: {error:#}");
+                    tracing::error!("failed to show the project in {label}: {error:#}");
                 }
             }
         }))
     }
 
-    /// Shows the open project's page as it is now. A page that went away
-    /// gives its place to the first.
-    pub fn refresh(self: &Arc<Self>) -> Result<()> {
-        self.settle().map_or(Ok(()), |shown| self.show(shown))
+    /// Shows window `label`'s open project page as it is now.
+    pub fn refresh(self: &Arc<Self>, label: &str) -> Result<()> {
+        self.settle(label)
+            .map_or(Ok(()), |shown| self.show(label, shown))
     }
 
-    /// The open project's session and the page it shows, which moves to the
-    /// first when it went away, telling the interface so; a facing page
-    /// that went away leaves the page on its own.
-    fn settle(&self) -> Option<Shown> {
+    /// Refreshes every open window (e.g., after renderer preferences change).
+    pub fn refresh_all(self: &Arc<Self>) {
+        let labels: Vec<String> = self.workspaces.lock().keys().cloned().collect();
+        for label in labels {
+            if let Err(error) = self.refresh(&label) {
+                tracing::error!("failed to show the project in {label}: {error:#}");
+            }
+        }
+    }
+
+    fn settle(&self, label: &str) -> Option<Shown> {
+        let ws = self.workspace(label);
         let (session, page, facing, moved) = {
-            let mut project = self.project.lock();
+            let mut project = ws.project.lock();
             let project = project.as_mut()?;
             let pages = project.session.lock().project();
             let moved = project.page.is_none_or(|page| pages.page(page).is_err());
@@ -390,14 +663,13 @@ impl App {
             )
         };
         if moved {
-            self.emit(events::PAGE, page);
+            self.emit_to(label, events::PAGE, page);
         }
         Some((session, page, facing))
     }
 
-    /// Shows `page` of `session` on the canvas, with the page facing it, or
-    /// an empty canvas when the project has no page.
-    fn show(&self, (session, page, facing): Shown) -> Result<()> {
+    fn show(&self, label: &str, (session, page, facing): Shown) -> Result<()> {
+        let screen = self.screen(label);
         match page {
             Some(page) => {
                 let facing = facing
@@ -408,66 +680,56 @@ impl App {
                         })
                     })
                     .transpose()?;
-                self.screen.show(self.render(&session, page)?, facing);
+                screen.show(self.render(&session, page)?, facing);
             }
-            None => self
-                .screen
-                .set_canvas(Some(Canvas::new(session, self.renderer.clone()))),
+            None => screen.set_canvas(Some(Canvas::new(session, self.renderer.clone()))),
         }
         Ok(())
     }
 
-    /// `page` as `session` holds it now. The snapshot reads the project the
-    /// frame drew, under the same lock, so the canvas never takes it.
     fn render(&self, session: &Mutex<Session>, page: PageId) -> Result<Snapshot> {
         let session = session.lock();
         let frame = self.renderer.render(&session, page)?;
         Snapshot::new(frame, &session).context("the page is gone")
     }
 
-    /// Carries out what a canvas gesture did, and gives back the page as its
-    /// edits left it, so the redraw that ends the gesture shows them: the
-    /// relay renders a change only later, on another thread, and the canvas
-    /// would meanwhile draw the page from before the edit.
-    pub fn handle(self: &Arc<Self>, effects: Vec<Effect>) -> Option<Snapshot> {
+    /// Carries out what a canvas gesture did in window `label`.
+    pub fn handle(self: &Arc<Self>, label: &str, effects: Vec<Effect>) -> Option<Snapshot> {
         let mut edited = false;
         for effect in effects {
             let result = match effect {
-                Effect::Edit(edit) => self.edit(edit).map(|_| edited = true),
+                Effect::Edit(edit) => self.edit(label, edit).map(|_| edited = true),
                 Effect::Selection(layers) => {
-                    tracing::info!(layers = layers.len(), "selection");
-                    self.emit(events::SELECTION, layers);
+                    tracing::info!(layers = layers.len(), window = label, "selection");
+                    self.emit_to(label, events::SELECTION, layers);
                     Ok(())
                 }
-                // The screen tells the camera itself, the view's turn with it.
                 Effect::Camera(_) | Effect::Turn(_) => Ok(()),
                 Effect::Color(color) => {
-                    tracing::info!(?color, "color picked");
-                    self.emit(events::COLOR, color);
+                    tracing::info!(?color, window = label, "color picked");
+                    self.emit_to(label, events::COLOR, color);
                     Ok(())
                 }
                 Effect::BrushDiameter(diameter) => {
-                    self.emit(events::BRUSH_DIAMETER, diameter);
+                    self.emit_to(label, events::BRUSH_DIAMETER, diameter);
                     Ok(())
                 }
                 Effect::Tool(tool) => {
-                    tracing::info!(?tool, "tool picked");
-                    self.emit(events::TOOL, tool);
+                    tracing::info!(?tool, window = label, "tool picked");
+                    self.emit_to(label, events::TOOL, tool);
                     Ok(())
                 }
                 Effect::Notice(notice) => {
-                    tracing::info!(?notice, "canvas notice");
-                    self.emit(events::NOTICE, notice);
+                    tracing::info!(?notice, window = label, "canvas notice");
+                    self.emit_to(label, events::NOTICE, notice);
                     Ok(())
                 }
                 Effect::Copy(text) => self
                     .clipboard(|clipboard| clipboard.set_text(text))
                     .context("the clipboard took no text"),
-                // Windows' clipboard ends lines with CR LF; text breaks
-                // lines with LF.
                 Effect::Paste => self
                     .clipboard(|clipboard| clipboard.get_text())
-                    .map(|text| self.screen.insert(text.replace("\r\n", "\n")))
+                    .map(|text| self.screen(label).insert(text.replace("\r\n", "\n")))
                     .context("the clipboard has no text"),
                 Effect::Inpaint {
                     page,
@@ -476,6 +738,7 @@ impl App {
                     mask,
                 } => self
                     .process(
+                        label,
                         Target::Area {
                             page,
                             area: Area { rect, pixels: mask },
@@ -494,13 +757,24 @@ impl App {
         if !edited {
             return None;
         }
+        let ws = self.workspace(label);
         let (session, page) = {
-            let project = self.project.lock();
+            let project = ws.project.lock();
             let project = project.as_ref()?;
             (Arc::clone(&project.session), project.page?)
         };
         self.render(&session, page)
             .inspect_err(|error| tracing::error!("failed to show a canvas edit: {error:#}"))
             .ok()
+    }
+}
+
+fn event_run(event: &PipelineEvent) -> RunId {
+    match *event {
+        PipelineEvent::Queued { run, .. }
+        | PipelineEvent::Started { run, .. }
+        | PipelineEvent::Finished { run, .. }
+        | PipelineEvent::Failed { run, .. }
+        | PipelineEvent::Ended { run, .. } => run,
     }
 }

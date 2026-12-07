@@ -133,6 +133,7 @@ pub async fn import(
     window: Window<CefRuntime>,
     source: ImportSource,
 ) -> Result<Option<PageId>> {
+    let label = window.label().to_owned();
     let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
     let picked: Vec<PathBuf> = match source {
         ImportSource::Files => {
@@ -153,11 +154,11 @@ pub async fn import(
         ImportSource::Paths(paths) => paths,
         ImportSource::Clipboard => {
             let app = Arc::clone(&app);
-            return Ok(tokio::task::spawn_blocking(move || add(&app, pasted()?)).await??);
+            return Ok(tokio::task::spawn_blocking(move || add(&app, &label, pasted()?)).await??);
         }
     };
     let app = Arc::clone(&app);
-    Ok(tokio::task::spawn_blocking(move || from_paths(&app, picked)).await??)
+    Ok(tokio::task::spawn_blocking(move || from_paths(&app, &label, picked)).await??)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -213,9 +214,13 @@ impl Tool for Import {
     }
 }
 
-/// Adds the pages of files and folders, as `import` does.
-pub(crate) fn from_paths(app: &App, picked: Vec<PathBuf>) -> anyhow::Result<Option<PageId>> {
-    add(app, read_paths(picked)?)
+/// Adds the pages of files and folders to window `label`, as `import` does.
+pub(crate) fn from_paths(
+    app: &App,
+    label: &str,
+    picked: Vec<PathBuf>,
+) -> anyhow::Result<Option<PageId>> {
+    add(app, label, read_paths(picked)?)
 }
 
 /// The pages of files and folders, in name order.
@@ -263,13 +268,13 @@ fn page_files(path: PathBuf) -> io::Result<Vec<PathBuf>> {
 
 /// Adds `pages` after the project's last, and gives back the first; nothing
 /// when there are none.
-fn add(app: &App, pages: Vec<Pages>) -> anyhow::Result<Option<PageId>> {
+fn add(app: &App, label: &str, pages: Vec<Pages>) -> anyhow::Result<Option<PageId>> {
     if pages.is_empty() {
         return Ok(None);
     }
-    let session = app.session()?;
+    let session = app.session(label)?;
     let start = session.lock().project().pages().count();
-    app.edit(adding(start, pages))?;
+    app.edit(label, adding(start, pages))?;
     let project = session.lock().project();
     Ok(project.pages().nth(start).map(|page| page.id))
 }

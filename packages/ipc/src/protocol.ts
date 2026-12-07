@@ -90,6 +90,19 @@ export type Balloon = {
   outline: Path
 }
 
+/**  How pages are grouped into LLM translation requests. */
+export type Batching =
+  /**  One page per request (default). */
+  | { mode: 'single' }
+  /**  Sized to fit the model's context window, halving on overflow or cut-off. */
+  | { mode: 'auto' }
+  /**  All ready pages together, halving on overflow or cut-off down to one page. */
+  | { mode: 'halving' }
+  /**  All ready pages in one request without halving. */
+  | { mode: 'all' }
+  /**  Fixed number of pages per request. */
+  | { mode: 'custom'; pages: number }
+
 export type Blend =
   | 'normal'
   | 'multiply'
@@ -163,6 +176,7 @@ export type Camera = {
   turn: number
   about_x: number
   about_y: number
+  fit_width: boolean
 }
 
 /**
@@ -1367,6 +1381,8 @@ export type TranslatorConfig = {
    *  can't stop reasoning.
    */
   reasoning?: string | null
+  /**  How ready pages are grouped into translation requests. */
+  batching?: Batching
 }
 
 /**  The text being typed into, as the host shows it. */
@@ -1430,15 +1446,32 @@ export type Wand = {
 export const commands = {
   listProjects: () =>
     runner('list_projects', (options) => invoke<string[]>('list_projects', {}, options)),
-  /** Creates a project and opens it. */
+  /** Creates a project and opens it in the calling window. */
   create: (name: string) =>
     runner('create', (options) => invoke<null>('create', { name }, options)),
+  /** Opens a managed project in the calling window, or focuses whichever other window already holds it. */
   open: (name: string) => runner('open', (options) => invoke<null>('open', { name }, options)),
-  /** Deletes a project, closing it first if it's the open one. */
+  /** Opens a new editor window, optionally opening `project` in it (or focusing whichever window already holds `project`). */
+  newWindow: (project: string | null) =>
+    runner('new_window', (options) => invoke<null>('new_window', { project }, options)),
+  /** Deletes a project, closing it first in whichever window holds it. */
   deleteProject: (name: string) =>
     runner('delete_project', (options) => invoke<null>('delete_project', { name }, options)),
+  /** Renames a project on disk. Fails if any window currently holds it open. */
+  renameProject: (name: string, newName: string) =>
+    runner('rename_project', (options) =>
+      invoke<null>('rename_project', { name, newName }, options),
+    ),
+  /** Duplicates a project on disk with a fresh id and returns the new project's name. */
+  duplicateProject: (name: string, newName: string | null) =>
+    runner('duplicate_project', (options) =>
+      invoke<string>('duplicate_project', { name, newName }, options),
+    ),
+  /** Reveals a project file in the system file manager, or opens the projects folder when `name` is omitted. */
+  revealProject: (name: string | null) =>
+    runner('reveal_project', (options) => invoke<null>('reveal_project', { name }, options)),
   close: () => runner('close', (options) => invoke<null>('close', {}, options)),
-  /** The open project's name, for an interface that loaded after it opened. */
+  /** The calling window's open project name, for an interface that loaded after it opened. */
   getOpenProject: () =>
     runner('get_open_project', (options) => invoke<string | null>('get_open_project', {}, options)),
   /** The page the canvas shows. */
@@ -1454,20 +1487,20 @@ export const commands = {
   redo: () => runner('redo', (options) => invoke<null>('redo', {}, options)),
   /** Goes to the project as it was after `step` steps, as a click in Photoshop's History panel does; 0 is the project as it opened. */
   goTo: (step: number) => runner('go_to', (options) => invoke<null>('go_to', { step }, options)),
-  /** The page as it renders, `HEIGHT` pixels tall, as WebP: drawn twice as large and shrunk, as masks' edges are jagged drawn at that size. */
+  /** The page as it renders, `HEIGHT` pixels tall, or `WEBP_WIDEST` wide for a page too wide for that, as WebP: drawn twice as large and shrunk, as masks' edges are jagged drawn at that size. */
   getPageThumbnail: (page: PageId) =>
     runner('get_page_thumbnail', (options) =>
       invoke<ArrayBuffer>('get_page_thumbnail', { page }, options),
     ),
-  /** Runs `stages` on `target`; each run's events go out as `pipeline`. */
+  /** Runs `stages` on `target` in the calling window's project; each run's events go out as `pipeline` to that window. */
   runPipeline: (target: Target, stages: Stage[]) =>
     runner('run_pipeline', (options) => invoke<RunId>('run_pipeline', { target, stages }, options)),
-  /** Stops every run, running and queued; what they finished stays. */
-  stopPipeline: () =>
-    runner('stop_pipeline', (options) => invoke<null>('stop_pipeline', {}, options)),
-  /** Unloads every model the pipeline loaded once the GPU's current call ends, freeing its memory as Photoshop's Edit → Purge frees memory; each loads again when a stage next needs it. */
+  /** Stops a single run when `run` is given, or every run on the calling window's open project when `None`; what they finished stays. */
+  stopPipeline: (run: RunId | null) =>
+    runner('stop_pipeline', (options) => invoke<null>('stop_pipeline', { run }, options)),
+  /** Unloads every model the pipeline loaded once the GPU's current call ends. */
   unload: () => runner('unload', (options) => invoke<null>('unload', {}, options)),
-  /** What every run told so far, for an interface that loaded late. */
+  /** What the calling window's runs told so far, for an interface that loaded late. */
   getPipelineEvents: () =>
     runner('get_pipeline_events', (options) =>
       invoke<PipelineEvent[]>('get_pipeline_events', {}, options),
@@ -1574,14 +1607,16 @@ export const commands = {
   /** The grid over the page, and whether a drag snaps to it. */
   setGrid: (grid: Grid) =>
     runner('set_grid', (options) => invoke<null>('set_grid', { grid }, options)),
-  /** The type bar's character settings for the text being typed: the selected characters take them, or at a caret the next ones typed. */
+  /** The type bar's character settings for the text being typed. */
   styleTyping: (patch: CharStyle) =>
     runner('style_typing', (options) => invoke<null>('style_typing', { patch }, options)),
-  /** What the type bar's ruby field does to the text being typed: it opens on the selected characters, or on the base the caret is in, sets their ruby, and closes. */
+  /** What the type bar's ruby field does while typing. */
   annotateTyping: (edit: RubyEdit) =>
     runner('annotate_typing', (options) => invoke<null>('annotate_typing', { edit }, options)),
   /** Fits the page in the canvas, as the fit shortcut does. */
   fit: () => runner('fit', (options) => invoke<null>('fit', {}, options)),
+  /** Fills the canvas's width from the top of the page, staying active across scrolling, viewport changes, and page switches until zoom changes. */
+  fitWidth: () => runner('fit_width', (options) => invoke<null>('fit_width', {}, options)),
   /** Zooms about the canvas's centre, `zoom` CSS pixels to a page pixel, as the status bar's slider sets it. */
   setZoom: (zoom: number) =>
     runner('set_zoom', (options) => invoke<null>('set_zoom', { zoom }, options)),
@@ -1593,7 +1628,7 @@ export const commands = {
   /** Moves the selection `dx` and `dy` page pixels with the Move tool, as Photoshop's arrow keys nudge it. */
   nudge: (dx: number, dy: number) =>
     runner('nudge', (options) => invoke<null>('nudge', { dx, dy }, options)),
-  /** Fills the area the marquee, the lasso, and the magic wand marked with `model` after `prompt`, or the inpainter's own prompt when there's none, as Photoshop's Generative Fill does with the model its bar shows; `None` while no area is marked. The model is this run's only, in the settings' place. */
+  /** Fills the area marked on the calling window's canvas with `model`. */
   fill: (prompt: string | null, model: Inpainter) =>
     runner('fill', (options) => invoke<RunId | null>('fill', { prompt, model }, options)),
   /** Drops the area the marquee, the lasso, and the magic wand marked, as Photoshop's Deselect does. */

@@ -20,8 +20,9 @@ mod shared;
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     io::Cursor,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Once, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -69,21 +70,25 @@ use crate::{app::App, events};
 pub const MAIN: &str = "main";
 
 thread_local! {
-    /// The main window, on the main thread, from `open` until it's
-    /// destroyed.
-    static WINDOW: RefCell<Option<Main>> = const { RefCell::new(None) };
+    /// Every open editor window, keyed by its label, on the main thread from
+    /// `open` until it's destroyed.
+    static WINDOWS: RefCell<HashMap<String, Main>> = RefCell::default();
 }
 
-/// Runs `f` on the main window, if this is the main thread and it's open.
-fn with<T>(f: impl FnOnce(&mut Main) -> T) -> Option<T> {
-    WINDOW.with_borrow_mut(|main| main.as_mut().map(f))
+fn has_window(label: &str) -> bool {
+    WINDOWS.with_borrow(|windows| windows.contains_key(label))
 }
 
-/// Runs `change` on the main window, draws it again, and tells the
-/// interface where the page and the selection show if either moved, once
-/// the borrow is over.
-fn change(change: impl FnOnce(&mut Main)) {
-    let moved = with(|main| {
+/// Runs `f` on window `label`, if this is the main thread and it's open.
+fn with<T>(label: &str, f: impl FnOnce(&mut Main) -> T) -> Option<T> {
+    WINDOWS.with_borrow_mut(|windows| windows.get_mut(label).map(f))
+}
+
+/// Runs `change` on window `label`, draws it again, and tells its interface
+/// where the page and the selection show if either moved, once the borrow is
+/// over.
+fn change(label: &str, change: impl FnOnce(&mut Main)) {
+    let moved = with(label, |main| {
         change(main);
         main.request_redraw();
         main.follow_typing();
@@ -100,35 +105,52 @@ fn change(change: impl FnOnce(&mut Main)) {
         return;
     };
     if let Some(camera) = camera {
-        events::CAMERA.tell(&handle, camera);
+        events::CAMERA.tell_window(&handle, label, camera);
     }
     if let Some(bounds) = selection {
-        events::SELECTION_BOUNDS.tell(&handle, bounds);
+        events::SELECTION_BOUNDS.tell_window(&handle, label, bounds);
     }
     if let Some(scale) = scale {
-        events::FIT_SCALE.tell(&handle, scale);
+        events::FIT_SCALE.tell_window(&handle, label, scale);
     }
     if let Some(bounds) = area {
-        events::AREA.tell(&handle, bounds);
+        events::AREA.tell_window(&handle, label, bounds);
     }
     if let Some(typed) = typing {
-        events::TYPING.tell(&handle, typed);
+        events::TYPING.tell_window(&handle, label, typed);
     }
 }
 
-/// The main window as other threads reach it: each change runs on the main
+/// An editor window as other threads reach it: each change runs on the main
 /// thread, in the order asked, and draws again. Before the window opens, as
 /// in tests, which open none, a change goes nowhere.
-#[derive(Clone, Default)]
-pub struct Screen(Arc<OnceLock<AppHandle<CefRuntime>>>);
+#[derive(Clone)]
+pub struct Screen {
+    label: String,
+    handle: Arc<OnceLock<AppHandle<CefRuntime>>>,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self::new(MAIN)
+    }
+}
 
 impl Screen {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            handle: Arc::new(OnceLock::new()),
+        }
+    }
+
     fn change(&self, change: impl FnOnce(&mut Main) + Send + 'static) {
-        let Some(handle) = self.0.get() else {
+        let Some(handle) = self.handle.get() else {
             return;
         };
-        if let Err(error) = handle.run_on_main_thread(move || self::change(change)) {
-            tracing::warn!("failed to change the window: {error}");
+        let label = self.label.clone();
+        if let Err(error) = handle.run_on_main_thread(move || self::change(&label, change)) {
+            tracing::warn!("failed to change window {}: {error}", self.label);
         }
     }
 
@@ -185,16 +207,17 @@ impl Screen {
     /// Like `change`, for a change that answers canvas effects, which `app`
     /// carries out once the window is free again.
     fn answer(&self, app: Arc<App>, act: impl FnOnce(&mut Main) -> Vec<Effect> + Send + 'static) {
-        let Some(handle) = self.0.get() else {
+        let Some(handle) = self.handle.get() else {
             return;
         };
+        let label = self.label.clone();
         let run = move || {
             let mut effects = Vec::new();
-            change(|main| effects = act(main));
-            input::carry(&app, effects);
+            change(&label, |main| effects = act(main));
+            input::carry(&app, &label, effects);
         };
         if let Err(error) = handle.run_on_main_thread(run) {
-            tracing::warn!("failed to change the window: {error}");
+            tracing::warn!("failed to change window {}: {error}", self.label);
         }
     }
 
@@ -339,6 +362,15 @@ impl Screen {
         });
     }
 
+    /// Fills the canvas's width from the top of the page.
+    pub fn fit_width(&self) {
+        self.change(|main| {
+            if let Some(canvas) = &mut main.canvas {
+                canvas.fit_width();
+            }
+        });
+    }
+
     /// Zooms about the canvas's centre, `zoom` CSS pixels to a page pixel.
     pub fn zoom_to(&self, zoom: f64) {
         self.change(move |main| {
@@ -434,8 +466,10 @@ impl Screen {
     }
 }
 
-/// The main window as the main thread holds it.
+/// An editor window as the main thread holds it.
 struct Main {
+    /// Window and child webview label.
+    label: String,
     /// The GPU the surface and CEF's frames are on.
     gpu: Arc<Gpu>,
     /// Tells the interface where the page shows.
@@ -663,7 +697,7 @@ impl Main {
             }
         }
         match (caret.is_some(), &self.blink) {
-            (true, None) => self.blink = Some(blink(self.handle.clone())),
+            (true, None) => self.blink = Some(blink(self.handle.clone(), self.label.clone())),
             (false, Some(_)) => {
                 if let Some(blink) = self.blink.take() {
                     blink.abort();
@@ -858,29 +892,25 @@ fn set_cursor(window: &dyn Window, cursor: Option<CursorIcon>) {
 }
 
 /// Keeps the browser the render handler is first called with.
-fn remember(browser: Option<&mut Browser>) {
+fn remember(label: &str, browser: Option<&mut Browser>) {
     if let Some(browser) = browser {
-        with(|main| {
+        with(label, |main| {
             main.browser.get_or_insert_with(|| browser.clone());
         });
     }
 }
 
 /// Renders the page at the refresh rate of the monitor the window moved to.
-fn follow_monitor() {
-    let moved = with(|main| main.follow_monitor().zip(main.host())).flatten();
+fn follow_monitor(label: &str) {
+    let moved = with(label, |main| main.follow_monitor().zip(main.host())).flatten();
     if let Some((frame_rate, host)) = moved {
         host.set_windowless_frame_rate(frame_rate);
     }
 }
 
-/// Gives the page that just started the window's focus. CEF renders each
-/// document with a widget of its own that starts unfocused, so the focus the
-/// window last gave left with the document before, the placeholder the
-/// runtime opens first included, and an unfocused page takes keys but draws
-/// no caret.
-fn focus_page() {
-    let host = with(|main| {
+/// Gives the page that just started the window's focus.
+fn focus_page(label: &str) {
+    let host = with(label, |main| {
         let focused = main.window().is_some_and(|window| window.has_focus());
         focused.then(|| main.host()).flatten()
     })
@@ -892,8 +922,8 @@ fn focus_page() {
 
 /// Takes the keyboard focus from the page's focused field, as a press on
 /// the canvas would in a browser.
-fn blur() {
-    let frame = with(|main| {
+fn blur(label: &str) {
+    let frame = with(label, |main| {
         main.browser
             .as_ref()
             .and_then(|browser| browser.main_frame())
@@ -909,11 +939,9 @@ fn blur() {
     }
 }
 
-/// Lets the input method compose text for the page, with its candidate
-/// window placed from CEF's composition bounds as they arrive. winit takes
-/// the cursor area only with a first one, which those bounds replace.
-fn enable_ime(window: &dyn Window) {
-    if with(|main| std::mem::replace(&mut main.ime, true)) != Some(false) {
+/// Lets the input method compose text for the page.
+fn enable_ime(label: &str, window: &dyn Window) {
+    if with(label, |main| std::mem::replace(&mut main.ime, true)) != Some(false) {
         return;
     }
     let first = ImeRequestData::default().with_cursor_area(
@@ -931,13 +959,14 @@ fn enable_ime(window: &dyn Window) {
 /// turns on time.
 const BLINK: Duration = Duration::from_millis(265);
 
-/// Redraws the window every `BLINK`, for the typing caret's blink.
-fn blink(handle: AppHandle<CefRuntime>) -> tauri::async_runtime::JoinHandle<()> {
+/// Redraws window `label` every `BLINK`, for the typing caret's blink.
+fn blink(handle: AppHandle<CefRuntime>, label: String) -> tauri::async_runtime::JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(BLINK).await;
-            let redraw = || {
-                with(|main| main.request_redraw());
+            let target = label.clone();
+            let redraw = move || {
+                with(&target, |main| main.request_redraw());
             };
             if handle.run_on_main_thread(redraw).is_err() {
                 break;
@@ -946,96 +975,122 @@ fn blink(handle: AppHandle<CefRuntime>) -> tauri::async_runtime::JoinHandle<()> 
     })
 }
 
-/// Opens the main window from its configuration, with one webview covering
-/// it that renders off-screen into it, as GPU textures when `shared`, and
-/// makes `screen` reach it. Runs on the main thread, in the app's setup.
+/// Opens an editor window from the main window's configuration, with one
+/// webview covering it that renders off-screen into it, as GPU textures when
+/// `shared`, and makes `screen` reach it. Must run on the main thread.
 pub fn open(
     handle: &AppHandle<CefRuntime>,
     screen: &Screen,
     gpu: Arc<Gpu>,
     shared: bool,
 ) -> Result<()> {
+    let label = screen.label.clone();
     let frames = shared.then(|| Shared::new(&gpu));
-    WINDOW.set(Some(Main {
-        gpu,
-        handle: handle.clone(),
-        view: None,
-        painted: Painted::default(),
-        captures: Vec::new(),
-        canvas: None,
-        viewport: Rect::ZERO,
-        lockstep: Lockstep::default(),
-        settings: Settings::default(),
-        camera: None,
-        selection: None,
-        scale: None,
-        area: None,
-        typed: None,
-        caret: None,
-        blink: None,
-        browser: None,
-        input: Input::default(),
-        web_cursor: Some(CursorIcon::Default),
-        compositor: None,
-        ime: false,
-        shared: frames,
-        monitor: None,
-        frame_rate: refresh::FALLBACK,
-    }));
-    let _ = screen.0.set(handle.clone());
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.insert(
+            label.clone(),
+            Main {
+                label: label.clone(),
+                gpu,
+                handle: handle.clone(),
+                view: None,
+                painted: Painted::default(),
+                captures: Vec::new(),
+                canvas: None,
+                viewport: Rect::ZERO,
+                lockstep: Lockstep::default(),
+                settings: Settings::default(),
+                camera: None,
+                selection: None,
+                scale: None,
+                area: None,
+                typed: None,
+                caret: None,
+                blink: None,
+                browser: None,
+                input: Input::default(),
+                web_cursor: Some(CursorIcon::Default),
+                compositor: None,
+                ime: false,
+                shared: frames,
+                monitor: None,
+                frame_rate: refresh::FALLBACK,
+            },
+        );
+    });
+    let _ = screen.handle.set(handle.clone());
 
-    let config = handle
+    let mut config = handle
         .config()
         .app
         .windows
         .iter()
         .find(|window| window.label == MAIN)
-        .context("the main window's configuration is missing")?;
-    let window = tauri::window::WindowBuilder::from_config(handle, config)?
-        .build()
-        .context("failed to create the main window")?;
-    add_webview(&window, config.url.clone(), shared)?;
+        .context("the main window's configuration is missing")?
+        .clone();
+    config.label = label.clone();
+    let build = (|| -> Result<tauri::Window<CefRuntime>> {
+        let window = tauri::window::WindowBuilder::from_config(handle, &config)?
+            .build()
+            .with_context(|| format!("failed to create window {label}"))?;
+        add_webview(&window, &label, config.url.clone(), shared)?;
+        Ok(window)
+    })();
+    let window = match build {
+        Ok(window) => window,
+        Err(error) => {
+            WINDOWS.with_borrow_mut(|windows| windows.remove(&label));
+            return Err(error);
+        }
+    };
     #[cfg(target_os = "macos")]
-    keys::take_edit_chords();
+    {
+        static CHORDS: Once = Once::new();
+        CHORDS.call_once(keys::take_edit_chords);
+    }
     window.show()?;
     window.set_focus()?;
     Ok(())
 }
 
-/// Adds the main webview to `window`, covering it and rendering off-screen
-/// into it, as GPU textures when `shared`.
-fn add_webview(window: &tauri::Window<CefRuntime>, url: WebviewUrl, shared: bool) -> Result<()> {
-    let mut offscreen = Offscreen::new(|view| {
-        with(|main| main.view = Some(view.clone()));
-        paint::Painter::new(view)
+/// Adds the editor webview `label` to `window`, covering it and rendering
+/// off-screen into it, as GPU textures when `shared`.
+fn add_webview(
+    window: &tauri::Window<CefRuntime>,
+    label: &str,
+    url: WebviewUrl,
+    shared: bool,
+) -> Result<()> {
+    let paint_label = label.to_owned();
+    let mut offscreen = Offscreen::new(move |view| {
+        with(&paint_label, |main| main.view = Some(view.clone()));
+        paint::Painter::new(paint_label.clone(), view)
     });
     // Without a native view, Chromium has nowhere to set the cursor itself.
-    offscreen.cursor_handler = Some(Arc::new(|cursor, _| {
-        with(|main| main.set_web_cursor(cursor));
+    let cursor_label = label.to_owned();
+    offscreen.cursor_handler = Some(Arc::new(move |cursor, _| {
+        with(&cursor_label, |main| main.set_web_cursor(cursor));
     }));
     offscreen.shared_texture_enabled = shared;
 
     let size = window
         .inner_size()?
         .to_logical::<f64>(window.scale_factor()?);
-    let mut webview = WebviewBuilder::<CefRuntime>::new(MAIN, url)
+    let focus_label = label.to_owned();
+    let fps_label = label.to_owned();
+    let mut webview = WebviewBuilder::<CefRuntime>::new(label, url)
         .auto_resize()
         .position(LogicalPosition::new(0.0, 0.0))
         .size(size)
-        // The canvas shows through where the page paints nothing.
         .transparent(true)
-        // The app's window opens no DevTools window, debug builds' Ctrl+Shift+I included;
-        // their DevTools protocol on port 4000 is the runtime's, and stays.
         .devtools(false)
-        .on_page_load(|_, payload| {
+        .on_page_load(move |_, payload| {
             if payload.event() == PageLoadEvent::Started {
-                focus_page();
+                focus_page(&focus_label);
             }
         })
-        // The runtime makes the render handler, which gives the window its
-        // view, before it asks for the settings.
-        .with_browser_settings(|settings| {
-            settings.windowless_frame_rate = with(|main| {
+        .with_browser_settings(move |settings| {
+            settings.windowless_frame_rate = with(&fps_label, |main| {
                 main.follow_monitor();
                 main.frame_rate
             })
@@ -1048,15 +1103,14 @@ fn add_webview(window: &tauri::Window<CefRuntime>, url: WebviewUrl, shared: bool
         .offscreen = Some(offscreen);
     window
         .add_child(webview)
-        .context("failed to add the main webview")?;
+        .with_context(|| format!("failed to add webview {label}"))?;
     Ok(())
 }
 
-/// Puts the main webview back with CEF painting into memory, after a frame
-/// it shared couldn't be imported: the interface reloads once, on the path
-/// every machine takes, and keeps working.
-fn copy_frames() {
-    let handle = with(|main| {
+/// Puts window `label`'s webview back with CEF painting into memory, after a
+/// frame it shared couldn't be imported.
+fn copy_frames(label: &str) {
+    let handle = with(label, |main| {
         main.shared.take()?;
         main.painted = Painted::default();
         main.browser = None;
@@ -1064,24 +1118,24 @@ fn copy_frames() {
     })
     .flatten();
     let Some(handle) = handle else { return };
-    // Off CEF's callback, which mustn't wait on the window's operations.
+    let label = label.to_owned();
     thread::spawn(move || {
-        if let Some(webview) = handle.get_webview(MAIN)
+        if let Some(webview) = handle.get_webview(&label)
             && let Err(error) = webview.close()
         {
-            tracing::error!("failed to close the main webview: {error}");
+            tracing::error!("failed to close webview {label}: {error}");
             return;
         }
-        // Its label frees once the runtime has let it go.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while handle.get_webview(MAIN).is_some() && Instant::now() < deadline {
+        while handle.get_webview(&label).is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         let reopen = handle.clone();
+        let reopen_label = label.clone();
         let ran = handle.run_on_main_thread(move || {
             let added = reopen
-                .get_window(MAIN)
-                .context("the main window is gone")
+                .get_window(&reopen_label)
+                .with_context(|| format!("window {reopen_label} is gone"))
                 .and_then(|window| {
                     let url = reopen
                         .config()
@@ -1092,76 +1146,70 @@ fn copy_frames() {
                         .context("the main window's configuration is missing")?
                         .url
                         .clone();
-                    add_webview(&window, url, false)
+                    add_webview(&window, &reopen_label, url, false)
                 });
             if let Err(error) = added {
-                tracing::error!("failed to add the main webview again: {error:#}");
+                tracing::error!("failed to add webview {reopen_label} again: {error:#}");
             }
         });
         if let Err(error) = ran {
-            tracing::error!("failed to add the main webview again: {error}");
+            tracing::error!("failed to add webview {label} again: {error}");
         }
     });
 }
 
-/// Routes `pointer` as the main window would have, with Ctrl, Alt, and Shift
-/// held for it as `ctrl`, `alt`, and `shift` say, since the window reports
-/// modifiers apart from the pointer. The debug build's `debug_pointer` calls
-/// it on the main thread.
+/// Routes `pointer` as window `label` would have, for the debug build's `debug_pointer`.
 #[cfg(debug_assertions)]
-pub fn feed(app: &Arc<App>, pointer: Pointer, ctrl: bool, alt: bool, shift: bool) {
-    let Some(window) = with(|main| main.window()).flatten() else {
+pub fn feed(app: &Arc<App>, label: &str, pointer: Pointer, ctrl: bool, alt: bool, shift: bool) {
+    let Some(window) = with(label, |main| main.window()).flatten() else {
         return;
     };
     let mut modifiers = winit::keyboard::ModifiersState::empty();
     modifiers.set(winit::keyboard::ModifiersState::CONTROL, ctrl);
     modifiers.set(winit::keyboard::ModifiersState::ALT, alt);
     modifiers.set(winit::keyboard::ModifiersState::SHIFT, shift);
-    let Some(held) = with(|main| std::mem::replace(&mut main.input.modifiers, modifiers)) else {
+    let Some(held) = with(label, |main| {
+        std::mem::replace(&mut main.input.modifiers, modifiers)
+    }) else {
         return;
     };
-    input::pointer(app, window.as_ref(), pointer);
-    with(|main| main.input.modifiers = held);
+    input::pointer(app, label, window.as_ref(), pointer);
+    with(label, |main| main.input.modifiers = held);
 }
 
-/// The native events of every window, from `Cef::on_window_event`. It runs
-/// before the runtime's own handling, which still resizes the webview and
-/// closes the window.
+/// The native events of every window, from `Cef::on_window_event`.
 pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, event: &WindowEvent) {
-    if label != MAIN {
+    if !has_window(label) {
         return;
     }
     match event {
-        // The surface holds the window, which must go before the runtime
-        // lets it go, and CEF's browser goes before CEF does.
         WindowEvent::Destroyed => {
-            // As Koharu quits, what's typed goes into the project.
-            with(|main| main.set_canvas(None));
-            drop(WINDOW.take());
+            with(label, |main| main.set_canvas(None));
+            WINDOWS.with_borrow_mut(|windows| windows.remove(label));
+            app.window_closed(label);
         }
         WindowEvent::RedrawRequested => {
-            with(|main| main.present(&window));
+            with(label, |main| main.present(&window));
         }
         WindowEvent::SurfaceResized(_) => window.request_redraw(),
-        WindowEvent::Moved(_) => follow_monitor(),
-        WindowEvent::ScaleFactorChanged { .. } => change(Main::place),
+        WindowEvent::Moved(_) => follow_monitor(label),
+        WindowEvent::ScaleFactorChanged { .. } => change(label, Main::place),
         WindowEvent::Focused(focused) => {
             if *focused {
-                enable_ime(window.as_ref());
+                enable_ime(label, window.as_ref());
+                app.window_focused(label);
             }
-            if let Some(host) = with(|main| main.host()).flatten() {
+            if let Some(host) = with(label, |main| main.host()).flatten() {
                 host.set_focus(i32::from(*focused));
             }
         }
         WindowEvent::ModifiersChanged(modifiers) => {
-            with(|main| main.input.modifiers = modifiers.state());
+            with(label, |main| main.input.modifiers = modifiers.state());
         }
-        WindowEvent::KeyboardInput { event, .. } => input::key(app, event),
-        // While the canvas types, the input method composes into it, as
-        // Photoshop's type composes inline; otherwise into the page.
+        WindowEvent::KeyboardInput { event, .. } => input::key(app, label, event),
         WindowEvent::Ime(ime) => {
             let mut typed = false;
-            change(|main| {
+            change(label, |main| {
                 let field = main.input.field;
                 let Some(canvas) = main
                     .canvas
@@ -1180,13 +1228,13 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
                     tracing::error!("the canvas failed the input method: {error:#}");
                 }
             });
-            if !typed && let Some(host) = with(|main| main.host()).flatten() {
+            if !typed && let Some(host) = with(label, |main| main.host()).flatten() {
                 keys::send_ime(&host, ime);
             }
         }
         event => {
             if let Some(pointer) = Pointer::from_window_event(event) {
-                input::pointer(app, window.as_ref(), pointer);
+                input::pointer(app, label, window.as_ref(), pointer);
             }
         }
     }

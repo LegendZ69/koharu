@@ -49,6 +49,7 @@ pub struct Loading {
 /// how the chapter reads.
 pub async fn read(
     app: &Arc<App>,
+    label: &str,
     extension: &'static dyn Extension,
     http: reqwest::Client,
     url: &Url,
@@ -61,30 +62,39 @@ pub async fn read(
         direction: chapter.direction,
         first_page: chapter.first_page,
     };
-    let opening = Arc::clone(app);
-    let opened = name.clone();
-    tokio::task::spawn_blocking(move || {
-        let session = opening.library.open_or_create(&opened)?;
-        opening.open(opened, session)
-    })
-    .await??;
+    let target = if let Some(owner) = app.find_project_window(&name) {
+        app.focus_window(&owner);
+        owner
+    } else {
+        let opening = Arc::clone(app);
+        let opened = name.clone();
+        let target = label.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let session = opening.library.open_or_create(&opened)?;
+            opening.open(&target, opened, session)
+        })
+        .await??;
+        label.to_owned()
+    };
     let total = u32::try_from(chapter.pages.len())?;
     let telling = Arc::clone(app);
+    let event_label = target.clone();
     let loading = AbortOnDropHandle::new(tokio::spawn(load(
         extension,
         http,
         chapter,
-        app.session()?,
+        app.session(&target)?,
         move |loaded, error| {
             let loading = Loading {
                 loaded,
                 total,
                 error,
             };
-            telling.emit(events::CHAPTER, loading);
+            telling.emit_to(&event_label, events::CHAPTER, loading);
         },
     )));
-    if let Some(project) = app
+    let ws = app.workspace(&target);
+    if let Some(project) = ws
         .project
         .lock()
         .as_mut()

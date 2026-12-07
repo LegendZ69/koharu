@@ -70,9 +70,10 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
 
     let pipeline = Pipeline::new(koharu_config::get::<PipelineConfig>()?);
     let app = Arc::new(App::new(library, renderer, pipeline));
+    app.set_graphics(Arc::clone(&gpu), shared);
     koharu_sentry::set_screenshot({
-        let screen = app.screen.clone();
-        move || screen.screenshot()
+        let app = Arc::clone(&app);
+        move || app.screenshot()
     });
 
     let cef = Cef::default()
@@ -153,7 +154,8 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
             tauri.manage(gallery::client(tauri.handle().clone())?);
             let app = tauri.state::<Arc<App>>();
             app.start(tauri.handle().clone());
-            screen::open(tauri.handle(), &app.screen, gpu, shared)?;
+            let main_screen = app.screen(screen::MAIN);
+            screen::open(tauri.handle(), &main_screen, gpu, shared)?;
             // After the window opens, as the canvas shows a project only then.
             app.opened(files);
             Ok(())

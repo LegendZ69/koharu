@@ -30,7 +30,8 @@ pub fn client(handle: AppHandle<CefRuntime>) -> Result<reqwest::Client> {
 pub async fn sign_out(handle: &AppHandle<CefRuntime>, url: Url) -> Result<()> {
     let webview = handle
         .get_webview(screen::MAIN)
-        .context("no main webview")?;
+        .or_else(|| handle.webviews().into_values().next())
+        .context("no open webview")?;
     let (started, starting) = oneshot::channel();
     webview.with_webview(move |webview| {
         let result = (|| {
@@ -99,7 +100,8 @@ impl CookieStore for Browser {
     fn cookies(&self, url: &Url) -> Option<HeaderValue> {
         let cookies = self
             .0
-            .get_webview(screen::MAIN)?
+            .get_webview(screen::MAIN)
+            .or_else(|| self.0.webviews().into_values().next())?
             .cookies_for_url(url.clone())
             .inspect_err(|error| tracing::warn!("failed to read the browser's cookies: {error}"))
             .ok()?;

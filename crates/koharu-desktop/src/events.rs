@@ -35,10 +35,17 @@ impl<T: Type> Event<T> {
 }
 
 impl<T: Serialize + Clone> Event<T> {
-    /// Tells the interface `payload` through `handle`.
+    /// Tells every window's interface `payload` through `handle`.
     pub fn tell(&self, handle: &AppHandle<CefRuntime>, payload: T) {
         if let Err(error) = handle.emit(self.name, payload) {
             tracing::warn!("failed to tell the interface {}: {error}", self.name);
+        }
+    }
+
+    /// Tells only window `label`'s interface `payload` through `handle`.
+    pub fn tell_window(&self, handle: &AppHandle<CefRuntime>, label: &str, payload: T) {
+        if let Err(error) = handle.emit_to(label, self.name, payload) {
+            tracing::warn!("failed to tell window {label} {}: {error}", self.name);
         }
     }
 }

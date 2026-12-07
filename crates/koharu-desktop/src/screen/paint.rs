@@ -134,12 +134,13 @@ fn clip(rect: &CefRect, width: u32, height: u32) -> Option<PixelRect> {
 
 wrap_render_handler! {
     pub struct Painter {
+        label: String,
         view: OffscreenView,
     }
 
     impl RenderHandler {
         fn view_rect(&self, browser: Option<&mut Browser>, rect: Option<&mut CefRect>) {
-            remember(browser);
+            remember(&self.label, browser);
             let Some(rect) = rect else { return };
             let size = self.view.bounds().size.to_logical::<f64>(1.0);
             // CEF asserts on an empty view, which a minimized window has.
@@ -198,7 +199,7 @@ wrap_render_handler! {
 
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
             if show == 0 {
-                with(|main| {
+                with(&self.label, |main| {
                     main.painted.popup = None;
                     main.painted.popup_frame = None;
                     main.painted.popup_origin = None;
@@ -214,7 +215,7 @@ wrap_render_handler! {
                 (f64::from(rect.x) * scale).round() as i32,
                 (f64::from(rect.y) * scale).round() as i32,
             );
-            with(|main| main.painted.popup_origin = Some(origin));
+            with(&self.label, |main| main.painted.popup_origin = Some(origin));
         }
 
         fn on_paint(
@@ -226,7 +227,7 @@ wrap_render_handler! {
             width: c_int,
             height: c_int,
         ) {
-            remember(browser);
+            remember(&self.label, browser);
             let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
                 return;
             };
@@ -238,7 +239,7 @@ wrap_render_handler! {
             let buffer =
                 unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
             let dirty = dirty_rects.unwrap_or_default();
-            with(|main| {
+            with(&self.label, |main| {
                 let slot = if type_ == PaintElementType::POPUP {
                     &mut main.painted.popup
                 } else {
@@ -258,11 +259,11 @@ wrap_render_handler! {
             _dirty_rects: Option<&[CefRect]>,
             info: Option<&AcceleratedPaintInfo>,
         ) {
-            remember(browser);
+            remember(&self.label, browser);
             let Some(info) = info else { return };
-            if let Some(Err(error)) = with(|main| main.take_shared(type_, info)) {
+            if let Some(Err(error)) = with(&self.label, |main| main.take_shared(type_, info)) {
                 tracing::error!("falling back to CEF's software frames: {error:#}");
-                copy_frames();
+                copy_frames(&self.label);
                 return;
             }
             // The pacer wakes the window when a page frame is due.
@@ -280,7 +281,7 @@ wrap_render_handler! {
             // has it, its keys and the input method are the page's, even
             // while the canvas types.
             let field = *input_mode.as_ref() != cef_text_input_mode_t::CEF_TEXT_INPUT_MODE_NONE;
-            with(|main| main.input.field = field);
+            with(&self.label, |main| main.input.field = field);
         }
 
         fn on_ime_composition_range_changed(

@@ -9,7 +9,9 @@ use koharu_extensions::{Account, Catalog, EXTENSIONS, Extension, Listing, Series
 use parking_lot::Mutex;
 use serde::Serialize;
 use specta::Type;
-use tauri::{AppHandle, Manager as _, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager as _, State, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_runtime_cef::CefRuntime;
 use tokio::sync::oneshot;
 use url::Url;
@@ -168,10 +170,18 @@ pub async fn sign_out_site(handle: AppHandle<CefRuntime>, site: String) -> Resul
 #[specta::specta]
 pub async fn read_chapter(
     app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
     http: State<'_, reqwest::Client>,
     url: Url,
 ) -> Result<Reading> {
-    Ok(gallery::read(&app, reader(&url)?, http.inner().clone(), &url).await?)
+    Ok(gallery::read(
+        &app,
+        window.label(),
+        reader(&url)?,
+        http.inner().clone(),
+        &url,
+    )
+    .await?)
 }
 
 /// The built-in extension `id`.

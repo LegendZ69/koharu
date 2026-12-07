@@ -350,25 +350,26 @@ impl Input {
 }
 
 /// Routes one pointer event to its side.
-pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
+pub fn pointer(app: &Arc<App>, label: &str, window: &dyn Window, pointer: Pointer) {
     let scale = window.scale_factor();
     match pointer {
         Pointer::Moved { x, y, pen } => {
             let at = Point::new(x, y);
-            let Some(side) = with(|main| {
+            let Some(side) = with(label, |main| {
                 main.input.position = at;
                 main.input.pen = pen;
                 main.pointed()
             }) else {
                 return;
             };
-            hover(app, window, side);
+            hover(app, label, window, side);
             match side {
-                Side::Web => web(scale, |host, event| {
+                Side::Web => web(label, scale, |host, event| {
                     host.send_mouse_move_event(Some(event), 0)
                 }),
                 Side::Canvas => {
-                    let Some((pointer, current)) = with(|main| main.pointer(scale, 0)) else {
+                    let Some((pointer, current)) = with(label, |main| main.pointer(scale, 0))
+                    else {
                         return;
                     };
                     let update = PointerUpdate {
@@ -377,13 +378,13 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                         coalesced: Vec::new(),
                         predicted: Vec::new(),
                     };
-                    canvas(app, window, PointerEvent::Move(update));
+                    canvas(app, label, window, PointerEvent::Move(update));
                 }
             }
         }
         Pointer::Pressed { x, y, button, pen } => {
             let at = Point::new(x, y);
-            let Some((side, count, first)) = with(|main| {
+            let Some((side, count, first)) = with(label, |main| {
                 main.input.position = at;
                 main.input.pen = pen;
                 if pen.is_some() {
@@ -399,16 +400,17 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
             }) else {
                 return;
             };
-            hover(app, window, side);
+            hover(app, label, window, side);
             match side {
-                Side::Web => web(scale, |host, event| {
+                Side::Web => web(label, scale, |host, event| {
                     host.send_mouse_click_event(Some(event), button.cef(), 0, i32::from(count));
                 }),
                 Side::Canvas => {
                     if first {
-                        blur();
+                        blur(label);
                     }
-                    let Some((pointer, state)) = with(|main| main.pointer(scale, count)) else {
+                    let Some((pointer, state)) = with(label, |main| main.pointer(scale, count))
+                    else {
                         return;
                     };
                     let down = PointerButtonEvent {
@@ -416,12 +418,12 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                         pointer,
                         state,
                     };
-                    canvas(app, window, PointerEvent::Down(down));
+                    canvas(app, label, window, PointerEvent::Down(down));
                 }
             }
         }
         Pointer::Released { x, y, button, pen } => {
-            let Some((side, count, button)) = with(|main| {
+            let Some((side, count, button)) = with(label, |main| {
                 let input = &mut main.input;
                 input.position = Point::new(x, y);
                 input.pen = pen;
@@ -433,11 +435,12 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                 return;
             };
             match side {
-                Side::Web => web(scale, |host, event| {
+                Side::Web => web(label, scale, |host, event| {
                     host.send_mouse_click_event(Some(event), button.cef(), 1, i32::from(count));
                 }),
                 Side::Canvas => {
-                    let Some((pointer, state)) = with(|main| main.pointer(scale, count)) else {
+                    let Some((pointer, state)) = with(label, |main| main.pointer(scale, count))
+                    else {
                         return;
                     };
                     let up = PointerButtonEvent {
@@ -445,11 +448,11 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                         pointer,
                         state,
                     };
-                    canvas(app, window, PointerEvent::Up(up));
+                    canvas(app, label, window, PointerEvent::Up(up));
                 }
             }
             // The drag over, the pointer belongs to the side it's over.
-            let over = with(|main| {
+            let over = with(label, |main| {
                 let input = &main.input;
                 input
                     .drag
@@ -458,55 +461,32 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                     .then(|| main.under(input.position))
             });
             if let Some(side) = over.flatten() {
-                hover(app, window, side);
+                hover(app, label, window, side);
             }
         }
         Pointer::Wheel { dx, dy, lines } => {
-            let Some(side) = with(|main| main.pointed()) else {
+            let Some(side) = with(label, |main| main.pointed()) else {
                 return;
             };
             match side {
                 Side::Web => {
-                    // Its sign is winit's. On Windows a line delta counts
-                    // lines, winit giving a notch the system's lines per
-                    // notch, three by default, and CEF scrolls 100 px for a
-                    // 120 delta, so 40 a line scrolls 100/3 px a line, as
-                    // Chrome does (`web_input_event_builders_win.cc`).
-                    // Elsewhere a line delta stays a 120 notch.
-                    //
-                    // TODO: `LINE` is fitted to CEF 154's
-                    // `send_mouse_wheel_event`, which takes the raw wheel
-                    // delta and knows neither the lines setting nor a page a
-                    // notch. CEF's API 15800 adds
-                    // `CefBrowserHost::SendWheelEvent`, which takes pixels
-                    // with their units and the notches (cefclient's
-                    // `SetOsrWindowsWheelDelta` in `osr_input_util.h`). Once
-                    // tauri-runtime-cef's CEF has it, send winit's lines at
-                    // 100/3 px each, or a page for `WHEEL_PAGESCROLL`, and
-                    // drop `LINE`.
                     const LINE: f32 = if cfg!(windows) { 40.0 } else { 120.0 };
                     let (dx, dy) = if lines {
                         (dx * LINE, dy * LINE)
                     } else {
                         (dx, dy)
                     };
-                    web(scale, |host, event| {
+                    web(label, scale, |host, event| {
                         host.send_mouse_wheel_event(Some(event), dx as i32, dy as i32);
                     });
                 }
                 Side::Canvas => {
-                    // The canvas takes a browser's sign, where a positive
-                    // delta moves the view down, against winit's, and a
-                    // line as far as the interface scrolls one above:
-                    // Chrome's 100/3 px on Windows, where winit counts the
-                    // system's lines a notch, and a notch's 100 px
-                    // elsewhere.
                     const LINE: f64 = if cfg!(windows) { 100.0 / 3.0 } else { 100.0 };
                     let line = if lines { LINE * scale } else { 1.0 };
                     let delta = ScrollDelta::PixelDelta(
                         (-f64::from(dx) * line, -f64::from(dy) * line).into(),
                     );
-                    let Some((pointer, state)) = with(|main| main.pointer(scale, 0)) else {
+                    let Some((pointer, state)) = with(label, |main| main.pointer(scale, 0)) else {
                         return;
                     };
                     let scroll = PointerScrollEvent {
@@ -514,14 +494,15 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                         delta,
                         state,
                     };
-                    canvas(app, window, PointerEvent::Scroll(scroll));
+                    canvas(app, label, window, PointerEvent::Scroll(scroll));
                 }
             }
         }
         Pointer::Pinch { delta } => {
             // The interface, which doesn't zoom, has no use for a pinch.
-            let on_canvas =
-                with(|main| (main.pointed() == Side::Canvas).then(|| main.pointer(scale, 0)));
+            let on_canvas = with(label, |main| {
+                (main.pointed() == Side::Canvas).then(|| main.pointer(scale, 0))
+            });
             let Some((pointer, state)) = on_canvas.flatten() else {
                 return;
             };
@@ -530,12 +511,12 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
                 gesture: PointerGesture::Pinch(delta),
                 state,
             };
-            canvas(app, window, PointerEvent::Gesture(pinch));
+            canvas(app, label, window, PointerEvent::Gesture(pinch));
         }
         Pointer::Left => {
-            if with(|main| main.input.drag.side().is_none()) == Some(true) {
-                hover(app, window, Side::Web);
-                web(scale, |host, event| {
+            if with(label, |main| main.input.drag.side().is_none()) == Some(true) {
+                hover(app, label, window, Side::Web);
+                web(label, scale, |host, event| {
                     host.send_mouse_move_event(Some(event), 1)
                 });
             }
@@ -547,8 +528,8 @@ pub fn pointer(app: &Arc<App>, window: &dyn Window, pointer: Pointer) {
 /// press on it, as Photoshop's document window takes the keys once clicked,
 /// and on to the page when the canvas leaves the key. Tab passed on moves the
 /// page's focus, so the page holds the keyboard after it.
-pub fn key(app: &Arc<App>, event: &KeyEvent) {
-    let taken = with(|main| {
+pub fn key(app: &Arc<App>, label: &str, event: &KeyEvent) {
+    let taken = with(label, |main| {
         // While the canvas types, it takes the keys unless a field of the
         // page's has them, as Photoshop's type takes them back after its
         // options bar.
@@ -561,14 +542,14 @@ pub fn key(app: &Arc<App>, event: &KeyEvent) {
     })
     .flatten();
     match taken {
-        Some(Ok(effects)) => return carry(app, effects),
+        Some(Ok(effects)) => return carry(app, label, effects),
         Some(Err(error)) => {
             tracing::error!("the canvas failed a key: {error:#}");
             return;
         }
         None => {}
     }
-    let held = with(|main| {
+    let held = with(label, |main| {
         if event.state == ElementState::Pressed
             && event.logical_key == WinitKey::Named(NamedKey::Tab)
         {
@@ -584,9 +565,9 @@ pub fn key(app: &Arc<App>, event: &KeyEvent) {
 
 /// Has the app carry out what the canvas answered, once the window is free
 /// again, and draws again, showing the page as its edits left it.
-pub(super) fn carry(app: &Arc<App>, effects: Vec<Effect>) {
-    let edited = app.handle(effects);
-    change(|main| {
+pub(super) fn carry(app: &Arc<App>, label: &str, effects: Vec<Effect>) {
+    let edited = app.handle(label, effects);
+    change(label, |main| {
         if let (Some(snapshot), Some(canvas)) = (edited, &mut main.canvas) {
             canvas.show(snapshot);
         }
@@ -619,23 +600,24 @@ fn keyboard_event(event: &KeyEvent, modifiers: Modifiers) -> KeyboardEvent {
 
 /// Moves the pointer to `side`: the side it leaves hears that it left, and
 /// the cursor becomes the new side's.
-fn hover(app: &Arc<App>, window: &dyn Window, side: Side) {
-    let Some(left) = with(|main| std::mem::replace(&mut main.input.hover, side)) else {
+fn hover(app: &Arc<App>, label: &str, window: &dyn Window, side: Side) {
+    let Some(left) = with(label, |main| std::mem::replace(&mut main.input.hover, side)) else {
         return;
     };
     if left == side {
         return;
     }
     match side {
-        Side::Canvas => web(window.scale_factor(), |host, event| {
+        Side::Canvas => web(label, window.scale_factor(), |host, event| {
             host.send_mouse_move_event(Some(event), 1);
         }),
         Side::Web => {
-            let Some((pointer, _)) = with(|main| main.pointer(window.scale_factor(), 0)) else {
+            let Some((pointer, _)) = with(label, |main| main.pointer(window.scale_factor(), 0))
+            else {
                 return;
             };
-            canvas(app, window, PointerEvent::Leave(pointer));
-            if let Some(cursor) = with(|main| main.web_cursor) {
+            canvas(app, label, window, PointerEvent::Leave(pointer));
+            if let Some(cursor) = with(label, |main| main.web_cursor) {
                 set_cursor(window, cursor);
             }
         }
@@ -644,8 +626,8 @@ fn hover(app: &Arc<App>, window: &dyn Window, side: Side) {
 
 /// Sends CEF a mouse event at the pointer, through the browser's host,
 /// once the window's borrow is over.
-fn web(scale: f64, send: impl FnOnce(&BrowserHost, &MouseEvent)) {
-    let sent = with(|main| Some((main.host()?, main.mouse_event(scale))));
+fn web(label: &str, scale: f64, send: impl FnOnce(&BrowserHost, &MouseEvent)) {
+    let sent = with(label, |main| Some((main.host()?, main.mouse_event(scale))));
     if let Some((host, event)) = sent.flatten() {
         send(&host, &event);
     }
@@ -654,9 +636,9 @@ fn web(scale: f64, send: impl FnOnce(&BrowserHost, &MouseEvent)) {
 /// Gives the canvas `event`, carries out what it answers, shows the page as
 /// its edit left it in the same redraw, and shows its cursor while the
 /// pointer is over it.
-fn canvas(app: &Arc<App>, window: &dyn Window, event: PointerEvent) {
+fn canvas(app: &Arc<App>, label: &str, window: &dyn Window, event: PointerEvent) {
     let left = matches!(event, PointerEvent::Leave(_));
-    let answer = with(|main| {
+    let answer = with(label, |main| {
         let canvas = main.canvas.as_mut()?;
         Some(
             canvas
@@ -669,7 +651,7 @@ fn canvas(app: &Arc<App>, window: &dyn Window, event: PointerEvent) {
             if !left {
                 set_cursor(window, cursor);
             }
-            carry(app, effects);
+            carry(app, label, effects);
         }
         Some(Err(error)) => tracing::error!("the canvas failed a pointer event: {error:#}"),
         None => {}
