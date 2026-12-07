@@ -105,6 +105,12 @@ pub(crate) struct Store {
 /// keeps WAL's index in memory, so there's no `-shm`.
 const JOURNALS: [&str; 2] = ["-wal", "-journal"];
 
+fn journal_path(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut journal = path.as_os_str().to_owned();
+    journal.push(suffix);
+    journal.into()
+}
+
 /// One writer holds a project for as long as it's open, and a second finds it
 /// locked at once rather than after a wait.
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
@@ -140,14 +146,52 @@ impl Store {
     pub(crate) fn remove(path: &Path) -> Result<()> {
         fs_err::remove_file(path)?;
         for suffix in JOURNALS {
-            let mut journal = path.as_os_str().to_owned();
-            journal.push(suffix);
+            let journal = journal_path(path, suffix);
             match fs_err::remove_file(journal) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error.into());
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// Renames a closed project file together with any SQLite journals beside it.
+    pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
+        fs_err::rename(from, to)?;
+        for suffix in JOURNALS {
+            let src = journal_path(from, suffix);
+            if src.exists() {
+                fs_err::rename(src, journal_path(to, suffix))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a closed project file (and any SQLite journals beside it) to `to`
+    /// and assigns the copy a fresh `ProjectId` so both projects can stay open
+    /// side by side without colliding.
+    pub(crate) fn duplicate(from: &Path, to: &Path) -> Result<()> {
+        let copy = || -> Result<()> {
+            fs_err::copy(from, to)?;
+            for suffix in JOURNALS {
+                let src = journal_path(from, suffix);
+                if src.exists() {
+                    fs_err::copy(src, journal_path(to, suffix))?;
+                }
+            }
+            let conn = Connection::open_with_flags(to, flags())?;
+            configure(&conn)?;
+            conn.execute(
+                "UPDATE project SET id = ?1",
+                params![ProjectId(Uuid::now_v7()).to_string()],
+            )?;
+            Ok(())
+        };
+        if let Err(error) = copy() {
+            let _ = Self::remove(to);
+            return Err(error);
         }
         Ok(())
     }

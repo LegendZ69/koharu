@@ -74,9 +74,70 @@ impl Library {
         }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn file_path(&self, name: &str) -> Result<PathBuf> {
+        self.path(name)
+    }
+
     pub fn delete(&self, name: &str) -> Result<()> {
         let path = self.path(name)?;
         Session::remove(&path).with_context(|| format!("failed to delete {}", path.display()))
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let to = to.trim();
+        let src = self.path(from)?;
+        let dst = self.path(to)?;
+        if from == to {
+            return Ok(());
+        }
+        ensure!(src.exists(), "no project named {from:?} exists");
+        let case_only = from.eq_ignore_ascii_case(to);
+        if !case_only && dst.exists() {
+            bail!("a project named {to:?} already exists");
+        }
+        Session::rename(&src, &dst)
+            .with_context(|| format!("failed to rename {} to {}", src.display(), dst.display()))
+    }
+
+    pub fn duplicate(&self, name: &str, new_name: Option<&str>) -> Result<String> {
+        let src = self.path(name)?;
+        ensure!(src.exists(), "no project named {name:?} exists");
+        let target = match new_name
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+        {
+            Some(explicit) => {
+                let dst = self.path(explicit)?;
+                if dst.exists() {
+                    bail!("a project named {explicit:?} already exists");
+                }
+                explicit.to_owned()
+            }
+            None => self.next_copy_name(name)?,
+        };
+        let dst = self.path(&target)?;
+        Session::duplicate(&src, &dst).with_context(|| {
+            format!("failed to duplicate {} to {}", src.display(), dst.display())
+        })?;
+        Ok(target)
+    }
+
+    fn next_copy_name(&self, name: &str) -> Result<String> {
+        for n in 1u32..=9999 {
+            let candidate = if n == 1 {
+                format!("{name} (copy)")
+            } else {
+                format!("{name} (copy {n})")
+            };
+            if !self.path(&candidate)?.exists() {
+                return Ok(candidate);
+            }
+        }
+        bail!("couldn't pick a free copy name for {name:?}")
     }
 
     /// A project's file, for a name that is a file name on every platform.

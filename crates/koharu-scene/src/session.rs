@@ -63,6 +63,18 @@ impl Session {
         Store::remove(path.as_ref())
     }
 
+    /// Renames a closed project file at `from` to `to`, with any SQLite
+    /// journals beside it.
+    pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+        Store::rename(from.as_ref(), to.as_ref())
+    }
+
+    /// Duplicates a closed project file at `from` to `to` with a fresh
+    /// `ProjectId`.
+    pub fn duplicate(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+        Store::duplicate(from.as_ref(), to.as_ref())
+    }
+
     fn assemble(store: Store, path: &Path, project: Project) -> Self {
         Self {
             store,
@@ -419,5 +431,44 @@ mod tests {
         assert_eq!(painted.tiles.len(), 64);
         session.undo().expect("undo").expect("a step");
         assert!(session.tiles(raster, None).expect("tiles").tiles.is_empty());
+    }
+
+    #[test]
+    fn rename_moves_project_and_duplicate_assigns_fresh_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = dir.path().join("first.khr");
+        let renamed = dir.path().join("second.khr");
+        let copied = dir.path().join("copy.khr");
+        let id = {
+            let mut session = Session::create(&original, Meta::default()).expect("create");
+            session
+                .apply(Edit {
+                    label: "add".to_owned(),
+                    ops: vec![
+                        serde_json::from_value(serde_json::json!({
+                            "op": "add_page",
+                            "index": 0,
+                            "size": { "width": 100, "height": 200 }
+                        }))
+                        .expect("op"),
+                    ],
+                })
+                .expect("apply");
+            session.id()
+        };
+
+        Session::rename(&original, &renamed).expect("rename");
+        assert!(!original.exists());
+        assert!(renamed.exists());
+        {
+            let session = Session::open(&renamed, Meta::default()).expect("open renamed");
+            assert_eq!(session.id(), id);
+            assert_eq!(session.project().pages().count(), 1);
+        }
+
+        Session::duplicate(&renamed, &copied).expect("duplicate");
+        let reopened = Session::open(&copied, Meta::default()).expect("open copy");
+        assert_ne!(reopened.id(), id);
+        assert_eq!(reopened.project().pages().count(), 1);
     }
 }
