@@ -307,6 +307,12 @@ impl Canvas {
         self.view.fit()
     }
 
+    /// Fills the viewport's width from the top of the page, kept across
+    /// scrolling, viewport changes, and page switches until zoom changes.
+    pub fn fit_width(&mut self) -> TranslateScale {
+        self.view.fit_width()
+    }
+
     /// The tool the host picked. A gesture in progress is cancelled, and
     /// typing is committed, as Photoshop commits type on another tool;
     /// returns what that commit does. The tool in use changes nothing, as

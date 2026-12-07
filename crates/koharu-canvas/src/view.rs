@@ -50,6 +50,15 @@ pub struct Camera {
     pub turn: f64,
     pub about_x: f64,
     pub about_y: f64,
+    pub fit_width: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fit {
+    #[default]
+    Page,
+    Width,
+    None,
 }
 
 pub(crate) struct View {
@@ -62,9 +71,8 @@ pub(crate) struct View {
     /// shows it, in radians, over the camera, as Photoshop's Rotate View
     /// turns the canvas and not the page.
     turn: f64,
-    /// Whether the camera follows the viewport's size, until the user moves
-    /// it.
-    fitted: bool,
+    /// How the camera follows the viewport's size and page changes.
+    fit: Fit,
     page: Size,
     /// Whether the rulers take the viewport's top and left, which the page
     /// then shows beside.
@@ -78,7 +86,7 @@ impl Default for View {
             scale: 1.0,
             camera: TranslateScale::default(),
             turn: 0.0,
-            fitted: true,
+            fit: Fit::Page,
             page: Size::ZERO,
             rulers: false,
         }
@@ -91,11 +99,10 @@ impl View {
         if viewport == self.viewport && scale == self.scale {
             return false;
         }
+        let (old_area, old_scale) = (self.area(), self.camera.scale);
         self.viewport = viewport;
         self.scale = scale;
-        if self.fitted {
-            self.fit();
-        }
+        self.refit(old_area, old_scale);
         true
     }
 
@@ -103,15 +110,46 @@ impl View {
     pub fn set_page(&mut self, page: Size, refit: bool) {
         self.page = page;
         if refit {
-            self.fit();
+            match self.fit {
+                Fit::Width => {
+                    self.fit_width();
+                }
+                Fit::Page | Fit::None => {
+                    self.fit();
+                }
+            }
         }
     }
 
     /// Shows or hides the rulers; a fitted page fits what they leave.
     pub fn set_rulers(&mut self, rulers: bool) {
+        let (old_area, old_scale) = (self.area(), self.camera.scale);
         self.rulers = rulers;
-        if self.fitted {
-            self.fit();
+        self.refit(old_area, old_scale);
+    }
+
+    fn refit(&mut self, old_area: Rect, old_scale: f64) {
+        match self.fit {
+            Fit::Page => {
+                self.fit();
+            }
+            Fit::Width => {
+                let old_y = self.camera.translation.y;
+                self.fit_width();
+                let area = self.area();
+                if !old_area.is_zero_area()
+                    && old_scale > 0.0
+                    && self.page.height * self.camera.scale > area.height()
+                {
+                    let page_y = (old_y - old_area.y0) / old_scale;
+                    let y = area.y0 + page_y * self.camera.scale;
+                    self.camera = self.clamped(TranslateScale::new(
+                        Vec2::new(self.camera.translation.x, y),
+                        self.camera.scale,
+                    ));
+                }
+            }
+            Fit::None => {}
         }
     }
 
@@ -149,6 +187,7 @@ impl View {
             turn: self.turn.to_degrees(),
             about_x: about.x / self.scale,
             about_y: about.y / self.scale,
+            fit_width: self.fit == Fit::Width,
         })
     }
 
@@ -159,10 +198,15 @@ impl View {
         self.set_camera(self.zoomed(self.area().center(), factor));
     }
 
-    /// Moves the camera, kept so some of the page stays in view.
+    /// Moves the camera, kept so some of the page stays in view. Pure panning
+    /// or scrolling keeps Fit Width active; changing zoom leaves it.
     pub fn set_camera(&mut self, camera: TranslateScale) {
+        let same_zoom = (camera.scale - self.camera.scale).abs()
+            <= f64::EPSILON * 4.0 * self.camera.scale.max(1.0);
         self.camera = self.clamped(camera);
-        self.fitted = false;
+        if !(self.fit == Fit::Width && same_zoom) {
+            self.fit = Fit::None;
+        }
     }
 
     /// The page contained in what shows it and centred, kept so as the
@@ -182,7 +226,29 @@ impl View {
                 )
             }
         };
-        self.fitted = true;
+        self.fit = Fit::Page;
+        self.camera
+    }
+
+    /// Fills the viewport's width from the top of the page (centred vertically
+    /// when shorter than the viewport), kept across scrolling, viewport
+    /// changes, and page switches until zoom changes or `fit` is called.
+    pub fn fit_width(&mut self) -> TranslateScale {
+        let area = self.area();
+        self.camera = match area.is_zero_area() || self.page.is_zero_area() {
+            true => TranslateScale::default(),
+            false => {
+                let zoom = (area.width() / self.page.width).max(f64::EPSILON);
+                let scaled_height = self.page.height * zoom;
+                let y = if scaled_height <= area.height() {
+                    area.y0 + (area.height() - scaled_height) * 0.5
+                } else {
+                    area.y0
+                };
+                TranslateScale::new(Vec2::new(area.x0, y), zoom)
+            }
+        };
+        self.fit = Fit::Width;
         self.camera
     }
 
@@ -319,5 +385,41 @@ mod tests {
             view.camera().translation,
             Vec2::new(1000.0 - 150.0, 150.0 - 3000.0)
         );
+    }
+
+    #[test]
+    fn fit_width_starts_at_top_and_stays_sticky_across_scroll_resize_and_page_switch() {
+        let mut view = View::default();
+        view.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0), 1.0);
+        view.set_page(Size::new(1000.0, 2000.0), true);
+        view.fit_width();
+        assert_eq!(view.camera().scale, 0.8);
+        assert_eq!(view.camera().translation, Vec2::new(0.0, 0.0));
+        assert!(view.placement().unwrap().fit_width);
+
+        // Vertical scrolling keeps fit_width active.
+        view.set_camera(TranslateScale::new(Vec2::new(0.0, -400.0), 0.8));
+        assert!(view.placement().unwrap().fit_width);
+
+        // Resizing updates width zoom and preserves the page's top offset.
+        view.set_viewport(Rect::new(0.0, 0.0, 1000.0, 600.0), 1.0);
+        assert_eq!(view.camera().scale, 1.0);
+        assert!((view.camera().translation.y - (-500.0)).abs() < 1e-9);
+        assert!(view.placement().unwrap().fit_width);
+
+        // Switching pages resets to the top of the new page in fit_width.
+        view.set_page(Size::new(500.0, 1000.0), true);
+        assert_eq!(view.camera().scale, 2.0);
+        assert_eq!(view.camera().translation, Vec2::new(0.0, 0.0));
+        assert!(view.placement().unwrap().fit_width);
+
+        // A short page centres vertically.
+        view.set_page(Size::new(1000.0, 200.0), true);
+        assert_eq!(view.camera().scale, 1.0);
+        assert_eq!(view.camera().translation, Vec2::new(0.0, 200.0));
+
+        // Changing zoom leaves fit_width.
+        view.zoom_to(1.5);
+        assert!(!view.placement().unwrap().fit_width);
     }
 }
