@@ -11,6 +11,8 @@ import { commands, type Tool } from '@koharu/ipc/protocol'
  * wherever the layout puts it, as Ctrl+0 is on AZERTY's unshifted 0, and a US punctuation key is
  * the key standing for it (see `useKeyboard`). */
 export const commandKeys = {
+  /** Opens a new editor window. */
+  newWindow: 'mod+n',
   undo: 'mod+z',
   redo: 'mod+shift+z',
   /** The clipboard's image, as a new page. */
@@ -19,8 +21,13 @@ export const commandKeys = {
   /** Of the area the marquee, the lasso, and the magic wand marked. */
   deselect: 'mod+d',
   delete: 'Delete',
+  /** Previous and next page in the editor. */
+  previousPage: 'PageUp',
+  nextPage: 'PageDown',
   /** Fit on Screen. */
   fit: 'mod+Digit0',
+  /** Fit Width: fills the canvas width from the top of the page. */
+  fitWidth: 'mod+Digit2',
   /** Photoshop's View → 100%. */
   actualSize: 'mod+Digit1',
   /** Photoshop's Zoom In and Zoom Out. */

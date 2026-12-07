@@ -1,27 +1,43 @@
 'use client'
 
 import { InferenceControl } from '@/components/editor/InferenceControl'
-import { send, usePage } from '@/lib/queries'
-import { pipelineStages, useKoharuStore, type PipelineScope } from '@/lib/store'
+import { send, usePage, useProject } from '@/lib/queries'
+import {
+  pipelineStages,
+  untranslatedPageIds,
+  useKoharuStore,
+  type PipelineScope,
+} from '@/lib/store'
 import { commands, type Stage, type Target } from '@koharu/ipc/protocol'
 
 export function CanvasCommandBar() {
+  const project = useProject().data
   const page = usePage().data
   const selectedPages = useKoharuStore((state) => state.selectedPages)
-  const jobs = useKoharuStore((state) => state.jobs)
-  const running = Object.values(jobs).find((job) => job.state === 'running')
+  const processingStages = useKoharuStore((state) => state.processingStages)
+  const pages = project?.pages ?? []
+  const untranslated = untranslatedPageIds(pages, processingStages)
 
   const run = (selection: PipelineScope, stages: Stage[]) => {
-    const target: Target = selection === 'project' ? 'project' : { pages: selectedPages }
-    // A run takes its stages in the pipeline's order, whichever order they were picked in.
     const ordered = pipelineStages.filter((stage) => stages.includes(stage))
+    let target: Target
+    if (selection === 'project') {
+      target = 'project'
+    } else if (selection === 'untranslated-pages') {
+      const pending = untranslatedPageIds(pages, ordered)
+      if (pending.length === 0) return
+      target = { pages: pending }
+    } else {
+      if (selectedPages.length === 0) return
+      target = { pages: selectedPages }
+    }
     send(commands.runPipeline, target, ordered)
   }
 
   return (
     <header className='flex h-10 shrink-0 items-center gap-2 border-b border-border/80 bg-[var(--surface-toolbar)] px-2.5'>
       <div className='min-w-0 flex-1' />
-      <InferenceControl disabled={!page || Boolean(running)} onRun={run} />
+      <InferenceControl disabled={!page} untranslatedCount={untranslated.length} onRun={run} />
     </header>
   )
 }

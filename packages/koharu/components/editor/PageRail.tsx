@@ -60,13 +60,16 @@ export function PageRail() {
   const selectPages = useKoharuStore((state) => state.selectPages)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
+  const jobs = useKoharuStore((state) => state.jobs)
   const { importPages, importing } = useImportPages()
   const anchor = useRef<number | null>(null)
   // A page being dragged, and the place of the page it's over.
   const [dragged, setDragged] = useState<{ page: string; target: number | null } | null>(null)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
-  // The page Delete asks about, kept while its dialog closes so the dialog still names it.
-  const [pageToDelete, setPageToDelete] = useState<{ page: string; number: number } | null>(null)
+  // The page(s) Delete asks about, kept while its dialog closes so the dialog still names them.
+  const [pagesToDelete, setPagesToDelete] = useState<{ pages: string[]; number: number } | null>(
+    null,
+  )
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const pageList = useRef<HTMLDivElement>(null)
   const pageVirtualizer = useVirtualizer({
@@ -82,6 +85,29 @@ export function PageRail() {
         callback({ width: rect.width || 240, height: rect.height || 600 }),
       ),
   })
+
+  const activeIndex = pages.findIndex((page) => page.id === active)
+  useEffect(() => {
+    if (activeIndex >= 0) {
+      pageVirtualizer.scrollToIndex(activeIndex, { align: 'auto' })
+    }
+  }, [activeIndex, pageVirtualizer])
+
+  const failedIds = [
+    ...new Set(
+      Object.values(jobs)
+        .filter((job) => job.state === 'failed')
+        .flatMap((job) => job.failed),
+    ),
+  ].filter((id) => pages.some((page) => page.id === id))
+  const untranslatedIds = pages
+    .filter((page) => page.texts === 0 || page.translated < page.texts)
+    .map((page) => page.id)
+
+  const targetPagesFor = (pageId: string) =>
+    selected.length > 1 && selected.includes(pageId)
+      ? pages.map((item) => item.id).filter((id) => selected.includes(id))
+      : [pageId]
 
   const select = (index: number, additive: boolean, range: boolean) => {
     const page = pages[index]
@@ -109,10 +135,10 @@ export function PageRail() {
   }
 
   const deletion = useMutation({
-    mutationFn: (page: string) => deletePages([page]),
-    onSuccess: (_, page) => {
-      selectPages(selected.filter((selectedPage) => selectedPage !== page))
-      if (active === page) selectLayers([])
+    mutationFn: (ids: string[]) => deletePages(ids),
+    onSuccess: (_, ids) => {
+      selectPages(selected.filter((selectedPage) => !ids.includes(selectedPage)))
+      if (active && ids.includes(active)) selectLayers([])
     },
   })
 
@@ -146,6 +172,59 @@ export function PageRail() {
             >
               {t('navigator.selected', { count: selected.length })}
             </span>
+          )}
+          {pages.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon-xs'
+                    aria-label={t('navigator.selectMenu')}
+                    className={cn(
+                      'size-6 shrink-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                      selected.length <= 1 ? 'ml-auto' : 'ml-1',
+                    )}
+                  />
+                }
+              >
+                <MoreHorizontal className='size-3.5' />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align='end' className={pageMenu}>
+                <DropdownMenuItem
+                  className={pageMenuItem}
+                  onClick={() => selectPages(pages.map((item) => item.id))}
+                >
+                  {t('navigator.selectAll')}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className={pageMenuItem}
+                  disabled={untranslatedIds.length === 0}
+                  onClick={() => selectPages(untranslatedIds)}
+                >
+                  {t('navigator.selectUntranslated', { count: untranslatedIds.length })}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  className={pageMenuItem}
+                  disabled={failedIds.length === 0}
+                  onClick={() => selectPages(failedIds)}
+                >
+                  {t('navigator.selectFailed', { count: failedIds.length })}
+                </DropdownMenuItem>
+                {selected.length > 1 && active && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      className={pageMenuItem}
+                      onClick={() => selectPages([active])}
+                    >
+                      {t('navigator.clearSelection')}
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
         </header>
 
@@ -207,9 +286,15 @@ export function PageRail() {
                         dragged={dragged?.page === page.id}
                         target={dragged !== null && dragged.target === index}
                         onSelect={(additive, range) => select(index, additive, range)}
-                        onRun={(stage) => send(commands.runPipeline, { pages: [page.id] }, [stage])}
+                        actionCount={targetPagesFor(page.id).length}
+                        onRun={(stage) =>
+                          send(commands.runPipeline, { pages: targetPagesFor(page.id) }, [stage])
+                        }
                         onDelete={() => {
-                          setPageToDelete({ page: page.id, number: index + 1 })
+                          setPagesToDelete({
+                            pages: targetPagesFor(page.id),
+                            number: index + 1,
+                          })
                           setConfirmingDelete(true)
                         }}
                       />
@@ -246,9 +331,11 @@ export function PageRail() {
           <AlertDialogHeader>
             <AlertDialogTitle>{t('navigator.deleteTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
-              {t('navigator.deleteDescription', {
-                page: t('navigator.pageNumber', { number: pageToDelete?.number }),
-              })}
+              {pagesToDelete && pagesToDelete.pages.length > 1
+                ? t('navigator.deleteManyDescription', { count: pagesToDelete.pages.length })
+                : t('navigator.deleteDescription', {
+                    page: t('navigator.pageNumber', { number: pagesToDelete?.number }),
+                  })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -257,7 +344,7 @@ export function PageRail() {
               variant='destructive'
               onClick={() => {
                 setConfirmingDelete(false)
-                if (pageToDelete !== null) deletion.mutate(pageToDelete.page)
+                if (pagesToDelete !== null) deletion.mutate(pagesToDelete.pages)
               }}
             >
               {t('navigator.delete')}
@@ -319,6 +406,7 @@ function PageItem({
   revision,
   active,
   selected,
+  actionCount,
   dragged,
   target,
   onSelect,
@@ -332,6 +420,7 @@ function PageItem({
   revision: string | undefined
   active: boolean
   selected: boolean
+  actionCount: number
   dragged: boolean
   target: boolean
   onSelect: (additive: boolean, range: boolean) => void
@@ -411,6 +500,7 @@ function PageItem({
                   <PageActions
                     Item={DropdownMenuItem}
                     Separator={DropdownMenuSeparator}
+                    count={actionCount}
                     onRun={onRun}
                     onDelete={onDelete}
                   />
@@ -429,6 +519,7 @@ function PageItem({
         <PageActions
           Item={ContextMenuItem}
           Separator={ContextMenuSeparator}
+          count={actionCount}
           onRun={onRun}
           onDelete={onDelete}
         />
@@ -486,25 +577,30 @@ const pageMenuItem =
 function PageActions({
   Item,
   Separator,
+  count,
   onRun,
   onDelete,
 }: {
   Item: typeof DropdownMenuItem | typeof ContextMenuItem
   Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator
+  count: number
   onRun: (stage: Stage) => void
   onDelete: () => void
 }) {
   const { t } = useTranslation()
+  const suffix = count > 1 ? ` (${count})` : ''
   return (
     <>
       {pipelineStages.map((stage) => (
         <Item key={stage} className={pageMenuItem} onClick={() => onRun(stage)}>
           {t(`navigator.run.${stage}`)}
+          {suffix}
         </Item>
       ))}
       <Separator />
       <Item variant='destructive' className={pageMenuItem} onClick={onDelete}>
         {t('navigator.delete')}
+        {suffix}
       </Item>
     </>
   )

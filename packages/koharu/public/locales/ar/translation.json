@@ -19,7 +19,8 @@
     "stop": "إيقاف",
     "timeLeft": "بقي نحو {{time}}",
     "title": "النشاط",
-    "waitingForConnection": "في انتظار الاتصال…"
+    "waitingForConnection": "في انتظار الاتصال…",
+    "retry": "إعادة المحاولة"
   },
   "agent": {
     "cancel": "إلغاء",
@@ -192,7 +193,8 @@
     "scope": "النطاق",
     "scopeShort": {
       "project": "مشروع",
-      "selected-pages": "التحديد"
+      "selected-pages": "التحديد",
+      "untranslated-pages": "غير مترجمة"
     },
     "selectPagesFirst": "حدّد الصفحات أولًا",
     "selectedCount": "{{count}} من الصفحات المحدّدة",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} من المراحل",
     "stages": "المراحل",
     "stop": "إيقاف",
-    "stopProcessing": "إيقاف المعالجة"
+    "stopProcessing": "إيقاف المعالجة",
+    "allTranslated": "تمت ترجمة جميع الصفحات",
+    "untranslatedCount": "{{count}} صفحة غير مترجمة",
+    "untranslatedPages": "الصفحات غير المترجمة",
+    "untranslatedCount_one": "{{count}} صفحة غير مترجمة",
+    "untranslatedCount_other": "{{count}} صفحة غير مترجمة"
   },
   "inspector": {
     "alignBottom": "محاذاة للأسفل",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "استخدام الأنماط الافتراضية",
     "view": "عرض",
     "zoomIn": "تكبير",
-    "zoomOut": "تصغير"
+    "zoomOut": "تصغير",
+    "fitWidth": "ملاءمة العرض",
+    "newWindow": "نافذة جديدة"
   },
   "model": {
     "baseUrl": "عنوان URL الأساسي",
@@ -372,7 +381,13 @@
       "translate": "ترجمة"
     },
     "selected": "{{count}} محدّد",
-    "translated": "تمت ترجمة {{translated}} من {{total}}"
+    "translated": "تمت ترجمة {{translated}} من {{total}}",
+    "clearSelection": "إلغاء التحديد",
+    "deleteManyDescription": "سيؤدي هذا إلى حذف {{count}} صفحة محددة وطبقاتها. يمكنك التراجع عن ذلك.",
+    "selectAll": "تحديد كل الصفحات",
+    "selectFailed": "تحديد الصفحات الفاشلة ({{count}})",
+    "selectMenu": "إجراءات تحديد الصفحات",
+    "selectUntranslated": "تحديد غير المترجمة ({{count}})"
   },
   "outputPicker": {
     "noResults": "لا توجد لغات تطابق هذا البحث.",
@@ -407,7 +422,10 @@
     "noPages": "لا توجد صفحات بعد",
     "previous": "الصفحة السابقة",
     "read": "قراءة",
-    "rtl": "من اليمين إلى اليسار"
+    "rtl": "من اليمين إلى اليسار",
+    "jumpToPage": "الانتقال إلى صفحة",
+    "singlePage": "صفحة واحدة",
+    "spread": "صفحتان متقابلتان"
   },
   "reasoning": {
     "high": "عالٍ",
@@ -532,7 +550,17 @@
         "reasoningDescription": "استخدام تفكير النموذج أثناء الترجمة.",
         "targetLanguageDescription": "اختر اللغة التي تُترجم إليها النصوص.",
         "vision": "الرؤية",
-        "visionDescription": "تزويد النموذج اللغوي بصور الصفحات أثناء الترجمة."
+        "visionDescription": "تزويد النموذج اللغوي بصور الصفحات أثناء الترجمة.",
+        "batchModes": {
+          "all": "كل الصفحات",
+          "auto": "تلقائي",
+          "custom": "مخصص",
+          "halving": "تقسيم للنصف",
+          "single": "صفحة واحدة"
+        },
+        "batchPages": "الصفحات لكل طلب",
+        "batching": "الترجمة بالدفعات",
+        "batchingDescription": "تجميع عدة صفحات في طلب ترجمة واحد. تبقى لكل صفحة خطوة تراجع مستقلة."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "تُخزَّن المشاريع محليًا على هذا الكمبيوتر.",
     "title": "المشاريع",
     "views": "العرض",
-    "yourProjects": "مشاريعك"
+    "yourProjects": "مشاريعك",
+    "duplicateAction": "تكرار",
+    "openFolder": "فتح مجلد المشاريع",
+    "openInNewWindow": "فتح في نافذة جديدة",
+    "renameAction": "إعادة تسمية",
+    "renameTitle": "إعادة تسمية المشروع",
+    "revealAction": "إظهار في مدير الملفات"
   },
   "startup": {
     "description": "جارٍ تحميل بيئات الذكاء الاصطناعي المحلية وتحضير مساحة العمل. قد يستغرق التشغيل الأول لحظة.",
@@ -610,13 +644,25 @@
     "title": "تحضير Koharu"
   },
   "status": {
-    "zoom": "تكبير"
+    "zoom": "تكبير",
+    "translatedTotal": "تمت ترجمة {{translated}} / {{total}} ({{percent}}%)",
+    "zoomPresets": "إعدادات التكبير"
   },
   "story": {
     "noText": "لا يوجد نص في هذه الصفحة.",
     "sfx": "مؤثر صوتي",
     "title": "القصة",
-    "translate": "ترجمة {{name}}"
+    "translate": "ترجمة {{name}}",
+    "matchCase": "مطابقة حالة الأحرف",
+    "nextMatch": "النتيجة التالية",
+    "noMatches": "لا توجد نتائج",
+    "previousMatch": "النتيجة السابقة",
+    "replace": "استبدال",
+    "replaceAll": "استبدال الكل",
+    "replacePlaceholder": "استبدال بـ…",
+    "searchPlaceholder": "بحث في القصة…",
+    "toggleReplace": "بحث واستبدال",
+    "untranslatedOnly": "إظهار غير المترجمة فقط"
   },
   "styles": {
     "clearOverrides": "مسح التجاوزات",

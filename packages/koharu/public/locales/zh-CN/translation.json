@@ -19,7 +19,8 @@
     "stop": "停止",
     "timeLeft": "剩余约 {{time}}",
     "title": "活动",
-    "waitingForConnection": "正在等待连接…"
+    "waitingForConnection": "正在等待连接…",
+    "retry": "重试"
   },
   "agent": {
     "cancel": "取消",
@@ -192,7 +193,8 @@
     "scope": "范围",
     "scopeShort": {
       "project": "项目",
-      "selected-pages": "所选内容"
+      "selected-pages": "所选内容",
+      "untranslated-pages": "未翻译"
     },
     "selectPagesFirst": "请先选择页面",
     "selectedCount": "已选择 {{count}} 个页面",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} 个阶段",
     "stages": "阶段",
     "stop": "停止",
-    "stopProcessing": "停止处理"
+    "stopProcessing": "停止处理",
+    "allTranslated": "所有页面均已翻译",
+    "untranslatedCount": "{{count}} 个未翻译页面",
+    "untranslatedPages": "未翻译页面",
+    "untranslatedCount_one": "{{count}} 个未翻译页面",
+    "untranslatedCount_other": "{{count}} 个未翻译页面"
   },
   "inspector": {
     "alignBottom": "底端对齐",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "使用默认书体",
     "view": "视图",
     "zoomIn": "放大",
-    "zoomOut": "缩小"
+    "zoomOut": "缩小",
+    "fitWidth": "适合宽度",
+    "newWindow": "新建窗口"
   },
   "model": {
     "baseUrl": "基础 URL",
@@ -372,7 +381,13 @@
       "translate": "翻译"
     },
     "selected": "已选择 {{count}}",
-    "translated": "已翻译 {{translated}}/{{total}}"
+    "translated": "已翻译 {{translated}}/{{total}}",
+    "clearSelection": "取消选择",
+    "deleteManyDescription": "将删除所选的 {{count}} 个页面及其图层。此操作可撤销。",
+    "selectAll": "全选页面",
+    "selectFailed": "选择失败页面 ({{count}})",
+    "selectMenu": "页面选择操作",
+    "selectUntranslated": "选择未翻译页面 ({{count}})"
   },
   "outputPicker": {
     "noResults": "没有与此搜索匹配的语言。",
@@ -407,7 +422,10 @@
     "noPages": "还没有页面",
     "previous": "上一页",
     "read": "阅读",
-    "rtl": "从右到左"
+    "rtl": "从右到左",
+    "jumpToPage": "跳转到页面",
+    "singlePage": "单页",
+    "spread": "双页跨页"
   },
   "reasoning": {
     "high": "高",
@@ -532,7 +550,17 @@
         "reasoningDescription": "翻译时使用模型推理。",
         "targetLanguageDescription": "选择文本要翻译成的语言。",
         "vision": "视觉",
-        "visionDescription": "翻译时将页面图像输入给 LLM。"
+        "visionDescription": "翻译时将页面图像输入给 LLM。",
+        "batchModes": {
+          "all": "全部页面",
+          "auto": "自动",
+          "custom": "自定义",
+          "halving": "折半重试",
+          "single": "单页"
+        },
+        "batchPages": "每次请求页数",
+        "batching": "批量翻译",
+        "batchingDescription": "将多页合并到一次翻译请求中。每页仍会作为独立的撤销步骤保存。"
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "项目存储在这台电脑上。",
     "title": "项目",
     "views": "视图",
-    "yourProjects": "你的项目"
+    "yourProjects": "你的项目",
+    "duplicateAction": "创建副本",
+    "openFolder": "打开项目文件夹",
+    "openInNewWindow": "在新窗口中打开",
+    "renameAction": "重命名",
+    "renameTitle": "重命名项目",
+    "revealAction": "在文件管理器中显示"
   },
   "startup": {
     "description": "正在加载本地 AI 运行时并准备工作区。首次启动可能需要一些时间。",
@@ -610,13 +644,25 @@
     "title": "正在准备 Koharu"
   },
   "status": {
-    "zoom": "缩放"
+    "zoom": "缩放",
+    "translatedTotal": "已翻译 {{translated}} / {{total}} ({{percent}}%)",
+    "zoomPresets": "缩放预设"
   },
   "story": {
     "noText": "此页面上没有文字。",
     "sfx": "音效",
     "title": "故事",
-    "translate": "翻译 {{name}}"
+    "translate": "翻译 {{name}}",
+    "matchCase": "区分大小写",
+    "nextMatch": "下一个匹配项",
+    "noMatches": "无匹配项",
+    "previousMatch": "上一个匹配项",
+    "replace": "替换",
+    "replaceAll": "全部替换",
+    "replacePlaceholder": "替换为…",
+    "searchPlaceholder": "在文本中查找…",
+    "toggleReplace": "查找和替换",
+    "untranslatedOnly": "仅显示未翻译"
   },
   "styles": {
     "clearOverrides": "清除覆盖",

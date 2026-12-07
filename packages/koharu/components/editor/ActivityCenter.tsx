@@ -265,22 +265,56 @@ function bytes(count: number, locale: string, per = ''): string {
 function JobItem({ job }: { job: Job }) {
   const { t } = useTranslation()
   const dismiss = useKoharuStore((state) => state.dismissJob)
+  const selectPages = useKoharuStore((state) => state.selectPages)
+  const selectLayers = useKoharuStore((state) => state.selectLayers)
   // Numbered by position in the rail, so the row says where in the run this is.
-  const pages = usePages(job.page !== null).data
-  const detail = (job.state === 'failed' ? job.failed : [job.page])
-    .map((id) => pages?.findIndex((page) => page.id === id) ?? -1)
-    .filter((index) => index >= 0)
-    .map((index) => t('navigator.pageNumber', { number: index + 1 }))
-    .join(', ')
+  const pages = usePages(job.page !== null || job.failed.length > 0).data
+  const failedPages = job.failed
+    .map((id) => ({ id, index: pages?.findIndex((page) => page.id === id) ?? -1 }))
+    .filter((entry) => entry.index >= 0)
+  const jumpTo = (id: string) => {
+    selectPages([id])
+    selectLayers([])
+    send(commands.show, id, null)
+  }
+  const retryFailed = () => {
+    const ids = failedPages.map((entry) => entry.id)
+    if (ids.length === 0) return
+    const stages =
+      job.failedStages.length > 0 ? job.failedStages : useKoharuStore.getState().processingStages
+    dismiss(String(job.id))
+    send(commands.runPipeline, { pages: ids }, stages)
+  }
   if (job.state === 'failed') {
     return (
       <Failure
         message={job.error || t('activity.processingFailed')}
-        detail={detail}
+        detail={
+          failedPages.length > 0 ? (
+            <div className='mt-1 flex flex-wrap gap-1'>
+              {failedPages.map(({ id, index }) => (
+                <button
+                  key={id}
+                  type='button'
+                  className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
+                  onClick={() => jumpTo(id)}
+                >
+                  {t('navigator.pageNumber', { number: index + 1 })}
+                </button>
+              ))}
+            </div>
+          ) : undefined
+        }
+        onRetry={failedPages.length > 0 ? retryFailed : undefined}
         onDismiss={() => dismiss(String(job.id))}
       />
     )
   }
+  const detail = [job.page]
+    .map((id) => pages?.findIndex((page) => page.id === id) ?? -1)
+    .filter((index) => index >= 0)
+    .map((index) => t('navigator.pageNumber', { number: index + 1 }))
+    .join(', ')
   return (
     <ProgressRow
       icon={<span className='mt-1.5 size-1.5 justify-self-center rounded-full bg-primary' />}
@@ -296,7 +330,7 @@ function JobItem({ job }: { job: Job }) {
           variant='ghost'
           className='-mt-1'
           aria-label={t('activity.stop')}
-          onClick={() => send(commands.stopPipeline)}
+          onClick={() => send(commands.stopPipeline, job.id)}
         >
           <Square className='size-2.5 fill-current' />
         </Button>
@@ -355,10 +389,12 @@ function ProgressRow({
 function Failure({
   message,
   detail,
+  onRetry,
   onDismiss,
 }: {
   message: string
-  detail?: string
+  detail?: ReactNode
+  onRetry?: () => void
   onDismiss: () => void
 }) {
   const { t } = useTranslation()
@@ -368,18 +404,26 @@ function Failure({
       <CircleAlert className='mt-0.5 size-3.5 justify-self-center text-destructive' />
       <div className='min-w-0'>
         <p className='max-h-60 overflow-y-auto wrap-anywhere text-destructive'>{message}</p>
-        {detail ? (
+        {typeof detail === 'string' ? (
           <p className='mt-0.5 truncate text-[10px] text-muted-foreground'>{detail}</p>
-        ) : null}
+        ) : (
+          detail
+        )}
       </div>
-      <Button
-        size='xs'
-        variant='outline'
-        className='-mt-1'
-        onClick={() => void navigator.clipboard.writeText(message).then(() => setCopied(true))}
-      >
-        {t(copied ? 'common.copied' : 'common.copy')}
-      </Button>
+      <div className='-mt-1 flex items-center gap-1'>
+        {onRetry && (
+          <Button size='xs' variant='outline' onClick={onRetry}>
+            {t('activity.retry')}
+          </Button>
+        )}
+        <Button
+          size='xs'
+          variant='outline'
+          onClick={() => void navigator.clipboard.writeText(message).then(() => setCopied(true))}
+        >
+          {t(copied ? 'common.copied' : 'common.copy')}
+        </Button>
+      </div>
       <Button
         size='icon-xs'
         variant='ghost'

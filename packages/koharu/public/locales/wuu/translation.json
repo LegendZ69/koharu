@@ -19,7 +19,8 @@
     "stop": "停止",
     "timeLeft": "还剩大约 {{time}}",
     "title": "活动",
-    "waitingForConnection": "来勒等连接…"
+    "waitingForConnection": "来勒等连接…",
+    "retry": "重试"
   },
   "agent": {
     "cancel": "取消",
@@ -192,7 +193,8 @@
     "scope": "范围",
     "scopeShort": {
       "project": "项目",
-      "selected-pages": "拣中个页面"
+      "selected-pages": "拣中个页面",
+      "untranslated-pages": "未翻译"
     },
     "selectPagesFirst": "先选页面",
     "selectedCount": "拣中个页面：{{count}} 页",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} 个阶段",
     "stages": "阶段",
     "stop": "停止",
-    "stopProcessing": "停止处理"
+    "stopProcessing": "停止处理",
+    "allTranslated": "所有页面侪翻译好哉",
+    "untranslatedCount": "{{count}} 页未翻译",
+    "untranslatedPages": "未翻译页面",
+    "untranslatedCount_one": "{{count}} 页未翻译",
+    "untranslatedCount_other": "{{count}} 页未翻译"
   },
   "inspector": {
     "alignBottom": "底端对齐",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "使用默认书体",
     "view": "视图",
     "zoomIn": "放大",
-    "zoomOut": "缩小"
+    "zoomOut": "缩小",
+    "fitWidth": "适合宽度",
+    "newWindow": "新开窗口"
   },
   "model": {
     "baseUrl": "基础 URL",
@@ -372,7 +381,13 @@
       "translate": "翻译"
     },
     "selected": "拣中个页面：{{count}} 页",
-    "translated": "译好 {{translated}}/{{total}}"
+    "translated": "译好 {{translated}}/{{total}}",
+    "clearSelection": "取消选择",
+    "deleteManyDescription": "要删脱选好个 {{count}} 页搭伊拉个图层。好撤销个。",
+    "selectAll": "全选页面",
+    "selectFailed": "选失败页面 ({{count}})",
+    "selectMenu": "页面选择操作",
+    "selectUntranslated": "选未翻译页面 ({{count}})"
   },
   "outputPicker": {
     "noResults": "呒没搭搿个搜索对得上个语言。",
@@ -407,7 +422,10 @@
     "noPages": "还呒没页面",
     "previous": "上一页",
     "read": "看",
-    "rtl": "从右到左"
+    "rtl": "从右到左",
+    "jumpToPage": "跳到页面",
+    "singlePage": "单页",
+    "spread": "双页"
   },
   "reasoning": {
     "high": "高",
@@ -532,7 +550,17 @@
         "reasoningDescription": "翻译个辰光用模型推理。",
         "targetLanguageDescription": "选译文要用个目标语言。",
         "vision": "视觉",
-        "visionDescription": "翻译个辰光，也拿页面图像输入畀 LLM。"
+        "visionDescription": "翻译个辰光，也拿页面图像输入畀 LLM。",
+        "batchModes": {
+          "all": "全部页面",
+          "auto": "自动",
+          "custom": "自定义",
+          "halving": "对半拆",
+          "single": "单页"
+        },
+        "batchPages": "每趟请求页数",
+        "batching": "批量翻译",
+        "batchingDescription": "拿几页合勒一淘发一趟翻译请求。每页还是单独一步撤销。"
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "项目保存在本机里向。",
     "title": "项目",
     "views": "视图",
-    "yourProjects": "侬个项目"
+    "yourProjects": "侬个项目",
+    "duplicateAction": "复制副本",
+    "openFolder": "打开项目文件夹",
+    "openInNewWindow": "勒新窗口打开",
+    "renameAction": "改名字",
+    "renameTitle": "改项目名字",
+    "revealAction": "勒文件管理器里显示"
   },
   "startup": {
     "description": "来勒加载本地 AI 运行时搭准备工作区。头一趟启动作兴要等一歇。",
@@ -610,13 +644,25 @@
     "title": "来勒准备 Koharu"
   },
   "status": {
-    "zoom": "缩放"
+    "zoom": "缩放",
+    "translatedTotal": "已翻 {{translated}} / {{total}} ({{percent}}%)",
+    "zoomPresets": "缩放预设"
   },
   "story": {
     "noText": "箇页浪呒没文字。",
     "sfx": "音效",
     "title": "故事",
-    "translate": "翻译 {{name}}"
+    "translate": "翻译 {{name}}",
+    "matchCase": "区分大小写",
+    "nextMatch": "下一个匹配",
+    "noMatches": "寻弗着",
+    "previousMatch": "上一个匹配",
+    "replace": "替换",
+    "replaceAll": "全部替换",
+    "replacePlaceholder": "换成…",
+    "searchPlaceholder": "勒文本里寻…",
+    "toggleReplace": "寻搭换",
+    "untranslatedOnly": "只看未翻译"
   },
   "styles": {
     "clearOverrides": "清脱覆盖",

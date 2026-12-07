@@ -19,7 +19,8 @@
     "stop": "Dừng",
     "timeLeft": "còn khoảng {{time}}",
     "title": "Hoạt động",
-    "waitingForConnection": "Đang chờ kết nối…"
+    "waitingForConnection": "Đang chờ kết nối…",
+    "retry": "Thử lại"
   },
   "agent": {
     "cancel": "Hủy",
@@ -192,7 +193,8 @@
     "scope": "Phạm vi",
     "scopeShort": {
       "project": "Dự án",
-      "selected-pages": "Trang đã chọn"
+      "selected-pages": "Trang đã chọn",
+      "untranslated-pages": "Chưa dịch"
     },
     "selectPagesFirst": "Hãy chọn trang trước",
     "selectedCount": "Đã chọn {{count}} trang",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} bước",
     "stages": "Các bước",
     "stop": "Dừng",
-    "stopProcessing": "Dừng xử lý"
+    "stopProcessing": "Dừng xử lý",
+    "allTranslated": "Mọi trang đã được dịch",
+    "untranslatedCount": "{{count}} trang chưa dịch",
+    "untranslatedPages": "Các trang chưa dịch",
+    "untranslatedCount_one": "{{count}} trang chưa dịch",
+    "untranslatedCount_other": "{{count}} trang chưa dịch"
   },
   "inspector": {
     "alignBottom": "Căn dưới",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "Dùng kiểu chữ mặc định",
     "view": "Hiển thị",
     "zoomIn": "Phóng to",
-    "zoomOut": "Thu nhỏ"
+    "zoomOut": "Thu nhỏ",
+    "fitWidth": "Vừa chiều rộng",
+    "newWindow": "Cửa sổ mới"
   },
   "model": {
     "baseUrl": "URL cơ sở",
@@ -372,7 +381,13 @@
       "translate": "Dịch"
     },
     "selected": "Đã chọn {{count}}",
-    "translated": "Đã dịch {{translated}}/{{total}}"
+    "translated": "Đã dịch {{translated}}/{{total}}",
+    "clearSelection": "Bỏ chọn",
+    "deleteManyDescription": "Thao tác này sẽ xóa {{count}} trang đã chọn và các lớp của chúng. Bạn có thể hoàn tác.",
+    "selectAll": "Chọn tất cả trang",
+    "selectFailed": "Chọn trang lỗi ({{count}})",
+    "selectMenu": "Thao tác chọn trang",
+    "selectUntranslated": "Chọn trang chưa dịch ({{count}})"
   },
   "outputPicker": {
     "noResults": "Không tìm thấy ngôn ngữ phù hợp.",
@@ -407,7 +422,10 @@
     "noPages": "Chưa có trang nào",
     "previous": "Trang trước",
     "read": "Đọc",
-    "rtl": "Từ phải sang trái"
+    "rtl": "Từ phải sang trái",
+    "jumpToPage": "Chuyển đến trang",
+    "singlePage": "Một trang",
+    "spread": "Hai trang đôi"
   },
   "reasoning": {
     "high": "Cao",
@@ -532,7 +550,17 @@
         "reasoningDescription": "Cho phép mô hình suy luận khi dịch.",
         "targetLanguageDescription": "Chọn ngôn ngữ cho bản dịch.",
         "vision": "Đọc hình ảnh",
-        "visionDescription": "Gửi kèm ảnh trang truyện cho mô hình ngôn ngữ khi dịch."
+        "visionDescription": "Gửi kèm ảnh trang truyện cho mô hình ngôn ngữ khi dịch.",
+        "batchModes": {
+          "all": "Tất cả trang",
+          "auto": "Tự động",
+          "custom": "Tùy chỉnh",
+          "halving": "Chia đôi khi quá tải",
+          "single": "Từng trang"
+        },
+        "batchPages": "Số trang mỗi yêu cầu",
+        "batching": "Dịch theo lô",
+        "batchingDescription": "Gộp nhiều trang vào một yêu cầu dịch. Mỗi trang vẫn lưu thành một bước hoàn tác riêng."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "Các dự án được lưu trên máy tính này.",
     "title": "Dự án",
     "views": "Hiển thị",
-    "yourProjects": "Dự án của bạn"
+    "yourProjects": "Dự án của bạn",
+    "duplicateAction": "Nhân bản",
+    "openFolder": "Mở thư mục dự án",
+    "openInNewWindow": "Mở trong cửa sổ mới",
+    "renameAction": "Đổi tên",
+    "renameTitle": "Đổi tên dự án",
+    "revealAction": "Hiện trong trình quản lý tệp"
   },
   "startup": {
     "description": "Koharu đang tải các thành phần AI trên máy và mở không gian làm việc. Lần đầu có thể mất một lúc.",
@@ -610,13 +644,25 @@
     "title": "Đang chuẩn bị Koharu"
   },
   "status": {
-    "zoom": "Thu phóng"
+    "zoom": "Thu phóng",
+    "translatedTotal": "Đã dịch {{translated}} / {{total}} ({{percent}}%)",
+    "zoomPresets": "Mức thu phóng"
   },
   "story": {
     "noText": "Trang này chưa có văn bản.",
     "sfx": "Chữ hiệu ứng",
     "title": "Lời thoại",
-    "translate": "Dịch {{name}}"
+    "translate": "Dịch {{name}}",
+    "matchCase": "Phân biệt hoa/thường",
+    "nextMatch": "Kết quả tiếp theo",
+    "noMatches": "Không có kết quả",
+    "previousMatch": "Kết quả trước",
+    "replace": "Thay thế",
+    "replaceAll": "Thay thế tất cả",
+    "replacePlaceholder": "Thay thế bằng…",
+    "searchPlaceholder": "Tìm trong thoại…",
+    "toggleReplace": "Tìm và thay thế",
+    "untranslatedOnly": "Chỉ hiện chưa dịch"
   },
   "styles": {
     "clearOverrides": "Xóa định dạng riêng",

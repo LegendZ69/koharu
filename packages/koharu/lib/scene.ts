@@ -92,6 +92,14 @@ export function setText(layer: LayerId, text: string): Promise<Change> {
   return edit('set_text', [{ op: 'set_text', layer, text }])
 }
 
+/** Replaces text across multiple layers as a single undo step. */
+export function replaceTexts(updates: { layer: LayerId; text: string }[]): Promise<Change> {
+  return edit(
+    'set_text',
+    updates.map(({ layer, text }) => ({ op: 'set_text', layer, text })),
+  )
+}
+
 /** A block's source text, as OCR would have read it. */
 export function setSourceText(layer: LayerId, text: string): Promise<Change> {
   return edit('set_source_text', [

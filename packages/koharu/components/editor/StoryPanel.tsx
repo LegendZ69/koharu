@@ -1,8 +1,18 @@
 'use client'
 
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueries } from '@tanstack/react-query'
 import { defaultRangeExtractor, observeElementRect, useVirtualizer } from '@tanstack/react-virtual'
-import { Languages, MoreHorizontal } from 'lucide-react'
+import {
+  CaseSensitive,
+  ChevronDown,
+  ChevronUp,
+  Filter,
+  Languages,
+  MoreHorizontal,
+  Replace,
+  Search,
+  X,
+} from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -16,10 +26,16 @@ import {
   type BlockLayer,
   type TextLayer,
 } from '@/lib/document'
-import { send, usePageStory, useProject } from '@/lib/queries'
-import { deleteLayers, setSourceText, setText } from '@/lib/scene'
+import { pagesKey, send, usePageStory, useProject } from '@/lib/queries'
+import { deleteLayers, replaceTexts, setSourceText, setText } from '@/lib/scene'
 import { useKoharuStore } from '@/lib/store'
-import { commands, type LayerId, type PageId } from '@koharu/ipc/protocol'
+import {
+  commands,
+  type LayerId,
+  type Page,
+  type PageId,
+  type PageSummary,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   DropdownMenu,
@@ -27,31 +43,136 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@koharu/ui/components/dropdown-menu'
+import { Input } from '@koharu/ui/components/input'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
 
-/** Every page's texts in page order, each page's in the scene's reading order, as Clip Studio
- * Paint EX's Story Editor shows a work's text: a block's source and translation, and a text
- * layer's text, the hidden ones left out, each numbered as the canvas numbers it while Story shows.
- * A page's texts load as the list reaches them. Editing a field edits its layer; focusing it
- * selects the layer, showing its page first when the canvas shows another, as the page rail does.
- * Scrolling only browses: the list scrolls to the page the canvas shows when that changes, unless
- * the change came from the list itself, and to a text the canvas or Layers selects. */
+interface PageStoryData {
+  page: Page
+  story: LayerId[]
+}
+
+interface StoryMatch {
+  page: PageId
+  pageIndex: number
+  layer: LayerId
+  locked: boolean
+  /** Current editable text (block translation or text layer) when it matches `query`. */
+  editable: string | null
+}
+
+const emptyPages: PageSummary[] = []
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function containsQuery(text: string, query: string, matchCase: boolean): boolean {
+  if (!query) return false
+  return matchCase
+    ? text.includes(query)
+    : text.toLocaleLowerCase().includes(query.toLocaleLowerCase())
+}
+
+function replaceAllOccurrences(
+  text: string,
+  query: string,
+  replacement: string,
+  matchCase: boolean,
+): string {
+  if (!query) return text
+  const pattern = new RegExp(escapeRegExp(query), matchCase ? 'g' : 'gi')
+  return text.replace(pattern, () => replacement)
+}
+
+/** Every page's texts in page order, each page's in the scene's reading order, with optional
+ * project-wide Find & Replace and untranslated-only filtering. */
 export function StoryPanel() {
   const { t } = useTranslation()
   const project = useProject().data
-  const pages = project?.pages ?? []
+  const pages = project?.pages ?? emptyPages
   const shown = project?.page ?? null
   const list = useRef<HTMLDivElement>(null)
+  const [query, setQuery] = useState('')
+  const [replacement, setReplacement] = useState('')
+  const [showReplace, setShowReplace] = useState(false)
+  const [matchCase, setMatchCase] = useState(false)
+  const [untranslatedOnly, setUntranslatedOnly] = useState(false)
+  const [matchCursor, setMatchCursor] = useState(0)
+
+  const trimmed = query.length > 0 ? query : ''
+  const visiblePages = useMemo(
+    () =>
+      pages
+        .map((page, index) => ({ page, number: index + 1 }))
+        .filter(
+          ({ page }) => !untranslatedOnly || (page.texts > 0 && page.translated < page.texts),
+        ),
+    [pages, untranslatedOnly],
+  )
+
+  // Only prefetch all pages' story data once the user enters a search query, keeping normal
+  // Story browsing strictly lazy.
+  const storyQueries = useQueries({
+    queries: trimmed
+      ? visiblePages.map(({ page }) => ({
+          queryKey: [...pagesKey, page.id] as const,
+          queryFn: async (): Promise<PageStoryData> => {
+            const [layers, story] = await Promise.all([
+              commands.query({ query: 'get_page', page: page.id }),
+              commands.query({ query: 'get_story', page: page.id }),
+            ])
+            return { page: layers as Page, story: story as LayerId[] }
+          },
+          staleTime: Number.POSITIVE_INFINITY,
+        }))
+      : [],
+  })
+
+  const matches = useMemo<StoryMatch[]>(() => {
+    if (!trimmed) return []
+    const found: StoryMatch[] = []
+    for (let pageIndex = 0; pageIndex < visiblePages.length; pageIndex++) {
+      const data = storyQueries[pageIndex]?.data
+      const entry = visiblePages[pageIndex]
+      if (!data || !entry) continue
+      for (const id of data.story) {
+        const placed = findLayer(data.page.layers, id)
+        if (!placed || (!isBlockLayer(placed.layer) && !isTextLayer(placed.layer))) continue
+        const layer = placed.layer
+        if (untranslatedOnly && isBlockLayer(layer) && plainText(layer.translation).trim()) continue
+        const locked = isLockedLayer(placed)
+        const editableText = isBlockLayer(layer) ? plainText(layer.translation) : plainText(layer)
+        const sourceText = isBlockLayer(layer) ? plainText(layer.source) : ''
+        const editableHit = containsQuery(editableText, trimmed, matchCase)
+        const sourceHit = containsQuery(sourceText, trimmed, matchCase)
+        if (editableHit || sourceHit) {
+          found.push({
+            page: entry.page.id,
+            pageIndex,
+            layer: layer.id,
+            locked,
+            editable: editableHit ? editableText : null,
+          })
+        }
+      }
+    }
+    return found
+  }, [trimmed, visiblePages, storyQueries, untranslatedOnly, matchCase])
+
+  const activeMatchIndex = matches.length > 0 ? matchCursor % matches.length : -1
+  const activeMatch = activeMatchIndex >= 0 ? matches[activeMatchIndex] : null
+  const matchingLayers = useMemo(() => new Set(matches.map((match) => match.layer)), [matches])
+
   // The page holding the focused field, kept mounted while it scrolls away, so an edit in
   // progress, or a composition, isn't lost with its field.
   const [focused, setFocused] = useState<PageId | null>(null)
-  const focusedIndex = pages.findIndex((page) => page.id === focused)
+  const focusedIndex = visiblePages.findIndex(({ page }) => page.id === focused)
   const virtualizer = useVirtualizer({
-    count: pages.length,
+    count: visiblePages.length,
     getScrollElement: () => list.current,
-    getItemKey: (index) => pages[index]?.id ?? index,
+    getItemKey: (index) => visiblePages[index]?.page.id ?? index,
     estimateSize: () => 160,
     overscan: 2,
     rangeExtractor: (range) => {
@@ -67,7 +188,55 @@ export function StoryPanel() {
       ),
   })
 
-  const shownIndex = pages.findIndex((page) => page.id === shown)
+  const show = useShowPage()
+  const jumpToMatch = (nextIndex: number) => {
+    if (matches.length === 0) return
+    const wrapped = ((nextIndex % matches.length) + matches.length) % matches.length
+    setMatchCursor(wrapped)
+    const match = matches[wrapped]
+    if (!match) return
+    virtualizer.scrollToIndex(match.pageIndex, { align: 'start' })
+    const { selectLayers } = useKoharuStore.getState()
+    if (match.page === shown) {
+      selectLayers([match.layer])
+    } else {
+      show.mutate(match.page, { onSuccess: () => selectLayers([match.layer]) })
+    }
+  }
+
+  const replaceCurrent = () => {
+    if (!trimmed || !activeMatch || activeMatch.locked || activeMatch.editable === null) return
+    const next = replaceAllOccurrences(activeMatch.editable, trimmed, replacement, matchCase)
+    if (next !== activeMatch.editable) {
+      send(setText, activeMatch.layer, next)
+    }
+    if (matches.length > 1) jumpToMatch(activeMatchIndex + 1)
+  }
+
+  const replaceable = useMemo(
+    () =>
+      trimmed
+        ? matches
+            .filter((match) => !match.locked && match.editable !== null)
+            .map((match) => ({
+              layer: match.layer,
+              text: replaceAllOccurrences(match.editable!, trimmed, replacement, matchCase),
+              previous: match.editable!,
+            }))
+            .filter((update) => update.text !== update.previous)
+        : [],
+    [matches, trimmed, replacement, matchCase],
+  )
+
+  const replaceAll = () => {
+    if (replaceable.length === 0) return
+    send(
+      replaceTexts,
+      replaceable.map(({ layer, text }) => ({ layer, text })),
+    )
+  }
+
+  const shownIndex = visiblePages.findIndex(({ page }) => page.id === shown)
   useEffect(() => {
     if (shownIndex < 0 || list.current?.contains(document.activeElement)) return
     virtualizer.scrollToIndex(shownIndex, { align: 'start' })
@@ -93,43 +262,219 @@ export function StoryPanel() {
       </p>
     )
   }
+
   return (
-    <ScrollArea
-      className='min-h-0 flex-1'
-      viewportClassName='p-1'
-      viewportRef={list}
-      onWheel={() => {
-        following.current = false
-      }}
-      onPointerDown={() => {
-        following.current = false
-      }}
-    >
-      <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
-        {virtualizer.getVirtualItems().map((item) => {
-          const page = pages[item.index]
-          if (!page) return null
-          return (
-            <div
-              key={item.key}
-              className='absolute top-0 left-0 w-full'
-              style={{ transform: `translateY(${item.start}px)` }}
-              onFocus={() => setFocused(page.id)}
-              onBlur={(event) => {
-                if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null)
+    <div className='flex min-h-0 flex-1 flex-col'>
+      <div className='grid shrink-0 gap-1 border-b border-border/60 px-2 py-1.5'>
+        <div className='flex items-center gap-1'>
+          <div className='relative flex min-w-0 flex-1 items-center'>
+            <Search
+              className='pointer-events-none absolute left-2 size-3 text-muted-foreground'
+              aria-hidden='true'
+            />
+            <Input
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                setMatchCursor(0)
               }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && matches.length > 0) {
+                  event.preventDefault()
+                  jumpToMatch(event.shiftKey ? activeMatchIndex - 1 : activeMatchIndex + 1)
+                }
+              }}
+              placeholder={t('story.searchPlaceholder')}
+              aria-label={t('story.searchPlaceholder')}
+              className='h-7 bg-background pr-6 pl-6 text-[11px]'
+            />
+            {query && (
+              <button
+                type='button'
+                aria-label={t('common.clearSearch')}
+                className='absolute right-1.5 text-muted-foreground hover:text-foreground'
+                onClick={() => {
+                  setQuery('')
+                  setMatchCursor(0)
+                }}
+              >
+                <X className='size-3' />
+              </button>
+            )}
+          </div>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  size='icon-xs'
+                  variant='ghost'
+                  aria-label={t('story.matchCase')}
+                  aria-pressed={matchCase}
+                  className='size-6 shrink-0 aria-pressed:bg-primary/15 aria-pressed:text-primary'
+                  onClick={() => setMatchCase((value) => !value)}
+                />
+              }
             >
-              <StoryPage
-                page={page.id}
-                number={item.index + 1}
-                shown={page.id === shown}
-                measure={virtualizer.measureElement}
-              />
+              <CaseSensitive className='size-3.5' />
+            </TooltipTrigger>
+            <TooltipContent side='bottom'>{t('story.matchCase')}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  size='icon-xs'
+                  variant='ghost'
+                  aria-label={t('story.toggleReplace')}
+                  aria-pressed={showReplace}
+                  className='size-6 shrink-0 aria-pressed:bg-primary/15 aria-pressed:text-primary'
+                  onClick={() => setShowReplace((value) => !value)}
+                />
+              }
+            >
+              <Replace className='size-3.5' />
+            </TooltipTrigger>
+            <TooltipContent side='bottom'>{t('story.toggleReplace')}</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type='button'
+                  size='icon-xs'
+                  variant='ghost'
+                  aria-label={t('story.untranslatedOnly')}
+                  aria-pressed={untranslatedOnly}
+                  className='size-6 shrink-0 aria-pressed:bg-primary/15 aria-pressed:text-primary'
+                  onClick={() => {
+                    setUntranslatedOnly((value) => !value)
+                    setMatchCursor(0)
+                  }}
+                />
+              }
+            >
+              <Filter className='size-3' />
+            </TooltipTrigger>
+            <TooltipContent side='bottom'>{t('story.untranslatedOnly')}</TooltipContent>
+          </Tooltip>
+        </div>
+
+        {trimmed && (
+          <div className='flex items-center gap-1 text-[10px] text-muted-foreground'>
+            <span className='tabular-nums'>
+              {matches.length > 0
+                ? `${activeMatchIndex + 1} / ${matches.length}`
+                : t('story.noMatches')}
+            </span>
+            <div className='ml-auto flex items-center gap-0.5'>
+              <Button
+                type='button'
+                size='icon-xs'
+                variant='ghost'
+                className='size-5'
+                aria-label={t('story.previousMatch')}
+                disabled={matches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIndex - 1)}
+              >
+                <ChevronUp className='size-3' />
+              </Button>
+              <Button
+                type='button'
+                size='icon-xs'
+                variant='ghost'
+                className='size-5'
+                aria-label={t('story.nextMatch')}
+                disabled={matches.length === 0}
+                onClick={() => jumpToMatch(activeMatchIndex + 1)}
+              >
+                <ChevronDown className='size-3' />
+              </Button>
             </div>
-          )
-        })}
+          </div>
+        )}
+
+        {showReplace && (
+          <div className='flex items-center gap-1'>
+            <Input
+              value={replacement}
+              onChange={(event) => setReplacement(event.target.value)}
+              placeholder={t('story.replacePlaceholder')}
+              aria-label={t('story.replacePlaceholder')}
+              className='h-7 min-w-0 flex-1 bg-background px-2 text-[11px]'
+            />
+            <Button
+              type='button'
+              size='xs'
+              variant='outline'
+              disabled={
+                !trimmed || !activeMatch || activeMatch.locked || activeMatch.editable === null
+              }
+              onClick={replaceCurrent}
+            >
+              {t('story.replace')}
+            </Button>
+            <Button
+              type='button'
+              size='xs'
+              variant='outline'
+              disabled={replaceable.length === 0}
+              onClick={replaceAll}
+            >
+              {t('story.replaceAll')}
+            </Button>
+          </div>
+        )}
       </div>
-    </ScrollArea>
+
+      {visiblePages.length === 0 ? (
+        <p className='px-4 py-8 text-center text-[10px] leading-4 text-muted-foreground'>
+          {t('inference.allTranslated')}
+        </p>
+      ) : (
+        <ScrollArea
+          className='min-h-0 flex-1'
+          viewportClassName='p-1'
+          viewportRef={list}
+          onWheel={() => {
+            following.current = false
+          }}
+          onPointerDown={() => {
+            following.current = false
+          }}
+        >
+          <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((item) => {
+              const entry = visiblePages[item.index]
+              if (!entry) return null
+              return (
+                <div
+                  key={item.key}
+                  className='absolute top-0 left-0 w-full'
+                  style={{ transform: `translateY(${item.start}px)` }}
+                  onFocus={() => setFocused(entry.page.id)}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null)
+                  }}
+                >
+                  <StoryPage
+                    page={entry.page.id}
+                    number={entry.number}
+                    rowIndex={item.index}
+                    shown={entry.page.id === shown}
+                    untranslatedOnly={untranslatedOnly}
+                    matchingLayers={trimmed ? matchingLayers : null}
+                    activeMatchLayer={activeMatch?.layer ?? null}
+                    measure={virtualizer.measureElement}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        </ScrollArea>
+      )}
+    </div>
   )
 }
 
@@ -150,37 +495,46 @@ function useShowPage() {
 function StoryPage({
   page,
   number,
+  rowIndex,
   shown,
+  untranslatedOnly,
+  matchingLayers,
+  activeMatchLayer,
   measure,
 }: {
   page: PageId
   number: number
+  rowIndex: number
   shown: boolean
+  untranslatedOnly: boolean
+  matchingLayers: Set<LayerId> | null
+  activeMatchLayer: LayerId | null
   measure: (node: Element | null) => void
 }) {
   const { t } = useTranslation()
   const data = usePageStory(page).data
   const show = useShowPage()
-  // The scene's order, each text found in the page as it shows; one the page doesn't have yet,
-  // between the two reads of a change, waits for the next.
   const texts = useMemo(
     () =>
       data
-        ? data.story.flatMap((id) => {
+        ? data.story.flatMap((id, index) => {
             const placed = findLayer(data.page.layers, id)
-            return placed && (isBlockLayer(placed.layer) || isTextLayer(placed.layer))
-              ? [{ layer: placed.layer, locked: isLockedLayer(placed) }]
-              : []
+            if (!placed || (!isBlockLayer(placed.layer) && !isTextLayer(placed.layer))) return []
+            if (
+              untranslatedOnly &&
+              isBlockLayer(placed.layer) &&
+              plainText(placed.layer.translation).trim()
+            ) {
+              return []
+            }
+            return [{ layer: placed.layer, locked: isLockedLayer(placed), number: index + 1 }]
           })
         : [],
-    [data],
+    [data, untranslatedOnly],
   )
 
-  // Measured once its texts are in, so their height is the page's first measurement, which the
-  // list makes up for above the fold whichever way it scrolls; a page measured again as it grows
-  // isn't while scrolling up, and would push the list down.
   return (
-    <section ref={data ? measure : undefined} data-index={number - 1} className='grid gap-1 pb-3'>
+    <section ref={data ? measure : undefined} data-index={rowIndex} className='grid gap-1 pb-3'>
       <h3 data-shown={shown} className='pt-1'>
         <Button
           type='button'
@@ -194,14 +548,16 @@ function StoryPage({
           {t('navigator.pageNumber', { number })}
         </Button>
       </h3>
-      {texts.map(({ layer, locked }, index) => (
+      {texts.map(({ layer, locked, number: readingNumber }) => (
         <StoryText
           key={layer.id}
           page={page}
           shown={shown}
-          number={index + 1}
+          number={readingNumber}
           layer={layer}
           locked={locked}
+          matched={matchingLayers ? matchingLayers.has(layer.id) : false}
+          activeMatch={activeMatchLayer === layer.id}
         />
       ))}
       {data && texts.length === 0 && (
@@ -211,8 +567,6 @@ function StoryPage({
   )
 }
 
-/** A text's place in reading order, as a badge: filled for dialogue, outlined for a sound
- * effect, as the canvas draws it while Story shows. */
 function ReadingNumber({ number, sfx }: { number: number; sfx: boolean }) {
   return (
     <span
@@ -226,23 +580,22 @@ function ReadingNumber({ number, sfx }: { number: number; sfx: boolean }) {
   )
 }
 
-/** A text's number and fields, highlighted while its layer, or one of a block's parts, is
- * selected. Under its number, while the pointer is on it or it's selected, a block shows a button
- * that translates it alone, and every text a menu that deletes it, and reads or cleans up a block
- * alone. */
 function StoryText({
   page,
   shown,
   number,
   layer,
   locked,
+  matched,
+  activeMatch,
 }: {
   page: PageId
-  /** Its page is the one the canvas shows. */
   shown: boolean
   number: number
   layer: BlockLayer | TextLayer
   locked: boolean
+  matched: boolean
+  activeMatch: boolean
 }) {
   const { t } = useTranslation()
   const ids = isBlockLayer(layer)
@@ -260,11 +613,9 @@ function StoryText({
       if (!selectedLayers.includes(layer.id)) selectLayers([layer.id])
       return
     }
-    // Then the text, once the canvas shows its page.
     show.mutate(page, { onSuccess: () => selectLayers([layer.id]) })
   }
 
-  // As Layers deletes a layer: Undo brings it back, so nothing asks first.
   const removal = useMutation({
     mutationFn: () => deleteLayers([layer.id]),
     onSuccess: () => {
@@ -274,8 +625,6 @@ function StoryText({
   })
 
   const name = plainText(isBlockLayer(layer) ? (layer.translation ?? layer.source) : layer)
-  // That a block is a sound effect, and its kernel when it isn't antique, the common case, so a
-  // wrong guess stands out.
   const kernel = isBlockLayer(layer) ? layer.translation?.style?.kernel : undefined
   const kind =
     [
@@ -289,9 +638,12 @@ function StoryText({
   return (
     <div
       data-selected={selected}
-      className='group grid grid-cols-[auto_minmax(0,1fr)] gap-1 rounded-md p-1 data-[selected=true]:bg-accent'
+      data-matched={matched || undefined}
+      className={cn(
+        'group grid grid-cols-[auto_minmax(0,1fr)] gap-1 rounded-md p-1 data-[selected=true]:bg-accent',
+        activeMatch ? 'ring-1 ring-primary' : matched && 'bg-primary/[0.06] ring-1 ring-primary/30',
+      )}
       onFocus={focus}
-      // The canvas outlines only the texts of the page it shows.
       onPointerEnter={() => shown && setStoryHover(layer.id)}
       onPointerLeave={() => setStoryHover(null)}
     >

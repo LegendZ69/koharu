@@ -19,7 +19,8 @@
     "stop": "중지",
     "timeLeft": "약 {{time}} 남음",
     "title": "활동",
-    "waitingForConnection": "연결을 기다리는 중…"
+    "waitingForConnection": "연결을 기다리는 중…",
+    "retry": "다시 시도"
   },
   "agent": {
     "cancel": "취소",
@@ -192,7 +193,8 @@
     "scope": "범위",
     "scopeShort": {
       "project": "프로젝트",
-      "selected-pages": "선택 항목"
+      "selected-pages": "선택 항목",
+      "untranslated-pages": "미번역"
     },
     "selectPagesFirst": "먼저 페이지를 선택하세요",
     "selectedCount": "선택한 페이지 {{count}}개",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}}단계",
     "stages": "단계",
     "stop": "중지",
-    "stopProcessing": "처리 중지"
+    "stopProcessing": "처리 중지",
+    "allTranslated": "모든 페이지가 번역되었습니다",
+    "untranslatedCount": "미번역 {{count}}페이지",
+    "untranslatedPages": "미번역 페이지",
+    "untranslatedCount_one": "미번역 {{count}}페이지",
+    "untranslatedCount_other": "미번역 {{count}}페이지"
   },
   "inspector": {
     "alignBottom": "아래 정렬",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "기본 서체 사용",
     "view": "보기",
     "zoomIn": "확대",
-    "zoomOut": "축소"
+    "zoomOut": "축소",
+    "fitWidth": "너비에 맞춤",
+    "newWindow": "새 창"
   },
   "model": {
     "baseUrl": "기본 URL",
@@ -372,7 +381,13 @@
       "translate": "번역"
     },
     "selected": "{{count}}개 선택됨",
-    "translated": "{{total}}개 중 {{translated}}개 번역됨"
+    "translated": "{{total}}개 중 {{translated}}개 번역됨",
+    "clearSelection": "선택 해제",
+    "deleteManyDescription": "선택한 {{count}}개 페이지와 해당 레이어를 삭제합니다. 실행 취소할 수 있습니다.",
+    "selectAll": "모든 페이지 선택",
+    "selectFailed": "실패한 페이지 선택 ({{count}})",
+    "selectMenu": "페이지 선택 작업",
+    "selectUntranslated": "미번역 페이지 선택 ({{count}})"
   },
   "outputPicker": {
     "noResults": "이 검색과 일치하는 언어가 없습니다.",
@@ -407,7 +422,10 @@
     "noPages": "아직 페이지가 없습니다",
     "previous": "이전 페이지",
     "read": "읽기",
-    "rtl": "오른쪽에서 왼쪽"
+    "rtl": "오른쪽에서 왼쪽",
+    "jumpToPage": "페이지로 이동",
+    "singlePage": "단면 보기",
+    "spread": "양면 보기"
   },
   "reasoning": {
     "high": "높음",
@@ -532,7 +550,17 @@
         "reasoningDescription": "번역할 때 모델 추론을 사용합니다.",
         "targetLanguageDescription": "텍스트를 번역할 언어를 선택합니다.",
         "vision": "비전",
-        "visionDescription": "번역할 때 LLM에 페이지 이미지를 입력합니다."
+        "visionDescription": "번역할 때 LLM에 페이지 이미지를 입력합니다.",
+        "batchModes": {
+          "all": "모든 페이지",
+          "auto": "자동",
+          "custom": "사용자 지정",
+          "halving": "반분할",
+          "single": "단일 페이지"
+        },
+        "batchPages": "요청당 페이지 수",
+        "batching": "일괄 번역",
+        "batchingDescription": "여러 페이지를 한 번의 번역 요청으로 묶어 보냅니다. 각 페이지는 개별 실행 취소 단계로 기록됩니다."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "프로젝트는 이 컴퓨터에 로컬로 저장됩니다.",
     "title": "프로젝트",
     "views": "보기",
-    "yourProjects": "내 프로젝트"
+    "yourProjects": "내 프로젝트",
+    "duplicateAction": "복제",
+    "openFolder": "프로젝트 폴더 열기",
+    "openInNewWindow": "새 창에서 열기",
+    "renameAction": "이름 바꾸기",
+    "renameTitle": "프로젝트 이름 바꾸기",
+    "revealAction": "파일 관리자에서 보기"
   },
   "startup": {
     "description": "로컬 AI 런타임을 불러오고 작업 공간을 준비하고 있습니다. 처음 실행할 때는 잠시 걸릴 수 있습니다.",
@@ -610,13 +644,25 @@
     "title": "Koharu 준비 중"
   },
   "status": {
-    "zoom": "확대/축소"
+    "zoom": "확대/축소",
+    "translatedTotal": "{{translated}} / {{total}} 번역됨 ({{percent}}%)",
+    "zoomPresets": "확대/축소 프리셋"
   },
   "story": {
     "noText": "이 페이지에는 텍스트가 없습니다.",
     "sfx": "효과음",
     "title": "스토리",
-    "translate": "{{name}} 번역"
+    "translate": "{{name}} 번역",
+    "matchCase": "대소문자 구분",
+    "nextMatch": "다음 항목",
+    "noMatches": "일치 항목 없음",
+    "previousMatch": "이전 항목",
+    "replace": "바꾸기",
+    "replaceAll": "모두 바꾸기",
+    "replacePlaceholder": "바꿀 내용…",
+    "searchPlaceholder": "스토리에서 찾기…",
+    "toggleReplace": "찾기 및 바꾸기",
+    "untranslatedOnly": "미번역만 표시"
   },
   "styles": {
     "clearOverrides": "재정의 지우기",

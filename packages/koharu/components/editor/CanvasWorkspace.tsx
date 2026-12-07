@@ -100,10 +100,11 @@ export function useCanvasViewport(surface: RefObject<HTMLDivElement | null>) {
 export function CanvasWorkspace() {
   const { t } = useTranslation()
   const surface = useRef<HTMLDivElement>(null)
+  const project = useProject().data
   const page = usePage().data
   // The project says whether it shows a page: the page is read after it, and holds the closed
   // project's none until then.
-  const empty = useProject().data?.page === null
+  const empty = project?.page === null
   const tool = useKoharuStore((state) => state.tool)
   const brush = useKoharuStore((state) => state.brush)
   const colorSampling = useColorSampling()
@@ -191,7 +192,18 @@ export function CanvasWorkspace() {
 
   // Photoshop's shortcuts, which leave a focused field's or control's keys to it.
   const selectedLayers = useKoharuStore((state) => state.selectedLayers)
-  const { selectLayers, setOriginal, setRulers, setGrid, setTool } = useKoharuStore.getState()
+  const { selectLayers, selectPages, setOriginal, setRulers, setGrid, setTool } =
+    useKoharuStore.getState()
+  const stepPage = (delta: -1 | 1) => {
+    const pages = project?.pages ?? []
+    if (pages.length === 0) return
+    const index = pages.findIndex((candidate) => candidate.id === project?.page)
+    const next = pages[index < 0 ? 0 : index + delta]
+    if (!next || next.id === project?.page) return
+    selectPages([next.id])
+    selectLayers([])
+    send(commands.show, next.id, null)
+  }
   const paste = usePaste()
   useShortcut('undo', () => send(commands.undo), command)
   useShortcut('redo', () => send(commands.redo), command)
@@ -202,7 +214,10 @@ export function CanvasWorkspace() {
     command,
   )
   useShortcut('deselect', () => send(commands.deselect), command)
+  useShortcut('previousPage', () => stepPage(-1), command)
+  useShortcut('nextPage', () => stepPage(1), command)
   useShortcut('fit', () => send(commands.fit), command)
+  useShortcut('fitWidth', () => send(commands.fitWidth), command)
   useShortcut('actualSize', () => send(commands.setZoom, 1), command)
   useShortcut('zoomIn', () => zoomStep(1), command)
   useShortcut('zoomOut', () => zoomStep(-1), command)

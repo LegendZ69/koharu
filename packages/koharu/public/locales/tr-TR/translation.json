@@ -19,7 +19,8 @@
     "stop": "Durdur",
     "timeLeft": "yaklaşık {{time}} kaldı",
     "title": "Etkinlik",
-    "waitingForConnection": "Bağlantı bekleniyor…"
+    "waitingForConnection": "Bağlantı bekleniyor…",
+    "retry": "Yeniden dene"
   },
   "agent": {
     "cancel": "İptal",
@@ -192,7 +193,8 @@
     "scope": "Kapsam",
     "scopeShort": {
       "project": "Proje",
-      "selected-pages": "Seçim"
+      "selected-pages": "Seçim",
+      "untranslated-pages": "Çevrilmemiş"
     },
     "selectPagesFirst": "Önce sayfaları seçin",
     "selectedCount": "{{count}} sayfa seçildi",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} aşama",
     "stages": "Aşamalar",
     "stop": "Durdur",
-    "stopProcessing": "İşlemeyi durdur"
+    "stopProcessing": "İşlemeyi durdur",
+    "allTranslated": "Tüm sayfalar çevrildi",
+    "untranslatedCount": "{{count}} çevrilmemiş sayfa",
+    "untranslatedPages": "Çevrilmemiş sayfalar",
+    "untranslatedCount_one": "{{count}} çevrilmemiş sayfa",
+    "untranslatedCount_other": "{{count}} çevrilmemiş sayfa"
   },
   "inspector": {
     "alignBottom": "Alta hizala",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "Varsayılan Stilleri Kullan",
     "view": "Görünüm",
     "zoomIn": "Yakınlaştır",
-    "zoomOut": "Uzaklaştır"
+    "zoomOut": "Uzaklaştır",
+    "fitWidth": "Genişliğe sığdır",
+    "newWindow": "Yeni pencere"
   },
   "model": {
     "baseUrl": "Temel URL",
@@ -372,7 +381,13 @@
       "translate": "Çevir"
     },
     "selected": "{{count}} seçili",
-    "translated": "{{translated}}/{{total}} çevrildi"
+    "translated": "{{translated}}/{{total}} çevrildi",
+    "clearSelection": "Seçimi temizle",
+    "deleteManyDescription": "Seçili {{count}} sayfa ve katmanları silinir. Bu işlemi geri alabilirsiniz.",
+    "selectAll": "Tüm sayfaları seç",
+    "selectFailed": "Başarısızları seç ({{count}})",
+    "selectMenu": "Sayfa seçim işlemleri",
+    "selectUntranslated": "Çevrilmemişleri seç ({{count}})"
   },
   "outputPicker": {
     "noResults": "Bu aramayla eşleşen dil yok.",
@@ -407,7 +422,10 @@
     "noPages": "Henüz sayfa yok",
     "previous": "Önceki sayfa",
     "read": "Oku",
-    "rtl": "Sağdan sola"
+    "rtl": "Sağdan sola",
+    "jumpToPage": "Sayfaya git",
+    "singlePage": "Tek sayfa",
+    "spread": "Çift sayfa"
   },
   "reasoning": {
     "high": "Yüksek",
@@ -532,7 +550,17 @@
         "reasoningDescription": "Çeviri sırasında model akıl yürütmesini kullanır.",
         "targetLanguageDescription": "Metnin çevrileceği dili seçin.",
         "vision": "Görsel",
-        "visionDescription": "Çeviri sırasında sayfa görsellerini LLM'ye iletir."
+        "visionDescription": "Çeviri sırasında sayfa görsellerini LLM'ye iletir.",
+        "batchModes": {
+          "all": "Tüm sayfalar",
+          "auto": "Otomatik",
+          "custom": "Özel",
+          "halving": "Yarıya bölerek",
+          "single": "Tek sayfa"
+        },
+        "batchPages": "İstek başına sayfa",
+        "batching": "Toplu çeviri",
+        "batchingDescription": "Birden fazla sayfayı tek çeviri isteğinde gruplar. Her sayfa kendi geri alma adımı olarak kaydedilir."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "Projeler bu bilgisayarda yerel olarak saklanır.",
     "title": "Projeler",
     "views": "Görünüm",
-    "yourProjects": "Projeleriniz"
+    "yourProjects": "Projeleriniz",
+    "duplicateAction": "Çoğalt",
+    "openFolder": "Proje klasörünü aç",
+    "openInNewWindow": "Yeni pencerede aç",
+    "renameAction": "Yeniden adlandır",
+    "renameTitle": "Projeyi yeniden adlandır",
+    "revealAction": "Dosya yöneticisinde göster"
   },
   "startup": {
     "description": "Yerel yapay zekâ çalışma zamanları yükleniyor ve çalışma alanı hazırlanıyor. İlk açılış biraz sürebilir.",
@@ -610,13 +644,25 @@
     "title": "Koharu hazırlanıyor"
   },
   "status": {
-    "zoom": "Yakınlaştırma"
+    "zoom": "Yakınlaştırma",
+    "translatedTotal": "{{translated}} / {{total}} çevrildi ({{percent}}%)",
+    "zoomPresets": "Yakınlaştırma ön ayarları"
   },
   "story": {
     "noText": "Bu sayfada metin yok.",
     "sfx": "Ses efekti",
     "title": "Hikâye",
-    "translate": "{{name}} öğesini çevir"
+    "translate": "{{name}} öğesini çevir",
+    "matchCase": "Büyük/küçük harf eşleştir",
+    "nextMatch": "Sonraki eşleşme",
+    "noMatches": "Eşleşme yok",
+    "previousMatch": "Önceki eşleşme",
+    "replace": "Değiştir",
+    "replaceAll": "Tümünü değiştir",
+    "replacePlaceholder": "Bununla değiştir…",
+    "searchPlaceholder": "Hikayede bul…",
+    "toggleReplace": "Bul ve değiştir",
+    "untranslatedOnly": "Yalnızca çevrilmemişleri göster"
   },
   "styles": {
     "clearOverrides": "Geçersiz kılmaları temizle",

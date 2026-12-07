@@ -30,15 +30,19 @@ const tools = Object.keys(toolKeys) as Tool[]
 
 /** Each shortcut's name. */
 const names: Record<Shortcut, ParseKeys> = {
+  newWindow: 'menu.newWindow',
   undo: 'menu.undo',
   redo: 'menu.redo',
   paste: 'menu.paste',
   selectAll: 'menu.selectAllLayers',
   deselect: 'fill.deselect',
   delete: 'menu.delete',
+  previousPage: 'reader.previous',
+  nextPage: 'reader.next',
   zoomIn: 'menu.zoomIn',
   zoomOut: 'menu.zoomOut',
   fit: 'menu.fit',
+  fitWidth: 'menu.fitWidth',
   actualSize: 'menu.actualSize',
   original: 'menu.original',
   rulers: 'menu.rulers',
@@ -63,10 +67,24 @@ const names: Record<Shortcut, ParseKeys> = {
 
 /** The shortcuts as the menus and the bars group them. */
 const groups: [ParseKeys, Shortcut[]][] = [
+  ['menu.file', ['newWindow']],
   ['menu.edit', ['undo', 'redo', 'paste', 'selectAll', 'deselect', 'delete']],
   [
     'menu.view',
-    ['zoomIn', 'zoomOut', 'fit', 'actualSize', 'original', 'rulers', 'grid', 'snap', 'layers'],
+    [
+      'previousPage',
+      'nextPage',
+      'zoomIn',
+      'zoomOut',
+      'fit',
+      'fitWidth',
+      'actualSize',
+      'original',
+      'rulers',
+      'grid',
+      'snap',
+      'layers',
+    ],
   ],
   [
     'settings.keyboard.text',

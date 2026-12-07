@@ -10,6 +10,7 @@ import type {
   LayerId,
   Loading,
   PageId,
+  PageSummary,
   PipelineEvent,
   RunId,
   Size,
@@ -47,12 +48,30 @@ export interface Camera {
   turn: number
   about_x: number
   about_y: number
+  fit_width: boolean
 }
 
 /** The right pane's tabs. */
 export type Panel = 'layers' | 'story' | 'agent'
-export type PipelineScope = 'selected-pages' | 'project'
+export type PipelineScope = 'selected-pages' | 'untranslated-pages' | 'project'
+export type ExportImageChoice = 'png' | 'jpeg' | 'webp'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
+
+/** Pages still needing work for `stages`: includes undetected (`texts === 0`)
+ * pages when `detect` is part of the run, otherwise pages with untranslated blocks. */
+export function untranslatedPageIds(
+  pages: readonly PageSummary[],
+  stages: readonly Stage[],
+): PageId[] {
+  const includeUndetected = stages.includes('detect')
+  return pages
+    .filter((page) =>
+      includeUndetected
+        ? page.texts === 0 || page.translated < page.texts
+        : page.texts > 0 && page.translated < page.texts,
+    )
+    .map((page) => page.id)
+}
 
 /** A pipeline run as the activity center shows it, from the pipeline's events. */
 export interface Job {
@@ -65,8 +84,10 @@ export interface Job {
   stage: Stage | null
   page: PageId | null
   error: string | null
-  /** The pages a stage failed on. */
+  /** Unique pages a stage failed on, in failure order. */
   failed: PageId[]
+  /** Stages that failed on at least one page, in pipeline order. */
+  failedStages: Stage[]
 }
 
 interface KoharuStore {
@@ -119,6 +140,12 @@ interface KoharuStore {
   galleryOpen: boolean
   /** Whether the main window reads the open project, not edits it. */
   reading: boolean
+  /** Whether the reader pairs two pages side by side on wide windows. */
+  readerSpread: boolean
+  /** Last image format chosen in the CBZ export dialog. */
+  exportCbzFormat: ExportImageChoice
+  /** Last JPEG/WebP quality chosen in the export dialog. */
+  exportQuality: number
   /** How far an extension's chapter loading into the open project went. */
   loading: Loading | null
   selectPages: (pages: PageId[]) => void
@@ -136,6 +163,9 @@ interface KoharuStore {
   setHistoryOpen: (open: boolean) => void
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
+  setReaderSpread: (spread: boolean) => void
+  setExportCbzFormat: (format: ExportImageChoice) => void
+  setExportQuality: (quality: number) => void
   selectLayers: (layers: LayerId[]) => void
   setTool: (tool: CanvasTool) => void
   setBrush: (brush: CanvasBrush) => void
@@ -179,6 +209,9 @@ export const useKoharuStore = create<KoharuStore>()(
       historyOpen: false,
       galleryOpen: false,
       reading: false,
+      readerSpread: true,
+      exportCbzFormat: 'png',
+      exportQuality: 90,
       loading: null,
       selectPages: (selectedPages) => set({ selectedPages: [...new Set(selectedPages)] }),
       showPanel: (panel) => set({ panel, storyHover: null }),
@@ -195,6 +228,9 @@ export const useKoharuStore = create<KoharuStore>()(
       setHistoryOpen: (historyOpen) => set({ historyOpen }),
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
+      setReaderSpread: (readerSpread) => set({ readerSpread }),
+      setExportCbzFormat: (exportCbzFormat) => set({ exportCbzFormat }),
+      setExportQuality: (exportQuality) => set({ exportQuality }),
       selectLayers: (selectedLayers) => set({ selectedLayers: [...new Set(selectedLayers)] }),
       setTool: (tool) => set({ tool }),
       setBrush: (brush) => set({ brush }),
@@ -231,6 +267,9 @@ export const useKoharuStore = create<KoharuStore>()(
         processingScope,
         processingStages,
         galleryOpen,
+        readerSpread,
+        exportCbzFormat,
+        exportQuality,
       }) => ({
         tool,
         brush,
@@ -244,6 +283,9 @@ export const useKoharuStore = create<KoharuStore>()(
         processingScope,
         processingStages,
         galleryOpen,
+        readerSpread,
+        exportCbzFormat,
+        exportQuality,
       }),
     },
   ),
@@ -263,8 +305,17 @@ export function receivePipeline(event: PipelineEvent): void {
 }
 
 /** `job` with a page a stage failed on, which shows once the run ends. */
-function failed(job: Job, { page, reason }: { page: PageId; reason: string }): Job {
-  return { ...job, error: reason, failed: [...job.failed, page] }
+function failed(
+  job: Job,
+  { page, stage, reason }: { page: PageId; stage: Stage; reason: string },
+): Job {
+  const pages = job.failed.includes(page) ? job.failed : [...job.failed, page]
+  const stages = job.failedStages.includes(stage)
+    ? job.failedStages
+    : pipelineStages.filter(
+        (candidate) => candidate === stage || job.failedStages.includes(candidate),
+      )
+  return { ...job, error: reason, failed: pages, failedStages: stages }
 }
 
 function fold(job: Job | undefined, event: PipelineEvent): Job {
@@ -277,6 +328,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     page: null,
     error: null,
     failed: [],
+    failedStages: [],
   }
   switch (event.kind) {
     case 'queued':

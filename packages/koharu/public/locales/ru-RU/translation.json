@@ -19,7 +19,8 @@
     "stop": "Остановить",
     "timeLeft": "осталось около {{time}}",
     "title": "Активность",
-    "waitingForConnection": "Ожидание соединения…"
+    "waitingForConnection": "Ожидание соединения…",
+    "retry": "Повторить"
   },
   "agent": {
     "cancel": "Отмена",
@@ -192,7 +193,8 @@
     "scope": "Область",
     "scopeShort": {
       "project": "Проект",
-      "selected-pages": "Выбранное"
+      "selected-pages": "Выбранное",
+      "untranslated-pages": "Непереведённые"
     },
     "selectPagesFirst": "Сначала выберите страницы",
     "selectedCount": "Выбрано страниц: {{count}}",
@@ -206,7 +208,12 @@
     "stageCount_other": "Этапов: {{count}}",
     "stages": "Этапы",
     "stop": "Остановить",
-    "stopProcessing": "Остановить обработку"
+    "stopProcessing": "Остановить обработку",
+    "allTranslated": "Все страницы переведены",
+    "untranslatedCount": "{{count}} непереведённых стр.",
+    "untranslatedPages": "Непереведённые страницы",
+    "untranslatedCount_one": "{{count}} непереведённых стр.",
+    "untranslatedCount_other": "{{count}} непереведённых стр."
   },
   "inspector": {
     "alignBottom": "Выровнять по нижнему краю",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "Использовать стили по умолчанию",
     "view": "Вид",
     "zoomIn": "Увеличить",
-    "zoomOut": "Уменьшить"
+    "zoomOut": "Уменьшить",
+    "fitWidth": "По ширине",
+    "newWindow": "Новое окно"
   },
   "model": {
     "baseUrl": "Базовый URL",
@@ -372,7 +381,13 @@
       "translate": "Перевести"
     },
     "selected": "Выбрано: {{count}}",
-    "translated": "Переведено {{translated}} из {{total}}"
+    "translated": "Переведено {{translated}} из {{total}}",
+    "clearSelection": "Снять выделение",
+    "deleteManyDescription": "Выбранные страницы ({{count}}) и их слои будут удалены. Действие можно отменить.",
+    "selectAll": "Выбрать все страницы",
+    "selectFailed": "Выбрать с ошибками ({{count}})",
+    "selectMenu": "Действия с выбором страниц",
+    "selectUntranslated": "Выбрать непереведённые ({{count}})"
   },
   "outputPicker": {
     "noResults": "Нет языков, соответствующих запросу.",
@@ -407,7 +422,10 @@
     "noPages": "Страниц пока нет",
     "previous": "Предыдущая страница",
     "read": "Чтение",
-    "rtl": "Справа налево"
+    "rtl": "Справа налево",
+    "jumpToPage": "Перейти к странице",
+    "singlePage": "Одна страница",
+    "spread": "Разворот"
   },
   "reasoning": {
     "high": "Высокий",
@@ -532,7 +550,17 @@
         "reasoningDescription": "Использует рассуждение модели во время перевода.",
         "targetLanguageDescription": "Выберите язык, на который нужно перевести текст.",
         "vision": "Изображения",
-        "visionDescription": "Передаёт изображения страниц языковой модели во время перевода."
+        "visionDescription": "Передаёт изображения страниц языковой модели во время перевода.",
+        "batchModes": {
+          "all": "Все страницы",
+          "auto": "Авто",
+          "custom": "Вручную",
+          "halving": "Деление пополам",
+          "single": "По одной странице"
+        },
+        "batchPages": "Страниц в запросе",
+        "batching": "Пакетный перевод",
+        "batchingDescription": "Объединяет несколько страниц в один запрос перевода. Для каждой страницы сохраняется отдельный шаг отмены."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "Проекты хранятся локально на этом компьютере.",
     "title": "Проекты",
     "views": "Вид",
-    "yourProjects": "Ваши проекты"
+    "yourProjects": "Ваши проекты",
+    "duplicateAction": "Дублировать",
+    "openFolder": "Открыть папку проектов",
+    "openInNewWindow": "Открыть в новом окне",
+    "renameAction": "Переименовать",
+    "renameTitle": "Переименовать проект",
+    "revealAction": "Показать в проводнике"
   },
   "startup": {
     "description": "Загрузка локальных сред выполнения ИИ и подготовка рабочего пространства. Первый запуск может занять некоторое время.",
@@ -610,13 +644,25 @@
     "title": "Подготовка Koharu"
   },
   "status": {
-    "zoom": "Масштаб"
+    "zoom": "Масштаб",
+    "translatedTotal": "Переведено {{translated}} / {{total}} ({{percent}}%)",
+    "zoomPresets": "Масштаб"
   },
   "story": {
     "noText": "На этой странице нет текста.",
     "sfx": "Звуковой эффект",
     "title": "Сценарий",
-    "translate": "Перевести {{name}}"
+    "translate": "Перевести {{name}}",
+    "matchCase": "Учитывать регистр",
+    "nextMatch": "Следующее совпадение",
+    "noMatches": "Нет совпадений",
+    "previousMatch": "Предыдущее совпадение",
+    "replace": "Заменить",
+    "replaceAll": "Заменить все",
+    "replacePlaceholder": "Заменить на…",
+    "searchPlaceholder": "Найти в тексте…",
+    "toggleReplace": "Найти и заменить",
+    "untranslatedOnly": "Только непереведённые"
   },
   "styles": {
     "clearOverrides": "Сбросить переопределения",

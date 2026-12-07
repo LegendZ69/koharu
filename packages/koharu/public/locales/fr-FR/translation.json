@@ -19,7 +19,8 @@
     "stop": "Arrêter",
     "timeLeft": "environ {{time}} restantes",
     "title": "Activité",
-    "waitingForConnection": "En attente de la connexion…"
+    "waitingForConnection": "En attente de la connexion…",
+    "retry": "Réessayer"
   },
   "agent": {
     "cancel": "Annuler",
@@ -192,7 +193,8 @@
     "scope": "Portée",
     "scopeShort": {
       "project": "Projet",
-      "selected-pages": "Sélection"
+      "selected-pages": "Sélection",
+      "untranslated-pages": "Non traduites"
     },
     "selectPagesFirst": "Sélectionnez d’abord des pages",
     "selectedCount": "{{count}} pages sélectionnées",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} étapes",
     "stages": "Étapes",
     "stop": "Arrêter",
-    "stopProcessing": "Arrêter le traitement"
+    "stopProcessing": "Arrêter le traitement",
+    "allTranslated": "Toutes les pages sont traduites",
+    "untranslatedCount": "{{count}} pages non traduites",
+    "untranslatedCount_one": "{{count}} page non traduite",
+    "untranslatedCount_other": "{{count}} pages non traduites",
+    "untranslatedPages": "Pages non traduites"
   },
   "inspector": {
     "alignBottom": "Aligner en bas",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "Utiliser les styles par défaut",
     "view": "Affichage",
     "zoomIn": "Zoom avant",
-    "zoomOut": "Zoom arrière"
+    "zoomOut": "Zoom arrière",
+    "fitWidth": "Ajuster à la largeur",
+    "newWindow": "Nouvelle fenêtre"
   },
   "model": {
     "baseUrl": "URL de base",
@@ -372,7 +381,13 @@
       "translate": "Traduire"
     },
     "selected": "Sélection : {{count}}",
-    "translated": "{{translated}} sur {{total}} traduits"
+    "translated": "{{translated}} sur {{total}} traduits",
+    "clearSelection": "Effacer la sélection",
+    "deleteManyDescription": "Cela supprime les {{count}} pages sélectionnées et leurs calques. Vous pouvez annuler.",
+    "selectAll": "Tout sélectionner",
+    "selectFailed": "Sélectionner les échecs ({{count}})",
+    "selectMenu": "Actions de sélection des pages",
+    "selectUntranslated": "Sélectionner les non traduites ({{count}})"
   },
   "outputPicker": {
     "noResults": "Aucune langue ne correspond à cette recherche.",
@@ -407,7 +422,10 @@
     "noPages": "Aucune page pour l’instant",
     "previous": "Page précédente",
     "read": "Lire",
-    "rtl": "De droite à gauche"
+    "rtl": "De droite à gauche",
+    "jumpToPage": "Aller à la page",
+    "singlePage": "Page simple",
+    "spread": "Double page"
   },
   "reasoning": {
     "high": "Élevé",
@@ -532,7 +550,17 @@
         "reasoningDescription": "Utiliser le raisonnement du modèle pendant la traduction.",
         "targetLanguageDescription": "Choisissez la langue dans laquelle traduire le texte.",
         "vision": "Vision",
-        "visionDescription": "Transmettre les images des pages au LLM pendant la traduction."
+        "visionDescription": "Transmettre les images des pages au LLM pendant la traduction.",
+        "batchModes": {
+          "all": "Toutes les pages",
+          "auto": "Automatique",
+          "custom": "Personnalisé",
+          "halving": "Découpage par moitié",
+          "single": "Page unique"
+        },
+        "batchPages": "Pages par requête",
+        "batching": "Traitement par lots",
+        "batchingDescription": "Regroupe plusieurs pages dans une même requête de traduction. Chaque page garde sa propre étape d’annulation."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "Les projets sont stockés localement sur cet ordinateur.",
     "title": "Projets",
     "views": "Vue",
-    "yourProjects": "Vos projets"
+    "yourProjects": "Vos projets",
+    "duplicateAction": "Dupliquer",
+    "openFolder": "Ouvrir le dossier des projets",
+    "openInNewWindow": "Ouvrir dans une nouvelle fenêtre",
+    "renameAction": "Renommer",
+    "renameTitle": "Renommer le projet",
+    "revealAction": "Afficher dans le gestionnaire de fichiers"
   },
   "startup": {
     "description": "Chargement des environnements d’IA locaux et préparation de l’espace de travail. Le premier lancement peut prendre un moment.",
@@ -610,13 +644,25 @@
     "title": "Préparation de Koharu"
   },
   "status": {
-    "zoom": "Zoom"
+    "zoom": "Zoom",
+    "translatedTotal": "{{translated}} / {{total}} traduits ({{percent}}%)",
+    "zoomPresets": "Préréglages de zoom"
   },
   "story": {
     "noText": "Aucun texte sur cette page.",
     "sfx": "Effet sonore",
     "title": "Histoire",
-    "translate": "Traduire {{name}}"
+    "translate": "Traduire {{name}}",
+    "matchCase": "Respecter la casse",
+    "nextMatch": "Occurrence suivante",
+    "noMatches": "Aucun résultat",
+    "previousMatch": "Occurrence précédente",
+    "replace": "Remplacer",
+    "replaceAll": "Tout remplacer",
+    "replacePlaceholder": "Remplacer par…",
+    "searchPlaceholder": "Rechercher dans le texte…",
+    "toggleReplace": "Rechercher et remplacer",
+    "untranslatedOnly": "Afficher uniquement les non traduits"
   },
   "styles": {
     "clearOverrides": "Effacer les remplacements",

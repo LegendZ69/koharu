@@ -16,6 +16,7 @@ import { detectors, inpainters, modelName, REASONING, recognizers, vendorOf } fr
 import { languageNames } from '@/lib/translation'
 import { vendorName } from '@/lib/vendors'
 import type {
+  Batching,
   Detector,
   Inpainter,
   Model,
@@ -312,6 +313,20 @@ function TranslatorOptions({
   const { t, i18n } = useTranslation()
   const languageChoices = useMemo(() => languageNames(i18n.language), [i18n.language])
   const reasoning = value.reasoning ?? 'default'
+  const batching: Batching = value.batching ?? { mode: 'single' }
+  const customPages = batching.mode === 'custom' ? batching.pages : 4
+  const batchChoices = {
+    single: t('settings.pipeline.translator.batchModes.single'),
+    auto: t('settings.pipeline.translator.batchModes.auto'),
+    halving: t('settings.pipeline.translator.batchModes.halving'),
+    all: t('settings.pipeline.translator.batchModes.all'),
+    custom: t('settings.pipeline.translator.batchModes.custom'),
+  } as const
+  const setBatchMode = (mode: Batching['mode']) => {
+    const next: Batching =
+      mode === 'custom' ? { mode: 'custom', pages: Math.max(1, customPages) } : { mode }
+    onChange({ ...value, batching: next })
+  }
 
   return (
     <>
@@ -340,6 +355,32 @@ function TranslatorOptions({
             onChange({ ...value, reasoning: level === 'default' ? null : level })
           }
         />
+      </PreferenceRow>
+      <PreferenceRow
+        title={t('settings.pipeline.translator.batching')}
+        description={t('settings.pipeline.translator.batchingDescription')}
+      >
+        <div className='flex flex-col gap-2'>
+          <Choice
+            value={batching.mode}
+            choices={batchChoices}
+            label={t('settings.pipeline.translator.batching')}
+            onChange={setBatchMode}
+          />
+          {batching.mode === 'custom' && (
+            <NumberField
+              label={t('settings.pipeline.translator.batchPages')}
+              value={batching.pages}
+              min={1}
+              max={100}
+              step={1}
+              integer
+              onChange={(pages) =>
+                onChange({ ...value, batching: { mode: 'custom', pages: Math.max(1, pages ?? 1) } })
+              }
+            />
+          )}
+        </div>
       </PreferenceRow>
       <PreferenceRow
         title={t('model.targetLanguage')}

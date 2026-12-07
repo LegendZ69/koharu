@@ -2,13 +2,26 @@
 
 import { useMutation } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Folder, FolderPlus, Library, Plus, Settings, Trash2 } from 'lucide-react'
+import {
+  AppWindow,
+  Copy,
+  ExternalLink,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Library,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Settings,
+  Trash2,
+} from 'lucide-react'
 import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ListSearch } from '@/components/controls/PickerSearch'
 import { Gallery } from '@/components/start/Gallery'
-import { pageKey, projectKey, projectsKey, refresh, useProjects } from '@/lib/queries'
+import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import {
@@ -24,6 +37,27 @@ import {
 } from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { useComboboxFilter } from '@koharu/ui/components/combobox'
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@koharu/ui/components/context-menu'
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@koharu/ui/components/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@koharu/ui/components/dropdown-menu'
 import { Input } from '@koharu/ui/components/input'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
@@ -42,6 +76,8 @@ export function StartView() {
   const matches = projects.filter((project) => filter.contains(project, query))
   const [name, setName] = useState('')
   const [projectToDelete, setProjectToDelete] = useState<string | null>(null)
+  const [projectToRename, setProjectToRename] = useState<string | null>(null)
+  const [renameValue, setRenameValue] = useState('')
   const creation = useMutation({
     mutationFn: (projectName: string) => commands.create(projectName),
     onMutate: () => setReading(false),
@@ -55,6 +91,9 @@ export function StartView() {
     onMutate: () => setReading(false),
     onSuccess: () => refresh(projectKey, pageKey),
   })
+  const openingInNewWindow = useMutation({
+    mutationFn: (projectName: string) => commands.newWindow(projectName),
+  })
   const deletion = useMutation({
     mutationFn: (projectName: string) => commands.deleteProject(projectName),
     onSuccess: async () => {
@@ -62,7 +101,41 @@ export function StartView() {
       setProjectToDelete(null)
     },
   })
-  const busy = list.isFetching || creation.isPending || opening.isPending || deletion.isPending
+  const renaming = useMutation({
+    mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
+    onSuccess: async () => {
+      await refresh(projectsKey)
+      setProjectToRename(null)
+      setRenameValue('')
+    },
+  })
+  const duplicating = useMutation({
+    mutationFn: (projectName: string) => commands.duplicateProject(projectName, null),
+    onSuccess: () => refresh(projectsKey),
+  })
+  const reveal = (projectName: string | null) => send(commands.revealProject, projectName)
+  const beginRename = (projectName: string) => {
+    setProjectToRename(projectName)
+    setRenameValue(projectName)
+  }
+  const submitRename = (event: FormEvent) => {
+    event.preventDefault()
+    const next = renameValue.trim()
+    if (!projectToRename || !next || busy) return
+    if (next === projectToRename) {
+      setProjectToRename(null)
+      return
+    }
+    renaming.mutate({ from: projectToRename, to: next })
+  }
+  const busy =
+    list.isFetching ||
+    creation.isPending ||
+    opening.isPending ||
+    openingInNewWindow.isPending ||
+    deletion.isPending ||
+    renaming.isPending ||
+    duplicating.isPending
 
   const createProject = (event: FormEvent) => {
     event.preventDefault()
@@ -187,14 +260,33 @@ export function StartView() {
                 <span className='ml-2 rounded-full bg-muted px-2 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
                   {projects.length}
                 </span>
-                {projects.length > 0 && (
-                  <ListSearch
-                    query={query}
-                    label={t('start.search')}
-                    className='ml-auto w-48'
-                    onChange={setQuery}
-                  />
-                )}
+                <div className='ml-auto flex items-center gap-1.5'>
+                  {projects.length > 0 && (
+                    <ListSearch
+                      query={query}
+                      label={t('start.search')}
+                      className='w-48'
+                      onChange={setQuery}
+                    />
+                  )}
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type='button'
+                          variant='ghost'
+                          size='icon-sm'
+                          className='size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
+                          aria-label={t('start.openFolder')}
+                          onClick={() => reveal(null)}
+                        />
+                      }
+                    >
+                      <FolderOpen className='size-3.5' />
+                    </TooltipTrigger>
+                    <TooltipContent side='bottom'>{t('start.openFolder')}</TooltipContent>
+                  </Tooltip>
+                </div>
               </header>
 
               {/* Outside the scroll area, whose content takes only its children's
@@ -237,6 +329,10 @@ export function StartView() {
                   fetching={list.isFetching}
                   busy={busy}
                   onOpen={(project) => !busy && opening.mutate(project)}
+                  onOpenInNewWindow={(project) => !busy && openingInNewWindow.mutate(project)}
+                  onRename={beginRename}
+                  onDuplicate={(project) => !busy && duplicating.mutate(project)}
+                  onReveal={(project) => reveal(project)}
                   onDelete={setProjectToDelete}
                 />
               )}
@@ -274,6 +370,43 @@ export function StartView() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <Dialog
+        open={projectToRename !== null}
+        onOpenChange={(open) => {
+          if (!open && !busy) setProjectToRename(null)
+        }}
+      >
+        <DialogContent className='sm:max-w-xs'>
+          <DialogHeader>
+            <DialogTitle>{t('start.renameTitle')}</DialogTitle>
+          </DialogHeader>
+          <form className='grid gap-3' onSubmit={submitRename}>
+            <Input
+              value={renameValue}
+              onChange={(event) => setRenameValue(event.target.value)}
+              aria-label={t('start.projectName')}
+              autoComplete='off'
+              autoFocus
+              disabled={busy}
+              className='h-9 text-[12px]'
+            />
+            <DialogFooter>
+              <Button
+                type='button'
+                variant='outline'
+                disabled={busy}
+                onClick={() => setProjectToRename(null)}
+              >
+                {t('common.cancel')}
+              </Button>
+              <Button type='submit' disabled={!renameValue.trim() || busy}>
+                {t('start.renameAction')}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -287,12 +420,20 @@ function ProjectList({
   fetching,
   busy,
   onOpen,
+  onOpenInNewWindow,
+  onRename,
+  onDuplicate,
+  onReveal,
   onDelete,
 }: {
   projects: string[]
   fetching: boolean
   busy: boolean
   onOpen: (project: string) => void
+  onOpenInNewWindow: (project: string) => void
+  onRename: (project: string) => void
+  onDuplicate: (project: string) => void
+  onReveal: (project: string) => void
   onDelete: (project: string) => void
 }) {
   const { t } = useTranslation()
@@ -331,22 +472,64 @@ function ProjectList({
               className='group absolute inset-x-0 top-0 flex h-13 min-w-0 items-center rounded-lg hover:bg-foreground/[0.045]'
               style={{ transform: `translateY(${row.start}px)` }}
             >
-              <button
-                type='button'
-                className='flex h-full min-w-0 flex-1 items-center gap-3 rounded-lg px-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset'
-                onClick={() => onOpen(project)}
-                disabled={busy}
-              >
-                <span className='grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground'>
-                  <Folder className='size-4' />
-                </span>
-                <span className='min-w-0'>
-                  <span className='block truncate text-[11px] font-medium'>{project}</span>
-                  <span className='mt-0.5 block text-[9px] text-muted-foreground'>
-                    {t('start.projectKind')}
-                  </span>
-                </span>
-              </button>
+              <ContextMenu>
+                <ContextMenuTrigger className='flex h-full min-w-0 flex-1 items-center'>
+                  <button
+                    type='button'
+                    className='flex h-full min-w-0 flex-1 items-center gap-3 rounded-lg px-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset'
+                    onClick={() => onOpen(project)}
+                    disabled={busy}
+                  >
+                    <span className='grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground'>
+                      <Folder className='size-4' />
+                    </span>
+                    <span className='min-w-0'>
+                      <span className='block truncate text-[11px] font-medium'>{project}</span>
+                      <span className='mt-0.5 block text-[9px] text-muted-foreground'>
+                        {t('start.projectKind')}
+                      </span>
+                    </span>
+                  </button>
+                </ContextMenuTrigger>
+                <ContextMenuContent className='w-auto min-w-36'>
+                  <ProjectActions
+                    Item={ContextMenuItem}
+                    Separator={ContextMenuSeparator}
+                    onOpenInNewWindow={() => onOpenInNewWindow(project)}
+                    onRename={() => onRename(project)}
+                    onDuplicate={() => onDuplicate(project)}
+                    onReveal={() => onReveal(project)}
+                    onDelete={() => onDelete(project)}
+                  />
+                </ContextMenuContent>
+              </ContextMenu>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      type='button'
+                      size='icon-sm'
+                      variant='ghost'
+                      className='size-7 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100 aria-expanded:opacity-100'
+                      aria-label={t('navigator.actionsFor', { page: project })}
+                      disabled={busy}
+                    />
+                  }
+                >
+                  <MoreHorizontal strokeWidth={1.5} className='size-3.5' />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align='end' className='w-auto min-w-36'>
+                  <ProjectActions
+                    Item={DropdownMenuItem}
+                    Separator={DropdownMenuSeparator}
+                    onOpenInNewWindow={() => onOpenInNewWindow(project)}
+                    onRename={() => onRename(project)}
+                    onDuplicate={() => onDuplicate(project)}
+                    onReveal={() => onReveal(project)}
+                    onDelete={() => onDelete(project)}
+                  />
+                </DropdownMenuContent>
+              </DropdownMenu>
               <Button
                 type='button'
                 size='icon-sm'
@@ -363,5 +546,51 @@ function ProjectList({
         })}
       </ul>
     </ScrollArea>
+  )
+}
+
+function ProjectActions({
+  Item,
+  Separator,
+  onOpenInNewWindow,
+  onRename,
+  onDuplicate,
+  onReveal,
+  onDelete,
+}: {
+  Item: typeof DropdownMenuItem | typeof ContextMenuItem
+  Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator
+  onOpenInNewWindow: () => void
+  onRename: () => void
+  onDuplicate: () => void
+  onReveal: () => void
+  onDelete: () => void
+}) {
+  const { t } = useTranslation()
+  return (
+    <>
+      <Item onClick={onOpenInNewWindow}>
+        <AppWindow className='size-3.5' />
+        {t('start.openInNewWindow')}
+      </Item>
+      <Separator />
+      <Item onClick={onRename}>
+        <Pencil className='size-3.5' />
+        {t('start.renameAction')}
+      </Item>
+      <Item onClick={onDuplicate}>
+        <Copy className='size-3.5' />
+        {t('start.duplicateAction')}
+      </Item>
+      <Item onClick={onReveal}>
+        <ExternalLink className='size-3.5' />
+        {t('start.revealAction')}
+      </Item>
+      <Separator />
+      <Item variant='destructive' onClick={onDelete}>
+        <Trash2 className='size-3.5' />
+        {t('start.deleteAction')}
+      </Item>
+    </>
   )
 }

@@ -19,7 +19,8 @@
     "stop": "停止",
     "timeLeft": "残り約 {{time}}",
     "title": "アクティビティ",
-    "waitingForConnection": "接続を待っています…"
+    "waitingForConnection": "接続を待っています…",
+    "retry": "再試行"
   },
   "agent": {
     "cancel": "キャンセル",
@@ -192,7 +193,8 @@
     "scope": "範囲",
     "scopeShort": {
       "project": "プロジェクト",
-      "selected-pages": "選択範囲"
+      "selected-pages": "選択範囲",
+      "untranslated-pages": "未翻訳"
     },
     "selectPagesFirst": "先にページを選択してください",
     "selectedCount": "選択中のページ: {{count}}件",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}}工程",
     "stages": "工程",
     "stop": "停止",
-    "stopProcessing": "処理を停止"
+    "stopProcessing": "処理を停止",
+    "allTranslated": "すべてのページが翻訳済みです",
+    "untranslatedCount": "未翻訳 {{count}} ページ",
+    "untranslatedPages": "未翻訳ページ",
+    "untranslatedCount_one": "未翻訳 {{count}} ページ",
+    "untranslatedCount_other": "未翻訳 {{count}} ページ"
   },
   "inspector": {
     "alignBottom": "下揃え",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "既定の書体を使用",
     "view": "表示",
     "zoomIn": "ズームイン",
-    "zoomOut": "ズームアウト"
+    "zoomOut": "ズームアウト",
+    "fitWidth": "幅に合わせる",
+    "newWindow": "新しいウィンドウ"
   },
   "model": {
     "baseUrl": "ベース URL",
@@ -372,7 +381,13 @@
       "translate": "翻訳"
     },
     "selected": "{{count}}件選択中",
-    "translated": "{{total}} 件中 {{translated}} 件翻訳済み"
+    "translated": "{{total}} 件中 {{translated}} 件翻訳済み",
+    "clearSelection": "選択を解除",
+    "deleteManyDescription": "選択した {{count}} ページとそのレイヤーを削除します。元に戻せます。",
+    "selectAll": "すべてのページを選択",
+    "selectFailed": "失敗したページを選択 ({{count}})",
+    "selectMenu": "ページ選択メニュー",
+    "selectUntranslated": "未翻訳ページを選択 ({{count}})"
   },
   "outputPicker": {
     "noResults": "この検索に一致する言語はありません。",
@@ -407,7 +422,10 @@
     "noPages": "まだページがありません",
     "previous": "前のページ",
     "read": "閲覧",
-    "rtl": "右から左"
+    "rtl": "右から左",
+    "jumpToPage": "ページへ移動",
+    "singlePage": "単ページ",
+    "spread": "見開き"
   },
   "reasoning": {
     "high": "高",
@@ -532,7 +550,17 @@
         "reasoningDescription": "翻訳時にモデルの推論を使用します。",
         "targetLanguageDescription": "テキストの翻訳先言語を選択します。",
         "vision": "ビジョン",
-        "visionDescription": "翻訳時にページ画像をLLMへ入力します。"
+        "visionDescription": "翻訳時にページ画像をLLMへ入力します。",
+        "batchModes": {
+          "all": "全ページ",
+          "auto": "自動",
+          "custom": "カスタム",
+          "halving": "自動分割（半減）",
+          "single": "1ページずつ"
+        },
+        "batchPages": "1リクエストのページ数",
+        "batching": "バッチ処理",
+        "batchingDescription": "複数ページをまとめて1回の翻訳リクエストで送信します。各ページは個別の元に戻す履歴として記録されます。"
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "プロジェクトはこのコンピューターにローカル保存されます。",
     "title": "プロジェクト",
     "views": "表示",
-    "yourProjects": "プロジェクト一覧"
+    "yourProjects": "プロジェクト一覧",
+    "duplicateAction": "複製",
+    "openFolder": "プロジェクトフォルダを開く",
+    "openInNewWindow": "新しいウィンドウで開く",
+    "renameAction": "名前を変更",
+    "renameTitle": "プロジェクト名を変更",
+    "revealAction": "ファイルマネージャーで表示"
   },
   "startup": {
     "description": "ローカル AI ランタイムを読み込み、ワークスペースを準備しています。初回起動には少し時間がかかる場合があります。",
@@ -610,13 +644,25 @@
     "title": "Koharu を準備しています"
   },
   "status": {
-    "zoom": "ズーム"
+    "zoom": "ズーム",
+    "translatedTotal": "{{translated}} / {{total}} 翻訳済み ({{percent}}%)",
+    "zoomPresets": "ズームプリセット"
   },
   "story": {
     "noText": "このページにはテキストがありません。",
     "sfx": "効果音",
     "title": "ストーリー",
-    "translate": "{{name}}を翻訳"
+    "translate": "{{name}}を翻訳",
+    "matchCase": "大文字と小文字を区別",
+    "nextMatch": "次の一致",
+    "noMatches": "一致なし",
+    "previousMatch": "前の一致",
+    "replace": "置換",
+    "replaceAll": "すべて置換",
+    "replacePlaceholder": "置換後のテキスト…",
+    "searchPlaceholder": "ストーリーを検索…",
+    "toggleReplace": "検索と置換",
+    "untranslatedOnly": "未翻訳のみ表示"
   },
   "styles": {
     "clearOverrides": "オーバーライドを消去",

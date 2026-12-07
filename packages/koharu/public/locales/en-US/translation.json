@@ -19,7 +19,8 @@
     "stop": "Stop",
     "timeLeft": "about {{time}} left",
     "title": "Activity",
-    "waitingForConnection": "Waiting for the connection…"
+    "waitingForConnection": "Waiting for the connection…",
+    "retry": "Retry"
   },
   "agent": {
     "cancel": "Cancel",
@@ -192,7 +193,8 @@
     "scope": "Scope",
     "scopeShort": {
       "project": "Project",
-      "selected-pages": "Selection"
+      "selected-pages": "Selection",
+      "untranslated-pages": "Untranslated"
     },
     "selectPagesFirst": "Select pages first",
     "selectedCount": "{{count}} selected pages",
@@ -206,7 +208,12 @@
     "stageCount_other": "{{count}} stages",
     "stages": "Stages",
     "stop": "Stop",
-    "stopProcessing": "Stop processing"
+    "stopProcessing": "Stop processing",
+    "allTranslated": "Every page is translated",
+    "untranslatedCount": "{{count}} untranslated pages",
+    "untranslatedCount_one": "{{count}} untranslated page",
+    "untranslatedCount_other": "{{count}} untranslated pages",
+    "untranslatedPages": "Untranslated pages"
   },
   "inspector": {
     "alignBottom": "Align bottom",
@@ -335,7 +342,9 @@
     "useDefaultStyles": "Use Default Styles",
     "view": "View",
     "zoomIn": "Zoom In",
-    "zoomOut": "Zoom Out"
+    "zoomOut": "Zoom Out",
+    "fitWidth": "Fit Width",
+    "newWindow": "New Window"
   },
   "model": {
     "baseUrl": "Base URL",
@@ -372,7 +381,13 @@
       "translate": "Translate"
     },
     "selected": "{{count}} selected",
-    "translated": "{{translated}} of {{total}} translated"
+    "translated": "{{translated}} of {{total}} translated",
+    "clearSelection": "Clear selection",
+    "deleteManyDescription": "This deletes {{count}} selected pages and their layers. You can undo it.",
+    "selectAll": "Select all pages",
+    "selectFailed": "Select failed ({{count}})",
+    "selectMenu": "Page selection actions",
+    "selectUntranslated": "Select untranslated ({{count}})"
   },
   "outputPicker": {
     "noResults": "No languages match this search.",
@@ -407,7 +422,10 @@
     "noPages": "No pages yet",
     "previous": "Previous page",
     "read": "Read",
-    "rtl": "Right to left"
+    "rtl": "Right to left",
+    "jumpToPage": "Jump to page",
+    "singlePage": "Single page",
+    "spread": "Two-page spread"
   },
   "reasoning": {
     "high": "High",
@@ -532,7 +550,17 @@
         "reasoningDescription": "Use model reasoning during translation.",
         "targetLanguageDescription": "Choose the language to translate text into.",
         "vision": "Vision",
-        "visionDescription": "Feed page images to the LLM during translation."
+        "visionDescription": "Feed page images to the LLM during translation.",
+        "batchModes": {
+          "all": "All pages",
+          "auto": "Auto",
+          "custom": "Custom",
+          "halving": "Halving",
+          "single": "Single page"
+        },
+        "batchPages": "Pages per request",
+        "batching": "Batching",
+        "batchingDescription": "Group multiple pages into one translation request. Each page still commits as its own undo step."
       }
     },
     "providers": {
@@ -601,7 +629,13 @@
     "storageHint": "Projects are stored locally on this computer.",
     "title": "Projects",
     "views": "View",
-    "yourProjects": "Your projects"
+    "yourProjects": "Your projects",
+    "duplicateAction": "Duplicate",
+    "openFolder": "Open projects folder",
+    "openInNewWindow": "Open in New Window",
+    "renameAction": "Rename",
+    "renameTitle": "Rename project",
+    "revealAction": "Reveal in file manager"
   },
   "startup": {
     "description": "Loading local AI runtimes and preparing the workspace. First launch can take a moment.",
@@ -610,13 +644,25 @@
     "title": "Preparing Koharu"
   },
   "status": {
-    "zoom": "Zoom"
+    "zoom": "Zoom",
+    "translatedTotal": "{{translated}} / {{total}} translated ({{percent}}%)",
+    "zoomPresets": "Zoom presets"
   },
   "story": {
     "noText": "No text on this page.",
     "sfx": "Sound effect",
     "title": "Story",
-    "translate": "Translate {{name}}"
+    "translate": "Translate {{name}}",
+    "matchCase": "Match case",
+    "nextMatch": "Next match",
+    "noMatches": "No matches",
+    "previousMatch": "Previous match",
+    "replace": "Replace",
+    "replaceAll": "Replace all",
+    "replacePlaceholder": "Replace with…",
+    "searchPlaceholder": "Find in story…",
+    "toggleReplace": "Find and replace",
+    "untranslatedOnly": "Show untranslated only"
   },
   "styles": {
     "clearOverrides": "Clear overrides",

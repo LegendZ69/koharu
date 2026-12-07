@@ -26,7 +26,7 @@ import {
   useSavePreferences,
 } from '@/lib/queries'
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
-import { useKeyboard, type Shortcut } from '@/lib/shortcuts'
+import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
 import { useKoharuStore } from '@/lib/store'
 import { commands, type ImageFormat, type PageId } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -84,10 +84,12 @@ export function TitleBar() {
   const selectedLayers = useKoharuStore((state) => state.selectedLayers)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
+  const selectPages = useKoharuStore((state) => state.selectPages)
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
   const settingsOpen = useKoharuStore((state) => state.settingsOpen)
   const reading = useKoharuStore((state) => state.reading)
   const setReading = useKoharuStore((state) => state.setReading)
+  const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
   // Undo, Redo, Select All Layers and Delete act on the editor's page, Paste shows the page it
   // adds there, and the View menu changes how the editor shows it, so, as their shortcuts, only
   // while it shows. The reader draws its pages on the same canvas, fit and as they are.
@@ -96,6 +98,14 @@ export function TitleBar() {
   const paste = usePaste()
   const updateCheck = useMutation({ mutationFn: () => checkForUpdates(true) })
   const exportable = pages.map(({ id }) => id).filter((id) => selectedPages.includes(id))
+  const stepPage = (delta: -1 | 1) => {
+    const next = pages[pageNumber - 1 + delta]
+    if (!next) return
+    selectPages([next.id])
+    selectLayers([])
+    send(commands.show, next.id, null)
+  }
+  useShortcut('newWindow', () => send(commands.newWindow, null), { preventDefault: true })
 
   /** Sentry's feedback form, in the interface's language; it leaves the page when it closes. */
   const sendFeedback = async () => {
@@ -180,6 +190,11 @@ export function TitleBar() {
           <MenubarMenu>
             <MenubarTrigger>{t('menu.file')}</MenubarTrigger>
             <MenubarContent>
+              <MenubarItem onClick={() => send(commands.newWindow, null)}>
+                {t('menu.newWindow')}
+                <KeyShortcut shortcut='newWindow' />
+              </MenubarItem>
+              <MenubarSeparator />
               <MenubarSub>
                 <MenubarSubTrigger disabled={!project || importing} aria-busy={importing}>
                   {importing && <LoaderCircle className='animate-spin' aria-hidden='true' />}
@@ -293,6 +308,18 @@ export function TitleBar() {
             <MenubarTrigger>{t('menu.view')}</MenubarTrigger>
             {/* As wide as its longest item, so a long label and its shortcut keep one line. */}
             <MenubarContent className='w-max'>
+              <MenubarItem disabled={!editing || pageNumber <= 1} onClick={() => stepPage(-1)}>
+                {t('reader.previous')}
+                <KeyShortcut shortcut='previousPage' />
+              </MenubarItem>
+              <MenubarItem
+                disabled={!editing || pageNumber === 0 || pageNumber >= pages.length}
+                onClick={() => stepPage(1)}
+              >
+                {t('reader.next')}
+                <KeyShortcut shortcut='nextPage' />
+              </MenubarItem>
+              <MenubarSeparator />
               <MenubarItem disabled={!editing || !page} onClick={() => zoomStep(1)}>
                 {t('menu.zoomIn')}
                 <KeyShortcut shortcut='zoomIn' />
@@ -305,6 +332,15 @@ export function TitleBar() {
                 {t('menu.fit')}
                 <KeyShortcut shortcut='fit' />
               </MenubarItem>
+              <MenubarCheckboxItem
+                disabled={!editing || !page}
+                checked={fitWidth}
+                onCheckedChange={(checked) => send(checked ? commands.fitWidth : commands.fit)}
+                closeOnClick
+              >
+                {t('menu.fitWidth')}
+                <KeyShortcut shortcut='fitWidth' />
+              </MenubarCheckboxItem>
               <MenubarItem disabled={!editing || !page} onClick={() => send(commands.setZoom, 1)}>
                 {t('menu.actualSize')}
                 <KeyShortcut shortcut='actualSize' />
@@ -517,8 +553,10 @@ function ExportDialog({
 }) {
   const { t } = useTranslation()
   const { run } = useCommand(['export', options.label], commands.export, options.label)
-  const [cbz, setCbz] = useState<keyof typeof imageNames>('png')
-  const [quality, setQuality] = useState(90)
+  const cbz = useKoharuStore((state) => state.exportCbzFormat)
+  const setCbz = useKoharuStore((state) => state.setExportCbzFormat)
+  const quality = useKoharuStore((state) => state.exportQuality)
+  const setQuality = useKoharuStore((state) => state.setExportQuality)
   const image = options.format === 'cbz' ? cbz : options.format
   const format: ImageFormat =
     image === 'png' ? 'png' : image === 'jpeg' ? { jpeg: { quality } } : { webp: { quality } }

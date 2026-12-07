@@ -1,6 +1,6 @@
 'use client'
 
-import { ArrowLeftRight, BookOpen } from 'lucide-react'
+import { ArrowLeftRight, BookOpen, Columns2, Eye, File } from 'lucide-react'
 import {
   useEffect,
   useLayoutEffect,
@@ -15,9 +15,11 @@ import { useTranslation } from 'react-i18next'
 import { useCanvasViewport } from '@/components/editor/CanvasWorkspace'
 import { useGallery } from '@/lib/gallery'
 import { send, useProject } from '@/lib/queries'
-import { pressesSpace } from '@/lib/shortcuts'
+import { pressesSpace, useShortcut } from '@/lib/shortcuts'
+import { useKoharuStore } from '@/lib/store'
 import { commands, type FacingPage, type PageId, type PageSide } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
+import { Slider } from '@koharu/ui/components/slider'
 import { cn } from '@koharu/ui/lib/utils'
 
 /** How near the bottom, in pixels, the pointer brings up the page indicator. */
@@ -40,9 +42,7 @@ function spreads(count: number, firstAlone: boolean): Spread[] {
   return paired
 }
 
-/** Whether a chapter's first page stands alone in a spread: the side it takes is the one a spread
- * begins on its other side, so it has no page beside it. A chapter that doesn't say has its
- * cover alone. */
+/** Whether a chapter's first page stands alone in a spread. */
 function standsAlone(side: PageSide | null | undefined, direction: Turning): boolean {
   if (!side) return true
   return direction === 'rtl' ? side === 'left' : side === 'right'
@@ -56,9 +56,8 @@ function storedDirection(): Turning {
   }
 }
 
-/** The reader: the open project's pages fit to the window, two at a time as a book's spread while
- * the window is wider than tall, with no editing. Keys, clicks on either half, and the wheel turn
- * pages, in the chapter's direction. */
+/** The reader: the open project's pages fit to the window, optionally two at a time on wide
+ * windows, with Original (\) peek and a page scrubber slider. */
 export function Reader() {
   const { t } = useTranslation()
   const surface = useRef<HTMLDivElement>(null)
@@ -68,15 +67,21 @@ export function Reader() {
   const index = pages.findIndex((page) => page.id === project?.page)
   const reading = useGallery((state) => (project ? state.readings[project.name] : undefined))
   const [preferred, setPreferred] = useState<Turning>(storedDirection)
+  const readerSpread = useKoharuStore((state) => state.readerSpread)
+  const setReaderSpread = useKoharuStore((state) => state.setReaderSpread)
+  const [original, setOriginal] = useState(false)
+  useEffect(() => {
+    send(commands.setOriginal, original)
+    return () => send(commands.setOriginal, false)
+  }, [original])
+
   // A chapter's own direction wins; a webtoon's strip turns forward downward and to the right.
   const direction: Turning =
     reading?.direction === 'rtl' ? 'rtl' : reading?.direction ? 'ltr' : preferred
   // What a click on the left half and on the right half turns by.
   const [left, right] = direction === 'rtl' ? [1, -1] : [-1, 1]
 
-  // Two pages show side by side while the reader is wider than tall, except a webtoon's strip.
   const [wide, setWide] = useState(false)
-  // Measured before the reader first paints, so it asks for its spread with its layout.
   useLayoutEffect(() => {
     const element = surface.current
     if (!element) return
@@ -89,7 +94,8 @@ export function Reader() {
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
-  const spreading = wide && reading?.direction !== 'vertical'
+  const canSpread = wide && reading?.direction !== 'vertical'
+  const spreading = canSpread && readerSpread
   const [shifted, setShifted] = useState(false)
   const firstAlone = standsAlone(reading?.firstPage, direction) !== shifted
   const spreadsShown = spreading
@@ -97,7 +103,6 @@ export function Reader() {
     : pages.map((_, page) => [page])
   const at = spreadsShown.findIndex((spread) => spread.includes(index))
 
-  // A spread shows its first page, with the next facing it: on its left as Japanese manga reads.
   const facing = (spread: Spread): FacingPage | null => {
     const page = spread[1] === undefined ? undefined : pages[spread[1]]
     return page ? { page: page.id, side: direction === 'rtl' ? 'left' : 'right' } : null
@@ -111,8 +116,6 @@ export function Reader() {
     send(commands.show, page.id, beside)
   }
   const turn = (by: number) => show(spreadsShown[at + by])
-  // The spread holding the page shown, which another page shown from elsewhere moves to; the
-  // canvas's facing page goes with any other show.
   const spread = spreadsShown[at]
   const wanted = spread && facing(spread)
   const wantedKey = wanted ? `${wanted.page}:${wanted.side}` : null
@@ -123,8 +126,6 @@ export function Reader() {
     if (first === project.page && wantedKey === shownFacing) return
     show(spread)
   })
-  // Leaving, the project shows the page alone again, as the editor does; the canvas dropped the
-  // facing page with this element.
   useEffect(
     () => () => {
       const shown = sent.current
@@ -132,7 +133,6 @@ export function Reader() {
     },
     [],
   )
-  // The page shown fits the window, as a reader shows each page whole.
   useEffect(() => {
     if (project?.page) send(commands.fit)
   }, [project?.page])
@@ -144,6 +144,7 @@ export function Reader() {
   useHotkeys([backwardKey, 'arrowup', 'pageup'], () => turn(-1), { preventDefault: true })
   useHotkeys('home', () => show(spreadsShown[0]), { preventDefault: true })
   useHotkeys('end', () => show(spreadsShown.at(-1)), { preventDefault: true })
+  useShortcut('original', () => setOriginal((current) => !current), { preventDefault: true })
 
   // One turn for each wheel gesture, not each of its events.
   const wheeling = useRef(0)
@@ -164,7 +165,6 @@ export function Reader() {
     }
   }
 
-  // The page indicator stays out of the page's way until the pointer comes near the bottom.
   const [indicating, setIndicating] = useState(false)
   const point = (event: PointerEvent) => {
     const bottom = event.currentTarget.getBoundingClientRect().bottom
@@ -178,8 +178,6 @@ export function Reader() {
       onPointerLeave={() => setIndicating(false)}
     >
       <div ref={surface} className='absolute inset-0' onWheel={wheel}>
-        {/* The halves turn pages. Painted all but invisibly, so the pointer is the interface's,
-            not the canvas's, and reading never edits. */}
         <button
           type='button'
           aria-label={left > 0 ? t('reader.next') : t('reader.previous')}
@@ -205,11 +203,34 @@ export function Reader() {
             indicating && 'pointer-events-auto',
           )}
         >
-          <span className='tabular-nums'>
+          <span className='shrink-0 tabular-nums'>
             {pages.length === 0
               ? t('reader.noPages')
               : `${spread && spread.length > 1 ? `${spread[0] + 1}–${spread[1] + 1}` : index + 1} / ${pages.length}`}
           </span>
+          {spreadsShown.length > 1 && at >= 0 && (
+            <Slider
+              aria-label={t('reader.jumpToPage')}
+              min={0}
+              max={spreadsShown.length - 1}
+              step={1}
+              value={at}
+              className='w-28 shrink-0 [&_[data-slot=slider-thumb]]:size-2.5'
+              onValueChange={(value) => show(spreadsShown[value])}
+            />
+          )}
+          {canSpread && (
+            <Button
+              size='sm'
+              variant='ghost'
+              className='h-6 gap-1 px-2 text-[10px] aria-pressed:bg-foreground/[0.07] aria-pressed:text-foreground'
+              aria-pressed={readerSpread}
+              onClick={() => setReaderSpread(!readerSpread)}
+            >
+              {readerSpread ? <Columns2 className='size-3' /> : <File className='size-3' />}
+              {readerSpread ? t('reader.spread') : t('reader.singlePage')}
+            </Button>
+          )}
           {spreading && (
             <Button
               size='sm'
@@ -222,6 +243,16 @@ export function Reader() {
               {t('reader.coverAlone')}
             </Button>
           )}
+          <Button
+            size='sm'
+            variant='ghost'
+            className='h-6 gap-1 px-2 text-[10px] aria-pressed:bg-foreground/[0.07] aria-pressed:text-foreground'
+            aria-pressed={original}
+            onClick={() => setOriginal(!original)}
+          >
+            <Eye className='size-3' />
+            {t('menu.original')}
+          </Button>
           {!reading?.direction && (
             <Button size='sm' variant='ghost' className='h-6 gap-1 px-2 text-[10px]' onClick={flip}>
               <ArrowLeftRight className='size-3' />

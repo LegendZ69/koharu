@@ -1,15 +1,6 @@
 'use client'
 
-import {
-  Bot,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Play,
-  Settings,
-  Sparkles,
-  Square,
-} from 'lucide-react'
+import { Bot, Check, ChevronDown, ChevronRight, Play, Settings, Sparkles } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -17,16 +8,10 @@ import { MenuPanel } from '@/components/controls/MenuPanel'
 import { ModelPicker } from '@/components/controls/ModelPicker'
 import { OutputPicker } from '@/components/controls/OutputPicker'
 import { modelName, vendorOf } from '@/lib/models'
-import { send, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
+import { useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { pipelineStages, useKoharuStore, type PipelineScope } from '@/lib/store'
 import { languageName } from '@/lib/translation'
-import {
-  commands,
-  type Model,
-  type Preferences,
-  type Stage,
-  type TranslatorConfig,
-} from '@koharu/ipc/protocol'
+import type { Model, Preferences, Stage, TranslatorConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { cn } from '@koharu/ui/lib/utils'
@@ -36,9 +21,11 @@ type SelectorView = 'root' | 'model' | 'scope' | 'stages' | 'output'
 export function InferenceControl({
   onRun,
   disabled,
+  untranslatedCount = 0,
 }: {
   onRun: (scope: PipelineScope, stages: Stage[]) => void
   disabled: boolean
+  untranslatedCount?: number
 }) {
   const { t } = useTranslation()
   const scope = useKoharuStore((state) => state.processingScope)
@@ -48,7 +35,9 @@ export function InferenceControl({
   const jobs = useKoharuStore((state) => state.jobs)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
   const running = Object.values(jobs).find((job) => job.state === 'running') ?? null
-  const unavailable = scope === 'selected-pages' && selectedPages.length === 0
+  const unavailable =
+    (scope === 'selected-pages' && selectedPages.length === 0) ||
+    (scope === 'untranslated-pages' && untranslatedCount === 0)
 
   return (
     <div className='flex items-center gap-1'>
@@ -56,6 +45,7 @@ export function InferenceControl({
         scope={scope}
         stages={stages}
         selectionCount={selectedPages.length}
+        untranslatedCount={untranslatedCount}
         running={Boolean(running)}
         onScopeChange={setScope}
         onStagesChange={setStages}
@@ -64,16 +54,13 @@ export function InferenceControl({
       <Button
         type='button'
         size='sm'
-        className={cn(
-          'rounded-lg px-2.5 text-[11px]',
-          !running && 'bg-primary/80 hover:bg-primary/90',
-        )}
-        disabled={(disabled || unavailable) && !running}
-        aria-label={running ? t('inference.stopProcessing') : t('inference.runProcessing')}
-        onClick={running ? () => send(commands.stopPipeline) : () => onRun(scope, stages)}
+        className='rounded-lg bg-primary/80 px-2.5 text-[11px] hover:bg-primary/90'
+        disabled={disabled || unavailable}
+        aria-label={t('inference.runProcessing')}
+        onClick={() => onRun(scope, stages)}
       >
-        {running ? <Square className='size-3 fill-current' /> : <Play className='size-3' />}
-        <span>{running ? t('inference.stop') : t('inference.run')}</span>
+        <Play className='size-3' />
+        <span>{t('inference.run')}</span>
       </Button>
     </div>
   )
@@ -83,6 +70,7 @@ function RuntimeSelector({
   scope,
   stages,
   selectionCount,
+  untranslatedCount,
   running,
   onScopeChange,
   onStagesChange,
@@ -90,6 +78,7 @@ function RuntimeSelector({
   scope: PipelineScope
   stages: Stage[]
   selectionCount: number
+  untranslatedCount: number
   running: boolean
   onScopeChange: (scope: PipelineScope) => void
   onStagesChange: (stages: Stage[]) => void
@@ -220,7 +209,7 @@ function RuntimeSelector({
             value={model}
             models={choices}
             loading={models.isFetching}
-            disabled={running || saveModel.isPending}
+            disabled={saveModel.isPending}
             onBack={() => setView('root')}
             onSelect={chooseModel}
           />
@@ -239,6 +228,18 @@ function RuntimeSelector({
                 }
                 selected={scope === 'selected-pages'}
                 disabled={selectionCount === 0}
+                onSelect={chooseScope}
+              />
+              <SelectorOption
+                value='untranslated-pages'
+                label={t('inference.untranslatedPages')}
+                detail={
+                  untranslatedCount
+                    ? t('inference.untranslatedCount', { count: untranslatedCount })
+                    : t('inference.allTranslated')
+                }
+                selected={scope === 'untranslated-pages'}
+                disabled={untranslatedCount === 0}
                 onSelect={chooseScope}
               />
               <SelectorOption
@@ -272,7 +273,7 @@ function RuntimeSelector({
         {view === 'output' && translator && (
           <OutputPicker
             targetLanguage={translator.target ?? 'en'}
-            disabled={running}
+            disabled={saveOutput.isPending}
             saving={saveOutput.isPending}
             onBack={() => setView('root')}
             onChange={chooseOutput}
