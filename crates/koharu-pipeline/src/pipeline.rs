@@ -99,7 +99,18 @@ impl Pipeline {
     /// nothing more is written; a model call on the GPU finishes, but a
     /// local translation stops at its next token.
     pub fn stop(&self) {
-        self.send(Command::Stop);
+        self.send(Command::Stop(None));
+    }
+
+    /// Stops a single run, running or queued, leaving other runs untouched.
+    pub fn stop_run(&self, run: RunId) {
+        self.send(Command::Stop(Some(run)));
+    }
+
+    /// Stops every run belonging to `project`, leaving other open projects'
+    /// runs untouched.
+    pub fn stop_project(&self, project: ProjectId) {
+        self.send(Command::StopProject(project));
     }
 
     /// Unloads every model once the GPU's current work ends, as ComfyUI's
@@ -179,5 +190,42 @@ mod tests {
             .expect_err("no such run");
         assert!(error.to_string().contains("999"), "{error}");
         assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn stop_run_leaves_other_runs_running() {
+        let (_dir_a, session_a) = project().expect("project a");
+        let (_dir_b, session_b) = project().expect("project b");
+        let pipeline = Pipeline::new(PipelineConfig::default());
+        let req = || Request {
+            target: Target::Project,
+            stages: BTreeSet::from([Stage::Detect]),
+            config: None,
+        };
+        let run_a = pipeline.run(session_a, req()).expect("run a");
+        let run_b = pipeline.run(session_b, req()).expect("run b");
+        pipeline.stop_run(run_a);
+        let history_a = pipeline
+            .history(run_a, Duration::from_secs(5))
+            .await
+            .expect("history a");
+        let history_b = pipeline
+            .history(run_b, Duration::from_secs(5))
+            .await
+            .expect("history b");
+        assert!(matches!(
+            history_a.last(),
+            Some(Event::Ended {
+                run,
+                outcome: Outcome::Stopped | Outcome::Done
+            }) if *run == run_a
+        ));
+        assert_eq!(
+            history_b.last(),
+            Some(&Event::Ended {
+                run: run_b,
+                outcome: Outcome::Done,
+            })
+        );
     }
 }

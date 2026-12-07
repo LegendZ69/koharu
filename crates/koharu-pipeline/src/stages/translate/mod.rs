@@ -12,7 +12,7 @@ mod model;
 mod placement;
 mod turn;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
@@ -23,8 +23,14 @@ use icu_experimental::displaynames::{
 use icu_locale::LocaleExpander;
 use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
 use indoc::formatdoc;
-use koharu_llm::rig::{completion::Reasoning, driver::DynModel};
+use koharu_llm::rig::{
+    completion::{Message, Reasoning},
+    driver::DynModel,
+    operation::Completion,
+};
 use koharu_scene::{Block, LayerId, Op, PageId, Project};
+use petgraph::stable_graph::NodeIndex;
+use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -32,8 +38,44 @@ use tracing::{Instrument as _, info_span};
 
 pub(crate) use self::conversation::{Conversation, Conversations};
 use self::{conversation::Exchange, turn::Turn};
-use super::{Member, Stopped, Task, action, key, writable};
-use crate::{PipelineConfig, Stage};
+use super::{Failed, Member, PartialFailed, Stopped, Task, action, key, writable};
+use crate::{PipelineConfig, RunId, Stage};
+
+/// How pages are grouped into LLM translation requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Batching {
+    /// One page per request (default).
+    #[default]
+    Single,
+    /// Sized to fit the model's context window, halving on overflow or cut-off.
+    Auto,
+    /// All ready pages together, halving on overflow or cut-off down to one page.
+    Halving,
+    /// All ready pages in one request without halving.
+    All,
+    /// Fixed number of pages per request.
+    Custom { pages: u32 },
+}
+
+impl Batching {
+    pub(crate) fn limit(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Custom { pages } => pages.max(1) as usize,
+            Self::Auto | Self::Halving | Self::All => usize::MAX,
+        }
+    }
+
+    pub(crate) fn halves(self) -> bool {
+        matches!(self, Self::Auto | Self::Halving)
+    }
+}
+
+/// Conservative image token cost per page at `SIGHT` px when packing `Auto` batches.
+const AUTO_IMAGE_TOKENS: u64 = 1200;
+/// Cap on text entries packed into a single `Auto` request to avoid output truncation.
+const AUTO_MAX_TEXTS: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -60,6 +102,8 @@ pub struct TranslatorConfig {
     #[serde(with = "koharu_llm::reasoning")]
     #[specta(type = Option<String>)]
     pub reasoning: Option<Reasoning>,
+    /// How ready pages are grouped into translation requests.
+    pub batching: Batching,
 }
 
 impl Default for TranslatorConfig {
@@ -73,6 +117,7 @@ impl Default for TranslatorConfig {
             instructions: String::new(),
             vision: false,
             reasoning: None,
+            batching: Batching::Single,
         }
     }
 }
@@ -87,7 +132,19 @@ fn system(config: &TranslatorConfig) -> Result<String> {
         Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.",
         target = name(&config.target)?,
     };
-    Ok(match config.instructions.trim() {
+    Ok(append_instructions(template, &config.instructions))
+}
+
+fn batch_system(config: &TranslatorConfig) -> Result<String> {
+    let template = formatdoc! {"
+        Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.",
+        target = name(&config.target)?,
+    };
+    Ok(append_instructions(template, &config.instructions))
+}
+
+fn append_instructions(template: String, instructions: &str) -> String {
+    match instructions.trim() {
         "" => template,
         instructions => formatdoc! {"
             {template}
@@ -96,7 +153,7 @@ fn system(config: &TranslatorConfig) -> Result<String> {
             template = template,
             instructions = instructions,
         },
-    })
+    }
 }
 
 fn target<'de, D: Deserializer<'de>>(deserializer: D) -> Result<LanguageIdentifier, D::Error> {
@@ -120,17 +177,25 @@ pub(crate) async fn translate(
     config: &PipelineConfig,
     mut conversation: OwnedMutexGuard<Conversation>,
 ) -> Result<()> {
-    let member = &task.members[0];
     let translator = config.translator.clone();
-    let (read, vision, target) = (member.clone(), translator.vision, translator.target.clone());
-    let page = tokio::task::spawn_blocking(move || {
-        let _span = info_span!("read", stage = %Stage::Translate, page = read.index + 1).entered();
-        page(&read, vision, &target)
+    let members = task.members.clone();
+    let (vision, target) = (translator.vision, translator.target.clone());
+    let loaded: Vec<(Member, Page)> = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            let _span =
+                info_span!("read", stage = %Stage::Translate, page = member.index + 1).entered();
+            if let Some(page) = page(&member, vision, &target)? {
+                out.push((member, page));
+            }
+        }
+        Ok(out)
     })
     .await??;
-    let Some(page) = page else {
+    if loaded.is_empty() {
         return Ok(());
-    };
+    }
+    let refs: Vec<&Member> = loaded.iter().map(|(member, _)| member).collect();
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
@@ -138,35 +203,216 @@ pub(crate) async fn translate(
         // GPU thread, and the other stages go on.
         Some(key) => {
             let (reference, images) = (translator.model.clone(), translator.vision);
-            task.inference(&[member], move |models| {
+            task.inference(&refs, move |models| {
                 let model = models.get(&key, |_| model::load(&reference, images))?;
                 Ok(DynModel::clone(model))
             })
             .await?
         }
         None => {
-            task.started(&[member]);
+            task.started(&refs);
             conversation.hosted(&translator).await?
         }
     };
-    let system = system(&translator)?;
-    let turn = Turn::new(
-        system,
-        target_lang(&translator.target),
-        &page.texts,
-        page.image.as_deref(),
-        translator.reasoning,
-    );
-    let answer = turn
-        .take(conversation, &page.history, &model)
-        .instrument(info_span!("llm", texts = page.texts.len()));
-    let translations = tokio::select! {
-        answer = answer => answer?,
-        () = member.cancel.cancelled() => return Err(Stopped.into()),
+    let single_sys = system(&translator)?;
+    let lang = target_lang(&translator.target);
+    if loaded.len() == 1 {
+        let (member, page) = loaded.into_iter().next().expect("one page");
+        let turn = Turn::new(
+            single_sys,
+            lang,
+            &page.texts,
+            page.image.as_deref(),
+            translator.reasoning,
+        );
+        let answer = turn
+            .take(conversation, &page.history, &model)
+            .instrument(info_span!("llm", texts = page.texts.len()));
+        let translations = tokio::select! {
+            answer = answer => answer?,
+            () = member.cancel.cancelled() => return Err(Stopped.into()),
+        };
+        return commit_page(&member, &page.blocks, translations, &translator).await;
+    }
+
+    let batch_sys = batch_system(&translator)?;
+    let mut queue: VecDeque<Vec<usize>> = match translator.batching {
+        Batching::Auto => auto_chunks(&loaded, &model, &batch_sys),
+        _ => VecDeque::from([(0..loaded.len()).collect()]),
     };
-    let translated = page
-        .blocks
-        .into_iter()
+    let mut failures: HashMap<(RunId, NodeIndex), String> = HashMap::new();
+    let cancel = loaded[0].0.cancel.clone();
+
+    while let Some(mut chunk) = queue.pop_front() {
+        if cancel.is_cancelled() {
+            return Err(Stopped.into());
+        }
+        let first_member = loaded[chunk[0]].0.clone();
+        let target = translator.target.clone();
+        let history = tokio::task::spawn_blocking(move || {
+            let project = first_member.session.lock().project();
+            conversation::history(&project, first_member.page, &target)
+        })
+        .await?;
+
+        if chunk.len() == 1 {
+            let (member, page) = &loaded[chunk[0]];
+            let turn = Turn::new(
+                single_sys.clone(),
+                lang.clone(),
+                &page.texts,
+                page.image.as_deref(),
+                translator.reasoning,
+            );
+            let answer = turn
+                .take(conversation, &history, &model)
+                .instrument(info_span!("llm", texts = page.texts.len()));
+            let result = tokio::select! {
+                answer = answer => answer,
+                () = member.cancel.cancelled() => return Err(Stopped.into()),
+            };
+            match result {
+                Ok(translations) => {
+                    commit_page(member, &page.blocks, translations, &translator).await?;
+                }
+                Err(error) if error.is::<Failed>() => {
+                    failures.insert(
+                        (member.run, member.job),
+                        format!("{} failed: {error:#}", Stage::Translate),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+
+        let batch_inputs: Vec<(&[String], Option<&str>)> = chunk
+            .iter()
+            .map(|&idx| {
+                let page = &loaded[idx].1;
+                (page.texts.as_slice(), page.image.as_deref())
+            })
+            .collect();
+        let total_texts: usize = batch_inputs.iter().map(|(texts, _)| texts.len()).sum();
+        let turn = Turn::new_batch(
+            batch_sys.clone(),
+            lang.clone(),
+            &batch_inputs,
+            translator.reasoning,
+        );
+        let answer = turn
+            .take(conversation, &history, &model)
+            .instrument(info_span!("llm", pages = chunk.len(), texts = total_texts));
+        let result = tokio::select! {
+            answer = answer => answer,
+            () = cancel.cancelled() => return Err(Stopped.into()),
+        };
+        match result {
+            Ok(all_translations) => {
+                let mut iter = all_translations.into_iter();
+                for &idx in &chunk {
+                    let (member, page) = &loaded[idx];
+                    let translations: Vec<String> = iter.by_ref().take(page.texts.len()).collect();
+                    commit_page(member, &page.blocks, translations, &translator).await?;
+                }
+            }
+            Err(error) if error.is::<Failed>() && translator.batching.halves() => {
+                let mid = chunk.len() / 2;
+                let right = chunk.split_off(mid);
+                tracing::info!(
+                    left = chunk.len(),
+                    right = right.len(),
+                    "batch translation refused; splitting in half"
+                );
+                queue.push_front(right);
+                queue.push_front(chunk);
+            }
+            Err(error) if error.is::<Failed>() => {
+                let reason = format!("{} failed: {error:#}", Stage::Translate);
+                for &idx in &chunk {
+                    let member = &loaded[idx].0;
+                    failures.insert((member.run, member.job), reason.clone());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(PartialFailed(failures).into());
+    }
+    Ok(())
+}
+
+/// Packs pages greedily for `Batching::Auto` using the model's context window
+/// and a conservative cap on total texts per request.
+fn auto_chunks(
+    loaded: &[(Member, Page)],
+    model: &DynModel<Completion>,
+    system_prompt: &str,
+) -> VecDeque<Vec<usize>> {
+    let spec = model.spec();
+    let supports_image = spec.is_some_and(|spec| spec.input.image);
+    let system_tokens = estimate_message_tokens(&Message::System {
+        content: system_prompt.to_owned(),
+    });
+    let token_budget = spec
+        .and_then(|spec| spec.input_limit())
+        .map(|limit| u64::from(limit).saturating_sub(system_tokens) / 2);
+    let page_costs: Vec<(u64, usize)> = loaded
+        .iter()
+        .map(|(_, page)| {
+            let keys = turn::keys(page.texts.len());
+            let text_tokens =
+                estimate_message_tokens(&Message::user(turn::numbered(&keys, &page.texts)));
+            let image_tokens = if supports_image && page.image.is_some() {
+                AUTO_IMAGE_TOKENS
+            } else {
+                0
+            };
+            (text_tokens + image_tokens, page.texts.len())
+        })
+        .collect();
+    pack_chunks(&page_costs, token_budget, AUTO_MAX_TEXTS)
+}
+
+fn pack_chunks(
+    page_costs: &[(u64, usize)],
+    token_budget: Option<u64>,
+    max_texts: usize,
+) -> VecDeque<Vec<usize>> {
+    let mut chunks = VecDeque::new();
+    let mut current = Vec::new();
+    let mut tokens = 0u64;
+    let mut texts = 0usize;
+    for (idx, &(page_tokens, page_texts)) in page_costs.iter().enumerate() {
+        let over_tokens = token_budget.is_some_and(|budget| tokens + page_tokens > budget);
+        let over_texts = texts + page_texts > max_texts;
+        if !current.is_empty() && (over_tokens || over_texts) {
+            chunks.push_back(std::mem::take(&mut current));
+            tokens = 0;
+            texts = 0;
+        }
+        current.push(idx);
+        tokens = tokens.saturating_add(page_tokens);
+        texts = texts.saturating_add(page_texts);
+    }
+    if !current.is_empty() {
+        chunks.push_back(current);
+    }
+    chunks
+}
+
+/// Places and writes one page's translations as its own undo step.
+async fn commit_page(
+    member: &Member,
+    blocks: &[(LayerId, LanguageIdentifier)],
+    translations: Vec<String>,
+    translator: &TranslatorConfig,
+) -> Result<()> {
+    let translated = blocks
+        .iter()
+        .cloned()
         .zip(translations)
         .map(|((block, source), text)| Translated {
             block,
@@ -184,6 +430,7 @@ pub(crate) async fn translate(
         placed(&project, read.page, translated, &target)
     })
     .await??;
+    let translator = translator.clone();
     member
         .apply(Stage::Translate, move |session| {
             Ok(written(&session.project(), translated, &translator))
@@ -451,5 +698,24 @@ mod tests {
                 template = template,
             }
         );
+    }
+
+    #[test]
+    fn pack_chunks_respects_token_and_text_budgets() {
+        let costs = [
+            (400, 10),
+            (400, 10),
+            (400, 10),
+            (1500, 5),
+            (200, 196),
+            (200, 10),
+        ];
+        let chunks = pack_chunks(&costs, Some(1000), 200);
+        assert_eq!(
+            chunks,
+            VecDeque::from([vec![0, 1], vec![2], vec![3], vec![4], vec![5]])
+        );
+        let unlimited = pack_chunks(&[(500, 10), (500, 10)], None, 200);
+        assert_eq!(unlimited, VecDeque::from([vec![0, 1]]));
     }
 }

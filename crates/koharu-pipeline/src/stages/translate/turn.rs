@@ -25,9 +25,10 @@ pub(super) struct Turn<'a> {
     target: String,
     page: String,
     keys: Vec<String>,
-    texts: &'a [String],
-    /// The page, which the model sees with its texts.
-    image: Option<&'a str>,
+    texts: Vec<String>,
+    /// One optional page image per page in the turn.
+    images: Vec<Option<&'a str>>,
+    batched: bool,
     reasoning: Option<Reasoning>,
 }
 
@@ -45,8 +46,37 @@ impl<'a> Turn<'a> {
             target,
             page: numbered(&keys, texts),
             keys,
+            texts: texts.to_vec(),
+            images: vec![image],
+            batched: false,
+            reasoning,
+        }
+    }
+
+    /// One turn carrying several pages together, keyed `pXX_YY` in page and
+    /// reading order so every page's answer maps back unambiguously.
+    pub(super) fn new_batch(
+        system: String,
+        target: String,
+        pages: &[(&'a [String], Option<&'a str>)],
+        reasoning: Option<Reasoning>,
+    ) -> Self {
+        let counts: Vec<usize> = pages.iter().map(|(texts, _)| texts.len()).collect();
+        let keys = batch_keys(&counts);
+        let texts: Vec<String> = pages
+            .iter()
+            .flat_map(|(texts, _)| texts.iter().cloned())
+            .collect();
+        let page = numbered(&keys, &texts);
+        let images = pages.iter().map(|(_, image)| *image).collect();
+        Self {
+            system,
+            target,
+            page,
+            keys,
             texts,
-            image,
+            images,
+            batched: true,
             reasoning,
         }
     }
@@ -70,7 +100,7 @@ impl<'a> Turn<'a> {
         // A small model can answer a page with its answer to the page
         // before, word for word, as Index-Translate 2B did on one of 16
         // Blue Archive pages; without that answer to copy, it reads the page.
-        if self.echoes(&translations, history.last()) {
+        if !self.batched && self.echoes(&translations, history.last()) {
             tracing::info!("the answer echoed the page before's; asking again without the history");
             (translations, usage, sent) = self.ask(model, &message, &[]).await?;
         }
@@ -140,23 +170,31 @@ impl<'a> Turn<'a> {
         Ok((translations, usage, sent))
     }
 
-    /// The page's texts, after the page itself when the model sees it, which
-    /// one that reads no images doesn't.
+    /// The page's texts, after the page image(s) when the model sees them; a
+    /// model that reads no images goes without them.
     fn message(&self, model: &DynModel<Completion>) -> Message {
         let mut content = Vec::new();
-        match self.image {
-            Some(image) if model.spec().is_some_and(|spec| spec.input.image) => {
-                content.push(UserContent::Image(Image {
-                    data: DocumentSourceKind::Base64(image.to_owned()),
-                    media_type: Some(ImageMediaType::JPEG),
-                    detail: None,
-                    native: None,
-                }));
+        let supports_image = model.spec().is_some_and(|spec| spec.input.image);
+        let mut warned = false;
+        for (index, image) in self.images.iter().enumerate() {
+            match image {
+                Some(image) if supports_image => {
+                    if self.batched {
+                        content.push(UserContent::text(format!("Page {}:", index + 1)));
+                    }
+                    content.push(UserContent::Image(Image {
+                        data: DocumentSourceKind::Base64((*image).to_owned()),
+                        media_type: Some(ImageMediaType::JPEG),
+                        detail: None,
+                        native: None,
+                    }));
+                }
+                Some(_) if !warned => {
+                    warned = true;
+                    tracing::warn!("the translation model reads no images; leaving the page's out")
+                }
+                _ => {}
             }
-            Some(_) => {
-                tracing::warn!("the translation model reads no images; leaving the page's out")
-            }
-            None => {}
         }
         content.push(UserContent::text(self.page.clone()));
         Message::from(content)
@@ -173,7 +211,7 @@ impl<'a> Turn<'a> {
             .zip(&last.translations)
             .filter(|(new, old)| new == old)
             .count();
-        last.texts.as_slice() != self.texts && same >= 2 && 2 * same >= translations.len()
+        last.texts != self.texts && same >= 2 && 2 * same >= translations.len()
     }
 }
 
@@ -259,6 +297,28 @@ pub(super) fn keys(count: usize) -> Vec<String> {
     let width = count.to_string().len();
     (1..=count)
         .map(|number| format!("{number:0width$}"))
+        .collect()
+}
+
+/// Compound keys `p{page}_{text}` padded so they sort strictly in page and
+/// reading order for a multi-page batch.
+pub(super) fn batch_keys(counts: &[usize]) -> Vec<String> {
+    let page_width = counts.len().max(1).to_string().len();
+    let text_width = counts
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1)
+        .to_string()
+        .len();
+    counts
+        .iter()
+        .enumerate()
+        .flat_map(|(page, &count)| {
+            let page_number = page + 1;
+            (1..=count).map(move |text| format!("p{page_number:0page_width$}_{text:0text_width$}"))
+        })
         .collect()
 }
 
@@ -362,5 +422,38 @@ mod tests {
             ```"#
         };
         assert_eq!(answers(fenced, &keys).expect("an answer"), ["One", "Two"]);
+    }
+
+    #[test]
+    fn batch_keys_sort_in_page_and_reading_order() {
+        let counts = [2, 10, 1, 1, 1, 1, 1, 1, 1, 1];
+        let generated = batch_keys(&counts);
+        let mut sorted = generated.clone();
+        sorted.sort();
+        assert_eq!(sorted, generated);
+        assert_eq!(generated[0], "p01_01");
+        assert_eq!(generated[2], "p02_01");
+        assert_eq!(generated[11], "p02_10");
+        assert_eq!(generated.last().map(String::as_str), Some("p10_01"));
+    }
+
+    #[tokio::test]
+    async fn batch_turn_returns_all_pages_translations_in_order() -> Result<()> {
+        let mock = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"p1_1": "Hello", "p1_2": "World", "p2_1": "Bye"}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let p1 = ["こんにちは".to_owned(), "世界".to_owned()];
+        let p2 = ["じゃあね".to_owned()];
+        let answer = Turn::new_batch(
+            "Translate.".to_owned(),
+            "en".to_owned(),
+            &[(&p1, None), (&p2, None)],
+            None,
+        )
+        .take(&mut Conversation::default(), &[], &mock.erase())
+        .await?;
+        assert_eq!(answer, ["Hello", "World", "Bye"]);
+        Ok(())
     }
 }

@@ -151,6 +151,11 @@ pub(crate) struct Task {
 #[error(transparent)]
 pub(crate) struct Failed(pub(crate) anyhow::Error);
 
+/// Per-job page failures from a multi-page task whose other pages succeeded.
+#[derive(Debug, thiserror::Error)]
+#[error("{} page(s) failed", .0.len())]
+pub(crate) struct PartialFailed(pub(crate) std::collections::HashMap<(RunId, NodeIndex), String>);
+
 /// A stage's end once its run stopped, which isn't a failure.
 #[derive(Debug, thiserror::Error)]
 #[error("the run stopped")]

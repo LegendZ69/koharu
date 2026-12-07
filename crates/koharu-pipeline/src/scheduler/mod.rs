@@ -14,7 +14,10 @@ use std::{
 
 use koharu_scene::{PageId, ProjectId};
 use parking_lot::RwLock;
-use petgraph::{Direction::Incoming, stable_graph::NodeIndex};
+use petgraph::{
+    Direction::{Incoming, Outgoing},
+    stable_graph::NodeIndex,
+};
 use tokio::{
     runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -28,7 +31,7 @@ use crate::{
     Event, Outcome, PipelineConfig, RunId, Stage,
     event::Events,
     gpu::{Gpu, Key, Turn},
-    stages::{self, Failed, Inputs, Member, Task, translate::Conversations},
+    stages::{self, Failed, Inputs, Member, PartialFailed, Task, translate::Conversations},
 };
 
 /// Pages admitted and not yet written: one reading its input, one on the
@@ -44,7 +47,8 @@ const KEEP: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) enum Command {
     Run(Run),
-    Stop,
+    Stop(Option<RunId>),
+    StopProject(ProjectId),
     Unload,
     /// The settings changed: unload what nothing uses now.
     Settle,
@@ -159,16 +163,42 @@ impl Scheduler {
                 outcome: Outcome::Done,
             }),
             Command::Run(run) => self.runs.push(run),
-            Command::Stop => {
-                // Each task's call waiting for the GPU is dropped unrun.
+            Command::Stop(target) => {
+                // Each stopped task's call waiting for the GPU is dropped unrun.
+                let mut stopped = false;
                 for run in std::mem::take(&mut self.runs) {
-                    run.cancel.cancel();
-                    self.emit(Event::Ended {
-                        run: run.id,
-                        outcome: Outcome::Stopped,
-                    });
+                    if target.is_none_or(|id| id == run.id) {
+                        run.cancel.cancel();
+                        self.emit(Event::Ended {
+                            run: run.id,
+                            outcome: Outcome::Stopped,
+                        });
+                        stopped = true;
+                    } else {
+                        self.runs.push(run);
+                    }
                 }
-                self.rest();
+                if stopped {
+                    self.rest();
+                }
+            }
+            Command::StopProject(project) => {
+                let mut stopped = false;
+                for run in std::mem::take(&mut self.runs) {
+                    if run.project == project {
+                        run.cancel.cancel();
+                        self.emit(Event::Ended {
+                            run: run.id,
+                            outcome: Outcome::Stopped,
+                        });
+                        stopped = true;
+                    } else {
+                        self.runs.push(run);
+                    }
+                }
+                if stopped {
+                    self.rest();
+                }
             }
             Command::Unload => self
                 .gpu
@@ -186,12 +216,18 @@ impl Scheduler {
             .expect("every task is recorded when it starts");
         let runs = self.runs.len();
         match result {
-            Ok(()) => self.leave(&task, None),
+            Ok(()) => self.leave(&task, |_, _| None),
             Err(error) => {
-                let reason = format!("{} failed: {error:#}", task.stage);
-                match error.is::<Failed>() {
-                    true => self.leave(&task, Some(&reason)),
-                    false => self.fail(&task, &reason),
+                if let Some(partial) = error.downcast_ref::<PartialFailed>() {
+                    self.leave(&task, |run, job| {
+                        partial.0.get(&(run, job)).map(String::as_str)
+                    });
+                } else {
+                    let reason = format!("{} failed: {error:#}", task.stage);
+                    match error.is::<Failed>() {
+                        true => self.leave(&task, |_, _| Some(&reason)),
+                        false => self.fail(&task, &reason),
+                    }
                 }
             }
         }
@@ -202,14 +238,14 @@ impl Scheduler {
 
     /// `task`'s jobs leave their runs, finished or failed for `reason`, and a
     /// run ends with its last.
-    fn leave(&mut self, task: &Running, reason: Option<&str>) {
+    fn leave<'a>(&mut self, task: &Running, reason: impl Fn(RunId, NodeIndex) -> Option<&'a str>) {
         for mut run in std::mem::take(&mut self.runs) {
             for &(id, job) in &task.jobs {
                 if id == run.id
                     && let Some(Job { page, stage, .. }) = run.graph.remove_node(job)
                 {
                     let run = id;
-                    self.emit(match reason {
+                    self.emit(match reason(run, job) {
                         None => Event::Finished { run, page, stage },
                         Some(reason) => Event::Failed {
                             run,
@@ -270,17 +306,76 @@ impl Scheduler {
             .run(Turn::Upkeep, move |models| models.retain(&wanted));
     }
 
+    /// Consecutive `Translate` nodes starting at `start` whose prior
+    /// per-page stages (`Detect`/`Recognize`) have already completed.
+    fn translate_chain(run: &Run, start: NodeIndex, limit: usize) -> Vec<NodeIndex> {
+        let mut chain = vec![start];
+        let mut prev = start;
+        while chain.len() < limit {
+            let next = run
+                .graph
+                .neighbors_directed(prev, Outgoing)
+                .find(|&candidate| {
+                    let node = &run.graph[candidate];
+                    node.stage == Stage::Translate
+                        && !node.running
+                        && run.graph.neighbors_directed(candidate, Incoming).count() == 1
+                });
+            let Some(next) = next else {
+                break;
+            };
+            chain.push(next);
+            prev = next;
+        }
+        chain
+    }
+
+    fn translate_candidates(&self, first: Candidate) -> Vec<Candidate> {
+        let run = &self.runs[first.run];
+        let limit = run.config.translator.batching.limit();
+        if limit <= 1 {
+            return vec![first];
+        }
+        Self::translate_chain(run, first.job, limit)
+            .into_iter()
+            .map(|job| {
+                let node = &run.graph[job];
+                Candidate {
+                    run: first.run,
+                    job,
+                    stage: Stage::Translate,
+                    priority: Priority {
+                        mode: run.mode,
+                        run: run.id,
+                        page: node.index,
+                        stage: Stage::Translate,
+                    },
+                }
+            })
+            .collect()
+    }
+
     /// The ready jobs not yet started. A project's translation isn't ready
-    /// while another holds its conversation.
+    /// while another holds its conversation, or while multi-page batching waits
+    /// for pending `Detect`/`Recognize` jobs to fill the batch.
     fn ready(&self) -> Vec<Candidate> {
         self.runs
             .iter()
             .enumerate()
             .flat_map(|(at, run)| {
+                let pending_ocr = run
+                    .graph
+                    .node_weights()
+                    .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize));
+                let batch_limit = run.config.translator.batching.limit();
                 run.graph.externals(Incoming).filter_map(move |job| {
                     let node = &run.graph[job];
-                    let held =
-                        node.stage == Stage::Translate && self.conversations.busy(run.project);
+                    let held = node.stage == Stage::Translate
+                        && (self.conversations.busy(run.project)
+                            || (batch_limit > 1
+                                && pending_ocr
+                                && Self::translate_chain(run, job, batch_limit).len()
+                                    < batch_limit));
                     (!node.running && !held).then_some(Candidate {
                         run: at,
                         job,
@@ -310,7 +405,12 @@ impl Scheduler {
                 })
                 .min_by_key(|candidate| candidate.priority);
             if let Some(&hosted) = hosted {
-                self.start(vec![hosted], None);
+                let chosen = if hosted.stage == Stage::Translate {
+                    self.translate_candidates(hosted)
+                } else {
+                    vec![hosted]
+                };
+                self.start(chosen, None);
                 continue;
             }
             let Some(&first) = ready.iter().min_by_key(|candidate| candidate.priority) else {
@@ -319,7 +419,11 @@ impl Scheduler {
             let Ok(permit) = Arc::clone(&self.ahead).try_acquire_owned() else {
                 return;
             };
-            let mut chosen = vec![first];
+            let mut chosen = if first.stage == Stage::Translate {
+                self.translate_candidates(first)
+            } else {
+                vec![first]
+            };
             if first.stage == Stage::Recognize {
                 let model = stages::key(first.stage, &self.runs[first.run].config);
                 let mut others: Vec<Candidate> = ready
