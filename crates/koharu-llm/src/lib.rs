@@ -12,9 +12,9 @@ use anyhow::{Context as _, Result};
 use rig_core::{catalog::ModelSpec, driver::DynModel, operation::Completion};
 
 pub use context::{Context, compaction};
-pub use hosted::{Endpoint, Providers, SignInPrompt, VENDORS, sign_in, sign_out};
+pub use hosted::{Endpoint, Providers, SignInPrompt, VENDORS, sign_in, sign_out, validate_api_key};
 pub use local::{Local, Quantization, Sampling, Size, local};
-pub use model::answers;
+pub use model::{GenerationSettings, SafetyFilter, answers, answers_with};
 pub use rig_agent::{agent::AgentBuilder, completion::PromptError};
 /// rig, whose requests and streams every model here takes and gives.
 pub use rig_core as rig;
@@ -53,18 +53,104 @@ pub struct Model {
     pub images: bool,
     /// Whether it calls tools, as the agent needs.
     pub tools: bool,
+    /// Maximum context / input tokens reported by the provider or models.dev catalog.
+    pub context_window: Option<u32>,
+    /// Maximum output tokens reported by the provider or models.dev catalog.
+    pub max_output_tokens: Option<u32>,
+    /// Whether the model supports reasoning.
+    pub reasoning: bool,
+    /// Verified reasoning levels from the catalog (e.g. `["off", "low", "medium", "high"]`),
+    /// empty when the catalog doesn't enumerate them or the model does not reason.
+    pub reasoning_levels: Vec<String>,
+    /// Where reasoning metadata came from: `"listed"`, `"unknown"`, or `"none"`.
+    pub reasoning_source: String,
+    /// Catalog model kind (e.g. `"translation"`), if specified.
+    pub kind: Option<String>,
+    /// Whether this model runs locally on the user's machine.
+    pub local: bool,
+    /// Input price in USD per million tokens, if known.
+    pub input_price: Option<f64>,
+    /// Output price in USD per million tokens, if known.
+    pub output_price: Option<f64>,
+}
+
+fn effort_name(effort: rig_core::completion::Effort) -> String {
+    serde_json::to_value(effort)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{effort:?}").to_ascii_lowercase())
 }
 
 impl From<&ModelSpec> for Model {
     fn from(spec: &ModelSpec) -> Self {
+        use rig_core::catalog::ReasoningSupport;
+        let (reasoning, reasoning_levels, reasoning_source) = match &spec.reasoning {
+            ReasoningSupport::None => (false, Vec::new(), "none".to_owned()),
+            ReasoningSupport::Unknown { .. } => (true, Vec::new(), "unknown".to_owned()),
+            ReasoningSupport::Listed {
+                levels,
+                can_disable,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(levels.len() + usize::from(*can_disable));
+                if *can_disable {
+                    out.push("off".to_owned());
+                }
+                for &level in levels {
+                    let name = effort_name(level);
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                (true, out, "listed".to_owned())
+            }
+            _ => (true, Vec::new(), "unknown".to_owned()),
+        };
+        let vendor = spec.provider.vendor().to_string();
+        let local = matches!(vendor.as_str(), KOHARU | "ollama" | "lmstudio");
         Self {
             reference: spec.reference(),
             name: spec.display_name.clone(),
-            vendor: spec.provider.vendor().to_string(),
+            vendor,
             images: spec.input.image,
             tools: spec.tools,
+            context_window: spec.input_limit().or(spec.context_window),
+            max_output_tokens: spec.output_limit().or(spec.max_output_tokens),
+            reasoning,
+            reasoning_levels,
+            reasoning_source,
+            kind: spec.details.kind.clone(),
+            local,
+            input_price: spec.pricing.map(|pricing| pricing.input),
+            output_price: spec.pricing.map(|pricing| pricing.output),
         }
     }
+}
+
+/// Resolves catalog metadata for a `vendor/model` reference without making a network request.
+pub fn catalog_model(reference: &str) -> Option<Model> {
+    let (vendor, id) = reference.split_once('/')?;
+    if vendor == KOHARU {
+        return local::specs()
+            .into_iter()
+            .find(|spec| spec.reference() == reference || spec.id == id)
+            .as_ref()
+            .map(Model::from);
+    }
+    let catalog = rig_core::catalog::Catalog::builtin();
+    let lookup_vendor = match vendor {
+        "vertexai" => "gcp.gemini",
+        other => other,
+    };
+    catalog
+        .resolve(&format!("{lookup_vendor}/{id}"))
+        .ok()
+        .map(|resolved| {
+            let mut model = Model::from(resolved.spec);
+            model.vendor = vendor.to_owned();
+            model.reference = reference.to_owned();
+            model
+        })
 }
 
 /// Every model the user can pick: Koharu's own, and each vendor's that has a

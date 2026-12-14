@@ -44,8 +44,14 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
         read.into_iter().unzip();
     let key = key(Stage::Recognize, config).expect("a recognizer is Koharu's");
     let model = config.recognizer.model;
+    let member_refs: Vec<&Member> = members.iter().collect();
+    let batch_id = (members.len() > 1).then(Task::next_batch_id);
+    let batch_started = std::time::Instant::now();
+    if let Some(id) = batch_id {
+        task.emit_batch_started(id, &member_refs, &model.to_string());
+    }
     let (texts, language) = task
-        .inference(&members.iter().collect::<Vec<_>>(), move |models| {
+        .inference(&member_refs, move |models| {
             let recognizer = models.get(&key, |device| model::load(model, device))?;
             let counts: Vec<usize> = crops.iter().map(Vec::len).collect();
             let (blocks, images): (Vec<LayerId>, Vec<DynamicImage>) =
@@ -91,6 +97,19 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
                 Ok(ops)
             })
             .await?;
+    }
+    if let Some(id) = batch_id {
+        let queue_wait_ms = members
+            .first()
+            .map_or(0, |m| m.metrics.queue_wait_ms.load(std::sync::atomic::Ordering::Relaxed));
+        task.emit_batch_finished(
+            id,
+            &member_refs,
+            batch_started.elapsed().as_millis() as u64,
+            queue_wait_ms,
+            None,
+            false,
+        );
     }
     Ok(())
 }

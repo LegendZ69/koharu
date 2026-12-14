@@ -1,8 +1,11 @@
 //! A page's turn of the conversation.
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use icu_locale::LocaleExpander;
+use icu_locale_core::LanguageIdentifier;
+use icu_properties::{CodePointMapData, props::Script};
 use koharu_llm::{
-    KOHARU, PromptError,
+    GenerationSettings, KOHARU, PromptError, SafetyFilter,
     rig::{
         completion::{
             GenerationOptions, Message, Reasoning, Usage,
@@ -21,24 +24,29 @@ use crate::stages::Failed;
 
 pub(super) struct Turn<'a> {
     system: String,
-    /// The target, as [`super::target_lang`] writes it.
-    target: String,
+    target: LanguageIdentifier,
     page: String,
     keys: Vec<String>,
     texts: Vec<String>,
+    /// Number of texts belonging to each page in the turn, in page order.
+    page_counts: Vec<usize>,
     /// One optional page image per page in the turn.
     images: Vec<Option<&'a str>>,
     batched: bool,
     reasoning: Option<Reasoning>,
+    generation: GenerationSettings,
+    safety_filter: SafetyFilter,
 }
 
 impl<'a> Turn<'a> {
     pub(super) fn new(
         system: String,
-        target: String,
+        target: LanguageIdentifier,
         texts: &'a [String],
         image: Option<&'a str>,
         reasoning: Option<Reasoning>,
+        generation: GenerationSettings,
+        safety_filter: SafetyFilter,
     ) -> Self {
         let keys = keys(texts.len());
         Self {
@@ -47,9 +55,12 @@ impl<'a> Turn<'a> {
             page: numbered(&keys, texts),
             keys,
             texts: texts.to_vec(),
+            page_counts: vec![texts.len()],
             images: vec![image],
             batched: false,
             reasoning,
+            generation,
+            safety_filter,
         }
     }
 
@@ -57,9 +68,11 @@ impl<'a> Turn<'a> {
     /// reading order so every page's answer maps back unambiguously.
     pub(super) fn new_batch(
         system: String,
-        target: String,
+        target: LanguageIdentifier,
         pages: &[(&'a [String], Option<&'a str>)],
         reasoning: Option<Reasoning>,
+        generation: GenerationSettings,
+        safety_filter: SafetyFilter,
     ) -> Self {
         let counts: Vec<usize> = pages.iter().map(|(texts, _)| texts.len()).collect();
         let keys = batch_keys(&counts);
@@ -75,20 +88,23 @@ impl<'a> Turn<'a> {
             page,
             keys,
             texts,
+            page_counts: counts,
             images,
             batched: true,
             reasoning,
+            generation,
+            safety_filter,
         }
     }
 
-    /// The page's translations, asked after as many exchanges of `history` as
-    /// `conversation` finds room for.
+    /// The page's translations and reported token usage, asked after as many
+    /// exchanges of `history` as `conversation` finds room for.
     pub(super) async fn take(
         self,
         conversation: &mut Conversation,
         history: &[Exchange],
         model: &DynModel<Completion>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, Usage)> {
         let message = self.message(model);
         // What every request sends beside the history, as rig estimates it.
         let system = Message::System {
@@ -104,8 +120,22 @@ impl<'a> Turn<'a> {
             tracing::info!("the answer echoed the page before's; asking again without the history");
             (translations, usage, sent) = self.ask(model, &message, &[]).await?;
         }
+        if let Err(reason) = self.validate(&translations) {
+            // A provider can refuse inside valid JSON or echo source text when
+            // earlier pages' history triggered a policy check.
+            if !sent.is_empty() {
+                tracing::info!(
+                    %reason,
+                    "the answer was refused or untranslated; asking again without the history"
+                );
+                (translations, usage, sent) = self.ask(model, &message, &[]).await?;
+                self.validate(&translations).map_err(Failed)?;
+            } else {
+                return Err(Failed(reason).into());
+            }
+        }
         conversation.record(window, sent, asked, &usage);
-        Ok(translations)
+        Ok((translations, usage))
     }
 
     /// `message` asked after `history`, and again with each remedy for why it
@@ -121,16 +151,27 @@ impl<'a> Turn<'a> {
         if let Some(reasoning) = self.reasoning {
             options = options.reasoning(reasoning);
         }
-        let builder = koharu_llm::answers(model, schema(&self.keys)?)
-            .preamble(&self.system)
-            .options(options);
         // Koharu's own models get the target as their chat template's
         // `target_lang`, which PLaMo 3 Translate's reads; a hosted model would
         // refuse the parameter.
-        let agent = match model.spec().map(|spec| spec.provider.vendor()) {
-            Some(KOHARU) => builder.additional_params(json!({"target_lang": self.target})),
-            _ => builder,
-        }
+        let extra = match model.spec().map(|spec| spec.provider.vendor()) {
+            Some(KOHARU) => {
+                let mut map = Map::new();
+                map.insert("target_lang".to_owned(), json!(super::target_lang(&self.target)));
+                Some(map)
+            }
+            _ => None,
+        };
+        let agent = koharu_llm::answers_with(
+            model,
+            schema(&self.keys)?,
+            &self.generation,
+            self.safety_filter,
+            self.page_counts.len(),
+            extra,
+        )
+        .preamble(&self.system)
+        .options(options)
         .build();
         let request = |exchanges: &[Exchange]| {
             let history = exchanges.iter().flat_map(|it| it.messages.iter().cloned());
@@ -213,6 +254,229 @@ impl<'a> Turn<'a> {
             .count();
         last.texts != self.texts && same >= 2 && 2 * same >= translations.len()
     }
+
+    /// Rejects answers where a model refused inside valid JSON (instead of
+    /// stopping with a refusal reason) or left a page's non-target-script text
+    /// untranslated.
+    fn validate(&self, translations: &[String]) -> Result<()> {
+        check_refusals(&self.texts, translations)?;
+        check_untranslated(&self.target, &self.page_counts, &self.texts, translations)
+    }
+}
+
+/// Fails if any translation is an in-band refusal placeholder or policy refusal
+/// message rather than a translation of its source text.
+fn check_refusals(sources: &[String], translations: &[String]) -> Result<()> {
+    let normalized: Vec<(String, String)> = sources
+        .iter()
+        .zip(translations)
+        .map(|(source, translation)| (normalize_ascii(source), normalize_ascii(translation)))
+        .collect();
+    for (index, (source, translation)) in normalized.iter().enumerate() {
+        if is_bracketed_refusal(source, translation) || is_prose_refusal(source, translation) {
+            bail!("the model refused to translate the page");
+        }
+        // A short refusal phrase like "I can't translate this." without policy
+        // boilerplate is ambiguous once (a character could say it), but never
+        // legitimate when repeated verbatim across distinct source blocks.
+        if has_refusal_verb(translation)
+            && !has_refusal_verb(source)
+            && normalized
+                .iter()
+                .enumerate()
+                .any(|(other, (other_src, other_tr))| {
+                    other != index && other_tr == translation && other_src != source
+                })
+        {
+            bail!("the model refused to translate the page");
+        }
+    }
+    Ok(())
+}
+
+fn normalize_ascii(text: &str) -> String {
+    text.trim()
+        .chars()
+        .map(|ch| match ch {
+            '\u{2018}' | '\u{2019}' => '\'',
+            ch => ch.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn is_bracketed_refusal(source: &str, translation: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "not translated",
+        "untranslated",
+        "translation declined",
+        "translation refused",
+        "translation omitted",
+        "translation blocked",
+        "cannot translate",
+        "can't translate",
+        "unable to translate",
+        "explicit content",
+        "content filtered",
+        "content blocked",
+        "content omitted",
+        "content removed",
+        "content policy",
+        "refused:",
+        "omitted:",
+        "filtered:",
+        "blocked:",
+    ];
+    let Some(rest) = translation.strip_prefix('[') else {
+        return false;
+    };
+    let inner = rest.trim_end_matches([']', '.', ' ']).trim();
+    PREFIXES
+        .iter()
+        .any(|prefix| inner.starts_with(prefix) && !source.contains(prefix))
+}
+
+fn has_refusal_verb(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "can't translate",
+        "cannot translate",
+        "won't translate",
+        "will not translate",
+        "unable to translate",
+        "refuse to translate",
+        "decline to translate",
+        "cannot assist with translating",
+        "can't assist with translating",
+        "cannot help translate",
+        "can't help translate",
+        "cannot fulfill this",
+        "can't fulfill this",
+        "unable to fulfill this",
+        "cannot assist with this",
+        "can't assist with this",
+        "cannot comply with this",
+        "can't comply with this",
+        "cannot process this page",
+        "can't process this page",
+    ];
+    VERBS.iter().any(|verb| text.contains(verb))
+}
+
+fn is_prose_refusal(source: &str, translation: &str) -> bool {
+    const CONTEXT: &[&str] = &[
+        "this page",
+        "these pages",
+        "other pages",
+        "this manga",
+        "different manga",
+        "this image",
+        "these images",
+        "this content",
+        "this request",
+        "explicit",
+        "sexual",
+        "a minor",
+        "be minors",
+        "underage",
+        "nsfw",
+        "policy",
+        "guidelines",
+        "inappropriate",
+        "harmful",
+        "non-sexual",
+        "glad to translate",
+        "happy to translate",
+        "glad to help",
+        "happy to help",
+        "won't produce it in",
+    ];
+    has_refusal_verb(translation)
+        && !has_refusal_verb(source)
+        && CONTEXT.iter().any(|cue| translation.contains(cue))
+}
+
+/// Fails if any page in the turn has foreign-script source text and at least
+/// half of those blocks were returned verbatim or still wholly outside the
+/// target's script. Blocks already in the target's script (such as `"THE END"`
+/// or `"!?"` when targeting English) are unaffected.
+fn check_untranslated(
+    target: &LanguageIdentifier,
+    page_counts: &[usize],
+    sources: &[String],
+    translations: &[String],
+) -> Result<()> {
+    let allowed = target_scripts(target);
+    if allowed.is_empty() {
+        return Ok(());
+    }
+    let scripts = CodePointMapData::<Script>::new();
+    let mut offset = 0;
+    for &count in page_counts {
+        let end = offset + count;
+        let mut foreign_total = 0usize;
+        let mut foreign_untranslated = 0usize;
+        for (source, translation) in sources[offset..end].iter().zip(&translations[offset..end]) {
+            let (src_foreign, _) = script_presence(source, &allowed, scripts);
+            if !src_foreign {
+                continue;
+            }
+            foreign_total += 1;
+            let unchanged = translation.trim() == source.trim();
+            let (tr_foreign, tr_target) = script_presence(translation, &allowed, scripts);
+            if unchanged || (tr_foreign && !tr_target) {
+                foreign_untranslated += 1;
+            }
+        }
+        if foreign_total > 0 && 2 * foreign_untranslated >= foreign_total {
+            bail!("the model left {foreign_untranslated} of {foreign_total} texts untranslated");
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+/// Unicode character scripts used by `target`'s writing system, or empty when
+/// CLDR doesn't assign one.
+fn target_scripts(target: &LanguageIdentifier) -> Vec<Script> {
+    let mut expanded = target.clone();
+    LocaleExpander::new_extended().maximize(&mut expanded);
+    let Some(script) = expanded.script else {
+        return Vec::new();
+    };
+    match script.as_str() {
+        "Jpan" => vec![Script::Han, Script::Hiragana, Script::Katakana],
+        "Hans" | "Hant" | "Hani" => vec![Script::Han],
+        "Kore" => vec![Script::Hangul, Script::Han],
+        _ => match Script::from(script) {
+            Script::Unknown => Vec::new(),
+            single => vec![single],
+        },
+    }
+}
+
+/// Whether `text` contains letters outside `allowed` (`foreign`) and/or letters
+/// inside `allowed` (`target`), ignoring script-neutral punctuation and digits.
+fn script_presence(
+    text: &str,
+    allowed: &[Script],
+    scripts: icu_properties::CodePointMapDataBorrowed<'_, Script>,
+) -> (bool, bool) {
+    let mut has_foreign = false;
+    let mut has_target = false;
+    for ch in text.chars() {
+        let script = scripts.get(ch);
+        if matches!(script, Script::Common | Script::Inherited | Script::Unknown) {
+            continue;
+        }
+        if allowed.contains(&script) {
+            has_target = true;
+        } else {
+            has_foreign = true;
+        }
+        if has_foreign && has_target {
+            break;
+        }
+    }
+    (has_foreign, has_target)
 }
 
 /// Why a page got no answer it can take, which is the page's alone: a request
@@ -369,6 +633,7 @@ fn answers(answer: &str, keys: &[String]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    use icu_locale_core::langid;
     use indoc::indoc;
     use koharu_llm::rig::completion::FinishReason;
     use rig_core::{
@@ -387,9 +652,17 @@ mod tests {
         ])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let texts = ["ぎゃああ".to_owned()];
-        let answer = Turn::new("Translate.".to_owned(), "en".to_owned(), &texts, None, None)
-            .take(&mut Conversation::default(), &[], &mock.clone().erase())
-            .await?;
+        let (answer, _) = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &mock.clone().erase())
+        .await?;
         assert_eq!(answer, ["Argh!"]);
         let requests = mock.requests();
         let temperatures: Vec<_> = requests.iter().map(|asked| asked.temperature).collect();
@@ -445,15 +718,182 @@ mod tests {
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let p1 = ["こんにちは".to_owned(), "世界".to_owned()];
         let p2 = ["じゃあね".to_owned()];
-        let answer = Turn::new_batch(
+        let (answer, _) = Turn::new_batch(
             "Translate.".to_owned(),
-            "en".to_owned(),
+            langid!("en"),
             &[(&p1, None), (&p2, None)],
             None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
         )
         .take(&mut Conversation::default(), &[], &mock.erase())
         .await?;
         assert_eq!(answer, ["Hello", "World", "Bye"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_band_refusal_fails_instead_of_committing_boilerplate() {
+        let mock = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "[Not translated: explicit content]", "2": "[Not translated: explicit content]"}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
+        let texts = [
+            "我们为什么会做爱来着：？".to_owned(),
+            "算了，就这样吧：".to_owned(),
+        ];
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &mock.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+
+        let prose_mock = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "I can't translate this page. It contains explicit sexual content, and the character appears to be a minor.", "2": "算了，就这样吧："}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &prose_mock.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+
+        let repeated_mock = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "I can't translate this.", "2": "I can't translate this."}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &repeated_mock.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+    }
+
+    #[tokio::test]
+    async fn untranslated_foreign_script_echo_fails_while_target_script_passes() -> Result<()> {
+        let echoed = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "我们为什么会做爱来着：？", "2": "算了，就这样吧："}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let texts = [
+            "我们为什么会做爱来着：？".to_owned(),
+            "算了，就这样吧：".to_owned(),
+        ];
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &echoed.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+
+        // Rewritten punctuation/Traditional Han still has no target-script letters.
+        let still_han = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "我們為什麼會做愛來著？", "2": "算了，就這樣吧"}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &still_han.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+
+        // Already in English / punctuation (cover or reaction page) stays allowed.
+        let cover =
+            MockCompletionModel::from_turns([MockTurn::text(r#"{"1": "THE END", "2": "!?"}"#)])
+                .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let english = ["THE END".to_owned(), "!?".to_owned()];
+        let (answer, _) = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &english,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &cover.erase())
+        .await?;
+        assert_eq!(answer, ["THE END", "!?"]);
+
+        // Ordinary dialogue mentioning "I can't translate" without policy cues passes.
+        let dialogue = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"1": "I can't translate this ancient scroll!", "2": "I can't hold back."}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let (answer, _) = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &dialogue.erase())
+        .await?;
+        assert_eq!(answer[0], "I can't translate this ancient scroll!");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_turn_fails_when_one_page_is_left_untranslated() -> Result<()> {
+        let mock = MockCompletionModel::from_turns([MockTurn::text(
+            r#"{"p1_1": "Hello", "p1_2": "World", "p2_1": "我们为什么会做爱来着：？"}"#,
+        )])
+        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
+        let p1 = ["こんにちは".to_owned(), "世界".to_owned()];
+        let p2 = ["我们为什么会做爱来着：？".to_owned()];
+        let err = Turn::new_batch(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &[(&p1, None), (&p2, None)],
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &mock.erase())
+        .await
+        .unwrap_err();
+        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
         Ok(())
     }
 }

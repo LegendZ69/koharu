@@ -1,10 +1,12 @@
 'use client'
 
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, LoaderCircle } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { formatDuration } from '@/components/editor/ActivityCenter'
 import { send, usePage, useProject } from '@/lib/queries'
-import { useKoharuStore } from '@/lib/store'
+import { estimateJobEtaMs, useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import {
   DropdownMenu,
@@ -28,9 +30,22 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
   // Selects the displayed percentage so translation-only camera changes do not re-render the bar.
   const zoom = useKoharuStore((state) => state.camera && Math.round(state.camera.zoom * 100))
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
+  const jobs = useKoharuStore((state) => state.jobs)
+  const activeJob = Object.values(jobs).find((job) => job.state === 'running') ?? null
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!activeJob) return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [activeJob])
+
   const pages = project?.pages ?? []
   const totalTexts = pages.reduce((sum, item) => sum + item.texts, 0)
   const translatedTexts = pages.reduce((sum, item) => sum + item.translated, 0)
+  const activeEta = activeJob ? estimateJobEtaMs(activeJob, now).overallMs : null
+  const activeElapsed = activeJob ? Math.max(0, now - activeJob.startedAt) : 0
 
   return (
     <footer className='flex h-7 shrink-0 items-center gap-3 border-t border-border/80 bg-[var(--surface-toolbar)] px-2.5 text-[10px] text-muted-foreground'>
@@ -78,6 +93,22 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
         )}
       </div>
       <div className='flex-1' />
+      {activeJob && (
+        <span className='inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary tabular-nums'>
+          <LoaderCircle className='size-2.5 animate-spin' aria-hidden='true' />
+          <span>
+            {activeJob.completed}/{activeJob.total}
+          </span>
+          <span className='text-primary/70'>·</span>
+          <span>{formatDuration(activeElapsed)}</span>
+          {activeEta != null && (
+            <>
+              <span className='text-primary/70'>·</span>
+              <span>{t('activity.telemetry.eta', { time: formatDuration(activeEta) })}</span>
+            </>
+          )}
+        </span>
+      )}
       {totalTexts > 0 && (
         <span
           className='tabular-nums'

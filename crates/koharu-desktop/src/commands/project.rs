@@ -1,6 +1,6 @@
 //! The projects folder and each window's open project.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::ensure;
 use tauri::{AppHandle, State, Window};
@@ -129,6 +129,66 @@ pub fn reveal_project(
         }
     }
     Ok(())
+}
+
+/// Opens dropped `.khr` projects or creates/opens a project from dropped
+/// images, archives, PDFs, or folders and imports them into the calling window.
+#[tauri::command]
+#[specta::specta]
+pub async fn open_paths(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    paths: Vec<PathBuf>,
+) -> Result<()> {
+    let app = Arc::clone(&app);
+    let label = window.label().to_owned();
+    Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let (projects, pages): (Vec<_>, Vec<_>) = paths.into_iter().partition(|file| {
+            file.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(koharu_scene::EXTENSION))
+                || crate::legacy::is_legacy_project_dir(file)
+        });
+        let stem = |path: &PathBuf| {
+            path.file_stem()
+                .or_else(|| path.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut target = label;
+        if let Some(path) = projects.last() {
+            if crate::legacy::is_legacy_project_dir(path) {
+                let (name, session) = app.library.import_legacy_dir(path)?;
+                app.open(&target, name, session)?;
+            } else if let Some(owner) = app.find_project_path_window(path) {
+                app.focus_window(&owner);
+                target = owner;
+            } else {
+                app.open(&target, stem(path), app.library.load(path)?)?;
+            }
+        }
+        if let Some(first) = pages.first() {
+            let ws = app.workspace(&target);
+            if ws.project.lock().is_none() {
+                let raw_name = stem(first);
+                let name = if raw_name.trim().is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    raw_name
+                };
+                if let Some(owner) = app.find_project_window(&name) {
+                    app.focus_window(&owner);
+                    target = owner;
+                } else {
+                    let session = app.library.open_or_create(&name)?;
+                    app.open(&target, name, session)?;
+                }
+            }
+            crate::commands::import::from_paths(&app, &target, pages)?;
+        }
+        Ok(())
+    })
+    .await??)
 }
 
 #[tauri::command]

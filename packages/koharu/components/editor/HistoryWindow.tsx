@@ -13,8 +13,8 @@ import { ScrollArea } from '@koharu/ui/components/scroll-area'
 /** The project's undo history in a small window over the canvas, as Photoshop's History panel
  * floats over the document: the project as it opened, then each step, oldest first, the current
  * one highlighted and the ones redo would make again dimmed; a click goes to that step. It's moved
- * by its title, from the canvas's top right, and closed by its button or View > History; it opens
- * at its place again. */
+ * by its title, from the canvas's bottom right (clear of the top-right processing dropdown), and
+ * closed by its button or View > History; it opens at its place again. */
 export function HistoryWindow() {
   const open = useKoharuStore((state) => state.historyOpen)
   const history = useProject().data?.history
@@ -41,8 +41,6 @@ export function HistoryWindow() {
 function Window({ history, offset }: { history: Steps; offset: { x: number; y: number } }) {
   const { t } = useTranslation()
   const setOpen = useKoharuStore((state) => state.setHistoryOpen)
-  // Clear of the canvas's top ruler, 16 pixels tall, while it shows.
-  const rulers = useKoharuStore((state) => state.rulers)
   const { attributes, listeners, setNodeRef, transform } = useDraggable({ id: 'history' })
   const current = useRef<HTMLButtonElement>(null)
 
@@ -59,7 +57,7 @@ function Window({ history, offset }: { history: Steps; offset: { x: number; y: n
       ref={setNodeRef}
       aria-label={t('history.title')}
       data-testid='history-window'
-      className={`absolute right-3 z-20 flex w-56 flex-col overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] shadow-[var(--shadow-toolrail)] ${rulers ? 'top-7' : 'top-3'}`}
+      className='absolute right-3 bottom-3 z-20 flex w-56 flex-col overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] shadow-[var(--shadow-toolrail)]'
       style={{ transform: `translate(${x}px, ${y}px)` }}
     >
       <header className='flex h-8 shrink-0 items-center gap-1.5 border-b border-border/80 pr-1 pl-2'>

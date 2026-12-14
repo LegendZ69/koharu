@@ -58,6 +58,7 @@ bytesize = "2.7.0"
 cef = { version = "=156.6.0", default-features = false, features = ["accelerated_osr"] }
 clap = { version = "4.6.7", features = ["derive"] }
 color = "0.3.3"
+core-foundation = "0.10.1"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 cursor-icon = "1.2.0"
 derive_more = { version = "2.1.1", features = ["display", "from", "from_str"] }
@@ -88,6 +89,7 @@ image = "0.25.10"
 imageproc = "0.27.0"
 imbl = { version = "7.0.2", features = ["serde"] }
 indoc = "2.0.8"
+infer = "0.22.0"
 jieba-rs = "0.11.0"
 json-patch = { version = "5.0.0", default-features = false }
 jsonptr = "0.8.2"
@@ -96,6 +98,7 @@ keyring = "4.2.0"
 koharu-extensions = { git = "https://github.com/koharu-rs/extensions", rev = "f5bb72d340c19c852d72a2598ab574cce8d6162f" }
 krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
 kurbo = "0.13.1"
+libc = "0.2.191"
 libloading = "0.9.0"
 llguidance = "1.9.1"
 machine-uid = "0.6.0"
@@ -115,6 +118,14 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSResponder",
     "NSWindow",
 ] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSString",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLDevice",
+] }
 parking_lot = "0.13.0"
 petgraph = "0.8.3"
 photocraft-psd = { git = "https://github.com/storytold/photocraft", rev = "d6b97e5b4b1d9a03c3ef9b904dd5de864f5e8aa8" }
@@ -127,14 +138,17 @@ quote = "1.0.47"
 rars = "0.13.0"
 rayon = "1.12.0"
 reqwest = { version = "0.13.5", features = ["stream", "json", "form", "blocking", "multipart", "cookies"] }
+revision = { version = "0.30.0", features = ["uuid"] }
 rfd = "0.18.0"
 # rig breaks its API in every release.
 rig-agent = { version = "=0.47.1", default-features = false }
 rig-core = { version = "=0.47.1", default-features = false }
 rig-memory = { version = "=0.47.1", default-features = false }
 rig-reqwest = { version = "=0.47.1", default-features = false }
+ring = "0.17.14"
 rmcp = { version = "3.10.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+rustls-pki-types = "1.15.1"
 safetensors = "0.8.0"
 sanitize-filename = "0.6.0"
 schemars = { version = "1.2.3", features = ["chrono04", "indexmap2", "uuid1"] }
@@ -162,6 +176,7 @@ serde_json_canonicalizer = "0.4.1"
 serde_path_to_error = "0.1.20"
 serde_rusqlite = "0.44.0"
 serde_with = { version = "3.24.0", default-features = false, features = ["json", "macros"] }
+sha2 = "0.10.9"
 similar = "3.2.1"
 skrifa = "0.50.0"
 smallvec = "1.16.5"
@@ -171,6 +186,7 @@ specta-typescript = "=0.0.15"
 specta-util = "=0.0.15"
 static_assertions = "1.1.0"
 strum = { version = "0.28.0", features = ["derive"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 syn = { version = "3.0.10", features = ["full"] }
 tar = "0.4.46"
 # Tauri's v3 branch with a second launch exiting quietly and handing the

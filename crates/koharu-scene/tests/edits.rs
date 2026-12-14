@@ -68,10 +68,18 @@ fn structure_survives_reopening_and_undo() {
     drop(session);
     let mut session = Session::open(&path, koharu_scene::Meta::default()).expect("it opens");
     assert_eq!(session.project(), project, "the reopened project matches");
-    assert!(
-        session.undo().expect("undo").is_none(),
-        "nothing to undo after reopening"
+    assert_eq!(
+        session.history().steps.len(),
+        2,
+        "history survives reopening"
     );
+    assert_eq!(session.history().current, 2);
+
+    // Undo after reopening reaches the prior step, and redo returns to the saved state.
+    session.undo().expect("undo persisted").expect("a step");
+    assert!(session.project().page(page).expect("the page").layers.is_empty());
+    session.redo().expect("redo persisted").expect("a step");
+    assert_eq!(session.project(), project);
 
     // Undo brings a removed layer back with its id; redo removes it again.
     let change = session

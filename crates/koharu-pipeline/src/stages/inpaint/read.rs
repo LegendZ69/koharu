@@ -304,6 +304,7 @@ mod tests {
             session: Arc::new(Mutex::new(session)),
             cancel: CancellationToken::new(),
             started: Default::default(),
+            metrics: Default::default(),
         };
         let area = Area {
             rect: Rect {

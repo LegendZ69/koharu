@@ -5,6 +5,7 @@ import {
   Cpu,
   Keyboard,
   KeyRound,
+  Languages,
   Library,
   Monitor,
   Moon,
@@ -29,6 +30,7 @@ import {
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
 import { ProviderPreferences } from '@/components/preferences/ProviderPreferences'
+import { TranslationPreferences } from '@/components/preferences/TranslationPreferences'
 import { TypesettingPreferences } from '@/components/preferences/TypesettingPreferences'
 import { nativeNames } from '@/lib/i18n'
 import {
@@ -39,10 +41,18 @@ import {
   useEditPreferences,
   useModels,
   usePreferences,
+  vendorsKey,
 } from '@/lib/queries'
-import { useKoharuStore, type CanvasColor } from '@/lib/store'
+import {
+  useKoharuStore,
+  type CanvasColor,
+  type ReaderFit,
+  type ReaderLayout,
+  type SettingsTab,
+} from '@/lib/store'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
+import { Switch } from '@koharu/ui/components/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@koharu/ui/components/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
 
@@ -52,6 +62,7 @@ const tabs = [
   ['keyboard', Keyboard],
   ['pipeline', Cpu],
   ['providers', KeyRound],
+  ['translation', Languages],
   ['typesetting', Type],
   ['gallery', Library],
 ] as const
@@ -59,19 +70,23 @@ const tabs = [
 export function SettingsPage() {
   const { t } = useTranslation()
   const setOpen = useKoharuStore((state) => state.setSettingsOpen)
+  const settingsTab = useKoharuStore((state) => state.settingsTab)
+  const setSettingsTab = useKoharuStore((state) => state.setSettingsTab)
   const preferences = usePreferences().data
-  const models = useModels().data ?? []
+  const modelsQuery = useModels()
+  const models = modelsQuery.data ?? []
   const { edit, flush } = useEditPreferences()
 
   // What the file holds as the page opens, which a save under way would answer itself.
   useEffect(() => {
-    void refresh(modelsKey)
+    void refresh(vendorsKey, modelsKey)
     if (!queryClient.isMutating({ mutationKey: preferencesKey })) void refresh(preferencesKey)
   }, [])
 
   return (
     <Tabs
-      defaultValue='appearance'
+      value={settingsTab}
+      onValueChange={(next) => setSettingsTab(next as SettingsTab)}
       orientation='vertical'
       className='settings-page min-h-0 flex-1 gap-0 bg-[var(--surface-sidebar)] text-foreground'
     >
@@ -122,6 +137,8 @@ export function SettingsPage() {
                 <PipelinePreferences
                   value={preferences.pipeline}
                   models={models}
+                  modelsLoading={modelsQuery.isFetching}
+                  onRefreshModels={() => void modelsQuery.refetch()}
                   onChange={(pipeline) => edit({ ...preferences, pipeline })}
                 />
               ) : (
@@ -133,6 +150,26 @@ export function SettingsPage() {
                 <ProviderPreferences
                   value={preferences.providers}
                   onChange={(providers) => edit({ ...preferences, providers })}
+                />
+              ) : (
+                <LoadingPreferences />
+              )}
+            </TabsContent>
+            <TabsContent value='translation'>
+              {preferences ? (
+                <TranslationPreferences
+                  value={preferences.pipeline.translator ?? {}}
+                  agent={preferences.agent}
+                  models={models}
+                  modelsLoading={modelsQuery.isFetching}
+                  onRefreshModels={() => void modelsQuery.refetch()}
+                  onChange={(translator) =>
+                    edit({
+                      ...preferences,
+                      pipeline: { ...preferences.pipeline, translator },
+                    })
+                  }
+                  onAgentChange={(agent) => edit({ ...preferences, agent })}
                 />
               ) : (
                 <LoadingPreferences />
@@ -228,9 +265,26 @@ function CanvasPreferences() {
   const setCanvasColor = useKoharuStore((state) => state.setCanvasColor)
   const customCanvasColor = useKoharuStore((state) => state.customCanvasColor)
   const setCustomCanvasColor = useKoharuStore((state) => state.setCustomCanvasColor)
+  const editFitWidth = useKoharuStore((state) => state.editFitWidth)
+  const setEditFitWidth = useKoharuStore((state) => state.setEditFitWidth)
+  const editScrollPages = useKoharuStore((state) => state.editScrollPages)
+  const setEditScrollPages = useKoharuStore((state) => state.setEditScrollPages)
+  const readerLayout = useKoharuStore((state) => state.readerLayout)
+  const setReaderLayout = useKoharuStore((state) => state.setReaderLayout)
+  const readerFit = useKoharuStore((state) => state.readerFit)
+  const setReaderFit = useKoharuStore((state) => state.setReaderFit)
   const colors = Object.fromEntries(
     canvasColors.map((color) => [color, t(`settings.canvas.colors.${color}`)]),
   ) as Record<CanvasColor, string>
+  const readerLayouts: Record<ReaderLayout, string> = {
+    continuous: t('reader.continuous'),
+    single: t('reader.singlePage'),
+    spread: t('reader.spread'),
+  }
+  const readerFits: Record<ReaderFit, string> = {
+    width: t('menu.fitWidth'),
+    window: t('menu.fit'),
+  }
 
   return (
     <PreferencePage
@@ -289,6 +343,52 @@ function CanvasPreferences() {
               onChange={(subdivisions) => subdivisions !== null && setGrid({ subdivisions })}
             />
           </div>
+        </PreferenceRow>
+      </PreferenceSection>
+      <PreferenceSection
+        title={t('settings.canvas.navigation')}
+        description={t('settings.canvas.navigationDescription')}
+      >
+        <PreferenceRow
+          title={t('settings.canvas.editFitWidth')}
+          description={t('settings.canvas.editFitWidthDescription')}
+        >
+          <Switch
+            aria-label={t('settings.canvas.editFitWidth')}
+            checked={editFitWidth}
+            onCheckedChange={setEditFitWidth}
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.canvas.editScrollPages')}
+          description={t('settings.canvas.editScrollPagesDescription')}
+        >
+          <Switch
+            aria-label={t('settings.canvas.editScrollPages')}
+            checked={editScrollPages}
+            onCheckedChange={setEditScrollPages}
+          />
+        </PreferenceRow>
+      </PreferenceSection>
+      <PreferenceSection
+        title={t('settings.canvas.reader')}
+        description={t('settings.canvas.readerDescription')}
+      >
+        <PreferenceRow title={t('settings.canvas.readerLayout')}>
+          <Choice
+            value={readerLayout}
+            choices={readerLayouts}
+            label={t('settings.canvas.readerLayout')}
+            onChange={setReaderLayout}
+          />
+        </PreferenceRow>
+        <PreferenceRow title={t('settings.canvas.readerFit')}>
+          <Choice
+            value={readerFit}
+            choices={readerFits}
+            label={t('settings.canvas.readerFit')}
+            onChange={setReaderFit}
+          />
         </PreferenceRow>
       </PreferenceSection>
     </PreferencePage>

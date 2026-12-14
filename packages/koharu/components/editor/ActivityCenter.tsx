@@ -1,14 +1,44 @@
 'use client'
 
 import { useMutationState } from '@tanstack/react-query'
-import { ChevronDown, CircleAlert, Download, LoaderCircle, Square, X } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import {
+  Activity,
+  ChevronDown,
+  CircleAlert,
+  CircleCheck,
+  Clock,
+  Cpu,
+  Download,
+  HardDrive,
+  Layers,
+  LoaderCircle,
+  MemoryStick,
+  Sparkles,
+  Square,
+  X,
+} from 'lucide-react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { cldrLocales } from '@/lib/i18n'
 import { send, usePages } from '@/lib/queries'
-import { useKoharuStore, type Job } from '@/lib/store'
-import { commands, type Transfer } from '@koharu/ipc/protocol'
+import {
+  estimateJobEtaMs,
+  pipelineStages,
+  useKoharuStore,
+  type BatchTelemetry,
+  type Job,
+  type PageTelemetry,
+  type StageTelemetry,
+} from '@/lib/store'
+import {
+  commands,
+  type PageSummary,
+  type Stage,
+  type TokenUsage,
+  type Transfer,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -16,6 +46,7 @@ import {
   CollapsibleTrigger,
 } from '@koharu/ui/components/collapsible'
 import { Progress, ProgressLabel, ProgressValue } from '@koharu/ui/components/progress'
+import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { cn } from '@koharu/ui/lib/utils'
 
 /** The bytes from which a download's row says how fast it goes: a model or a runtime package
@@ -25,6 +56,56 @@ const MEASURED = 32e6
 const STALLED = 3000
 /** How long the amount done and the time left each stay before the other takes its place. */
 const TURN = 6000
+
+type TelemetryTab = 'stages' | 'batches' | 'pages'
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0ms'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const secs = ms / 1000
+  if (secs < 60) return `${secs.toFixed(1)}s`
+  const totalSecs = Math.round(secs)
+  const hours = Math.floor(totalSecs / 3600)
+  const mins = Math.floor((totalSecs % 3600) / 60)
+  const remSecs = totalSecs % 60
+  if (hours > 0) return `${hours}h ${mins}m`
+  return `${mins}m ${remSecs}s`
+}
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(n)
+}
+
+function hasTokens(tokens: TokenUsage | null | undefined): tokens is TokenUsage {
+  return Boolean(tokens && (tokens.input > 0 || tokens.output > 0))
+}
+
+function formatPageRange(pageIds: string[], pages: PageSummary[] | undefined): string {
+  if (!pages || pageIds.length === 0) return `${pageIds.length}`
+  const nums = pageIds
+    .map((id) => pages.findIndex((p) => p.id === id) + 1)
+    .filter((n) => n > 0)
+    .sort((a, b) => a - b)
+  if (nums.length === 0) return `${pageIds.length}`
+  if (nums.length === 1) return `p.${nums[0]}`
+  // Collapse contiguous ranges like 1,2,3,4 -> 1-4
+  const ranges: string[] = []
+  let start = nums[0]
+  let end = nums[0]
+  for (let i = 1; i < nums.length; i++) {
+    if (nums[i] === end + 1) {
+      end = nums[i]
+    } else {
+      ranges.push(start === end ? `${start}` : `${start}–${end}`)
+      start = nums[i]
+      end = nums[i]
+    }
+  }
+  ranges.push(start === end ? `${start}` : `${start}–${end}`)
+  return `p.${ranges.join(', ')}`
+}
 
 export function ActivityCenter() {
   const { t } = useTranslation()
@@ -38,9 +119,7 @@ export function ActivityCenter() {
     filters: { status: 'pending' },
     select: (mutation) => ({ id: mutation.mutationId, label: mutation.meta?.activity }),
   }).flatMap(({ id, label }) => (label ? [{ id, label }] : []))
-  const visibleJobs = Object.values(jobs).filter(
-    (job) => job.state === 'running' || job.state === 'failed',
-  )
+  const visibleJobs = Object.values(jobs).sort((a, b) => b.id - a.id)
   const runningDownloads = Object.values(downloads).filter(
     (download) => download.state === 'Running',
   )
@@ -49,6 +128,8 @@ export function ActivityCenter() {
   // Collapsed to its title, which then says whether work runs or failed, so it covers less of
   // the canvas and the panel beside it; like other open things it starts open again next time.
   const [open, setOpen] = useState(true)
+  const [expandedJobs, setExpandedJobs] = useState<Record<number, boolean>>({})
+
   if (
     activities.length === 0 &&
     visibleJobs.length === 0 &&
@@ -62,6 +143,7 @@ export function ActivityCenter() {
     runningDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'running')
   const failing = failedDownloads.length > 0 || visibleJobs.some((job) => job.state === 'failed')
+  const anyExpanded = visibleJobs.some((job) => Boolean(expandedJobs[job.id]))
 
   return (
     <Collapsible
@@ -70,8 +152,8 @@ export function ActivityCenter() {
       render={<aside />}
       aria-label={t('activity.title')}
       className={cn(
-        'absolute right-3 bottom-9 z-30 flex max-w-[calc(100%-1.5rem)] flex-col rounded-2xl border border-border/50 bg-popover shadow-md',
-        open && 'w-72',
+        'absolute right-3 bottom-9 z-30 flex max-w-[calc(100%-1.5rem)] flex-col rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
+        open && (anyExpanded ? 'w-[26rem]' : 'w-80'),
       )}
     >
       <CollapsibleTrigger className='group flex w-full items-center gap-2 rounded-2xl px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/40'>
@@ -122,7 +204,14 @@ export function ActivityCenter() {
           />
         ))}
         {visibleJobs.map((job) => (
-          <JobItem key={job.id} job={job} />
+          <JobItem
+            key={job.id}
+            job={job}
+            expanded={Boolean(expandedJobs[job.id])}
+            onToggleExpanded={() =>
+              setExpandedJobs((current) => ({ ...current, [job.id]: !current[job.id] }))
+            }
+          />
         ))}
       </CollapsibleContent>
     </Collapsible>
@@ -262,21 +351,46 @@ function bytes(count: number, locale: string, per = ''): string {
   }).format(count / scale)
 }
 
-function JobItem({ job }: { job: Job }) {
+function JobItem({
+  job,
+  expanded,
+  onToggleExpanded,
+}: {
+  job: Job
+  expanded: boolean
+  onToggleExpanded: () => void
+}) {
   const { t } = useTranslation()
   const dismiss = useKoharuStore((state) => state.dismissJob)
   const selectPages = useKoharuStore((state) => state.selectPages)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (job.state !== 'running') return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [job.state])
+
   // Numbered by position in the rail, so the row says where in the run this is.
-  const pages = usePages(job.page !== null || job.failed.length > 0).data
+  const pages = usePages(
+    job.page !== null ||
+      job.failed.length > 0 ||
+      job.pages.length > 0 ||
+      Object.keys(job.pageStats).length > 0,
+  ).data
+
   const failedPages = job.failed
     .map((id) => ({ id, index: pages?.findIndex((page) => page.id === id) ?? -1 }))
     .filter((entry) => entry.index >= 0)
+
   const jumpTo = (id: string) => {
     selectPages([id])
     selectLayers([])
     send(commands.show, id, null)
   }
+
   const retryFailed = () => {
     const ids = failedPages.map((entry) => entry.id)
     if (ids.length === 0) return
@@ -285,45 +399,189 @@ function JobItem({ job }: { job: Job }) {
     dismiss(String(job.id))
     send(commands.runPipeline, { pages: ids }, stages)
   }
+
+  const elapsedMs =
+    job.state === 'running'
+      ? Math.max(0, now - job.startedAt)
+      : (job.elapsedMs ?? Math.max(0, (job.endedAt ?? now) - job.startedAt))
+
+  const eta = useMemo(() => estimateJobEtaMs(job, now), [job, now])
+
+  const hasDetails =
+    Object.keys(job.stageStats).length > 0 ||
+    job.batches.length > 0 ||
+    Object.keys(job.pageStats).length > 0
+
+  // Summarize all concurrently executing stages & pages instead of a single overwritten scalar.
+  const activeSummary = useMemo(() => {
+    const entries = Object.values(job.active)
+    if (entries.length === 0) {
+      if (!job.page) return ''
+      const idx = pages?.findIndex((page) => page.id === job.page) ?? -1
+      return idx >= 0 ? t('navigator.pageNumber', { number: idx + 1 }) : ''
+    }
+    const grouped = new Map<Stage, string[]>()
+    for (const entry of entries) {
+      const list = grouped.get(entry.stage) ?? []
+      list.push(entry.page)
+      grouped.set(entry.stage, list)
+    }
+    const parts: string[] = []
+    for (const stage of pipelineStages) {
+      const stagePages = grouped.get(stage)
+      if (!stagePages || stagePages.length === 0) continue
+      const label = t(`phase.${stage}`, { defaultValue: stage })
+      parts.push(`${label} ${formatPageRange(stagePages, pages)}`)
+    }
+    return parts.join(' · ')
+  }, [job.active, job.page, pages, t])
+
+  const summaryFooter = (
+    <div className='mt-1.5 space-y-1.5'>
+      <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-muted-foreground tabular-nums'>
+        <span className='inline-flex items-center gap-1'>
+          <Clock className='size-2.5 shrink-0' />
+          {t('activity.telemetry.elapsed', { time: formatDuration(elapsedMs) })}
+        </span>
+        {job.state === 'running' && (
+          <span className='inline-flex items-center gap-1 text-foreground/80'>
+            {eta.overallMs != null
+              ? t('activity.telemetry.eta', { time: formatDuration(eta.overallMs) })
+              : t('activity.telemetry.etaCalculating')}
+          </span>
+        )}
+        {job.peakRamBytes != null && (
+          <span className='inline-flex items-center gap-1' title={t('resources.ram')}>
+            <MemoryStick className='size-2.5 shrink-0' />
+            {formatBytes(job.peakRamBytes)}
+          </span>
+        )}
+        {job.peakVramBytes != null && job.peakVramBytes > 0 && (
+          <span className='inline-flex items-center gap-1' title={t('activity.telemetry.vram')}>
+            <HardDrive className='size-2.5 shrink-0' />
+            {formatBytes(job.peakVramBytes)}
+          </span>
+        )}
+        {job.avgCpuPercent != null && (
+          <span className='inline-flex items-center gap-1' title={t('resources.cpu')}>
+            <Cpu className='size-2.5 shrink-0' />
+            {Math.round(job.avgCpuPercent)}%
+          </span>
+        )}
+        {hasTokens(job.tokens) && (
+          <span className='inline-flex items-center gap-1'>
+            <Sparkles className='size-2.5 shrink-0' />
+            {t('activity.telemetry.tokensShort', {
+              in: formatCompactCount(job.tokens.input),
+              out: formatCompactCount(job.tokens.output),
+            })}
+          </span>
+        )}
+        {hasDetails && (
+          <button
+            type='button'
+            onClick={onToggleExpanded}
+            aria-expanded={expanded}
+            className='ml-auto inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/10'
+          >
+            {t('activity.telemetry.details')}
+            <ChevronDown
+              className={cn('size-2.5 transition-transform', expanded && 'rotate-180')}
+            />
+          </button>
+        )}
+      </div>
+      {expanded && hasDetails && (
+        <JobTelemetryPanel
+          job={job}
+          pages={pages}
+          perStageEtaMs={eta.perStageMs}
+          onJumpToPage={jumpTo}
+        />
+      )}
+    </div>
+  )
+
   if (job.state === 'failed') {
     return (
-      <Failure
-        message={job.error || t('activity.processingFailed')}
-        detail={
-          failedPages.length > 0 ? (
-            <div className='mt-1 flex flex-wrap gap-1'>
-              {failedPages.map(({ id, index }) => (
-                <button
-                  key={id}
-                  type='button'
-                  className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
-                  onClick={() => jumpTo(id)}
-                >
-                  {t('navigator.pageNumber', { number: index + 1 })}
-                </button>
-              ))}
+      <div className='border-b last:border-b-0'>
+        <Failure
+          message={job.error || t('activity.processingFailed')}
+          detail={
+            <div className='space-y-1'>
+              {failedPages.length > 0 && (
+                <div className='mt-1 flex flex-wrap gap-1'>
+                  {failedPages.map(({ id, index }) => (
+                    <button
+                      key={id}
+                      type='button'
+                      className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
+                      onClick={() => jumpTo(id)}
+                    >
+                      {t('navigator.pageNumber', { number: index + 1 })}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {summaryFooter}
             </div>
-          ) : undefined
-        }
-        onRetry={failedPages.length > 0 ? retryFailed : undefined}
-        onDismiss={() => dismiss(String(job.id))}
-      />
+          }
+          onRetry={failedPages.length > 0 ? retryFailed : undefined}
+          onDismiss={() => dismiss(String(job.id))}
+          noBorder
+        />
+      </div>
     )
   }
-  const detail = [job.page]
-    .map((id) => pages?.findIndex((page) => page.id === id) ?? -1)
-    .filter((index) => index >= 0)
-    .map((index) => t('navigator.pageNumber', { number: index + 1 }))
-    .join(', ')
+
+  if (job.state === 'done' || job.state === 'stopped') {
+    return (
+      <div className='grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-2.5 border-b p-3 last:border-b-0'>
+        {job.state === 'done' ? (
+          <CircleCheck className='mt-0.5 size-3.5 justify-self-center text-emerald-500' />
+        ) : (
+          <Square className='mt-1 size-3 justify-self-center text-muted-foreground' />
+        )}
+        <div className='min-w-0'>
+          <div className='flex items-center justify-between gap-2'>
+            <span className='truncate text-[11px] font-medium'>
+              {job.state === 'done' ? t('activity.completed') : t('activity.stopped')}
+            </span>
+            <span className='text-[10px] text-muted-foreground tabular-nums'>
+              {job.completed} / {job.total}
+            </span>
+          </div>
+          {summaryFooter}
+        </div>
+        <Button
+          size='icon-xs'
+          variant='ghost'
+          className='-mt-1'
+          aria-label={t('activity.dismiss')}
+          onClick={() => dismiss(String(job.id))}
+        >
+          <X />
+        </Button>
+      </div>
+    )
+  }
+
+  const activeStageCount = new Set(Object.values(job.active).map((entry) => entry.stage)).size
+  const label =
+    activeStageCount > 1
+      ? t('activity.processingParallel', { count: activeStageCount })
+      : job.stage
+        ? t(`phase.${job.stage}`, { defaultValue: job.stage })
+        : t('activity.processing')
+
   return (
     <ProgressRow
       icon={<span className='mt-1.5 size-1.5 justify-self-center rounded-full bg-primary' />}
-      label={
-        job.stage ? t(`phase.${job.stage}`, { defaultValue: job.stage }) : t('activity.processing')
-      }
-      detail={detail}
+      label={label}
+      detail={activeSummary}
       completed={job.completed}
       total={job.total}
+      footer={summaryFooter}
       action={
         <Button
           size='icon-xs'
@@ -336,6 +594,284 @@ function JobItem({ job }: { job: Job }) {
         </Button>
       }
     />
+  )
+}
+
+function JobTelemetryPanel({
+  job,
+  pages,
+  perStageEtaMs,
+  onJumpToPage,
+}: {
+  job: Job
+  pages: PageSummary[] | undefined
+  perStageEtaMs: Partial<Record<Stage, number>>
+  onJumpToPage: (id: string) => void
+}) {
+  const { t } = useTranslation()
+  const [tab, setTab] = useState<TelemetryTab>('stages')
+
+  const stageEntries = useMemo(() => {
+    const order = job.stages.length > 0 ? job.stages : pipelineStages
+    const list: { stage: Stage; stat: StageTelemetry }[] = []
+    for (const stage of order) {
+      const stat = job.stageStats[stage]
+      if (stat) list.push({ stage, stat })
+    }
+    return list
+  }, [job.stages, job.stageStats])
+
+  const pageEntries = useMemo(() => {
+    const ids = job.pages.length > 0 ? job.pages : Object.keys(job.pageStats)
+    const list: { id: string; number: number; stat: PageTelemetry }[] = []
+    for (const id of ids) {
+      const stat = job.pageStats[id]
+      if (!stat) continue
+      const idx = pages?.findIndex((p) => p.id === id) ?? -1
+      list.push({ id, number: idx >= 0 ? idx + 1 : list.length + 1, stat })
+    }
+    return list
+  }, [job.pages, job.pageStats, pages])
+
+  return (
+    <div className='rounded-lg border border-border/60 bg-muted/35 p-2'>
+      <div className='mb-2 flex items-center gap-1'>
+        <TabPill active={tab === 'stages'} onClick={() => setTab('stages')}>
+          <Activity className='size-2.5' />
+          {t('activity.telemetry.stages')} ({stageEntries.length})
+        </TabPill>
+        <TabPill active={tab === 'batches'} onClick={() => setTab('batches')}>
+          <Layers className='size-2.5' />
+          {t('activity.telemetry.batches')} ({job.batches.length})
+        </TabPill>
+        <TabPill active={tab === 'pages'} onClick={() => setTab('pages')}>
+          {t('activity.telemetry.pages')} ({pageEntries.length})
+        </TabPill>
+      </div>
+
+      <ScrollArea className='max-h-52 pr-2'>
+        {tab === 'stages' && (
+          <div className='space-y-1.5'>
+            {stageEntries.map(({ stage, stat }) => {
+              const done = stat.completed + stat.failed
+              const pct = stat.total > 0 ? Math.min(100, (done / stat.total) * 100) : 0
+              const avgMs = stat.completed > 0 ? stat.elapsedMs / stat.completed : null
+              const stageEta = perStageEtaMs[stage]
+              return (
+                <div
+                  key={stage}
+                  className='rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-[10px]'
+                >
+                  <div className='flex items-center justify-between gap-2'>
+                    <span className='flex items-center gap-1.5 font-medium text-foreground'>
+                      {stat.active > 0 && (
+                        <span className='size-1.5 animate-pulse rounded-full bg-primary' />
+                      )}
+                      {t(`phase.${stage}`, { defaultValue: stage })}
+                    </span>
+                    <span className='text-muted-foreground tabular-nums'>
+                      {done}/{stat.total}
+                      {stat.failed > 0 && (
+                        <span className='ml-1 text-destructive'>({stat.failed})</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className='mt-1 h-1 w-full overflow-hidden rounded-full bg-foreground/10'>
+                    <div
+                      className='h-full rounded-full bg-primary/80 transition-[width] duration-200'
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <div className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] text-muted-foreground tabular-nums'>
+                    <span>{formatDuration(stat.elapsedMs)}</span>
+                    {avgMs != null && (
+                      <span>
+                        {t('activity.telemetry.avgPerPage', { time: formatDuration(avgMs) })}
+                      </span>
+                    )}
+                    {job.state === 'running' && stageEta != null && stageEta > 0 && (
+                      <span className='text-foreground/80'>
+                        {t('activity.telemetry.eta', { time: formatDuration(stageEta) })}
+                      </span>
+                    )}
+                    {stat.avgCpuPercent != null && (
+                      <span>CPU {Math.round(stat.avgCpuPercent)}%</span>
+                    )}
+                    {stat.peakRamBytes != null && <span>RAM {formatBytes(stat.peakRamBytes)}</span>}
+                    {stat.peakVramBytes != null && stat.peakVramBytes > 0 && (
+                      <span>VRAM {formatBytes(stat.peakVramBytes)}</span>
+                    )}
+                    {hasTokens(stat.tokens) && (
+                      <span>
+                        {t('activity.telemetry.tokensShort', {
+                          in: formatCompactCount(stat.tokens.input),
+                          out: formatCompactCount(stat.tokens.output),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+
+        {tab === 'batches' &&
+          (job.batches.length === 0 ? (
+            <p className='py-4 text-center text-[10px] text-muted-foreground'>
+              {t('activity.telemetry.noBatches')}
+            </p>
+          ) : (
+            <div className='space-y-1.5'>
+              {job.batches.map((batch) => (
+                <BatchRow key={batch.batchId} batch={batch} pages={pages} />
+              ))}
+            </div>
+          ))}
+
+        {tab === 'pages' && (
+          <div className='space-y-1'>
+            {pageEntries.map(({ id, number, stat }) => (
+              <button
+                key={id}
+                type='button'
+                onClick={() => onJumpToPage(id)}
+                className='w-full rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-left text-[10px] transition-colors hover:border-primary/40 hover:bg-primary/[0.04]'
+              >
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='font-medium text-foreground'>
+                    {t('navigator.pageNumber', { number })}
+                  </span>
+                  <div className='flex items-center gap-2 text-[9px] text-muted-foreground tabular-nums'>
+                    {stat.elapsedMs > 0 && <span>{formatDuration(stat.elapsedMs)}</span>}
+                    {stat.peakRamBytes != null && <span>{formatBytes(stat.peakRamBytes)}</span>}
+                    {stat.peakVramBytes != null && stat.peakVramBytes > 0 && (
+                      <span>VRAM {formatBytes(stat.peakVramBytes)}</span>
+                    )}
+                    {hasTokens(stat.tokens) && (
+                      <span>
+                        {t('activity.telemetry.tokensShort', {
+                          in: formatCompactCount(stat.tokens.input),
+                          out: formatCompactCount(stat.tokens.output),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className='mt-1 flex flex-wrap gap-1'>
+                  {pipelineStages.map((stage) => {
+                    const step = stat.stages[stage]
+                    if (!step) return null
+                    return (
+                      <span
+                        key={stage}
+                        title={step.error ?? undefined}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] tabular-nums',
+                          step.state === 'failed'
+                            ? 'bg-destructive/15 text-destructive'
+                            : step.state === 'running'
+                              ? 'bg-primary/15 text-primary'
+                              : 'bg-muted text-muted-foreground',
+                        )}
+                      >
+                        {step.state === 'running' && (
+                          <LoaderCircle className='size-2 animate-spin' />
+                        )}
+                        {t(`phase.${stage}`, { defaultValue: stage })}
+                        {step.state !== 'running' && ` ${formatDuration(step.elapsedMs)}`}
+                      </span>
+                    )
+                  })}
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </ScrollArea>
+    </div>
+  )
+}
+
+function BatchRow({ batch, pages }: { batch: BatchTelemetry; pages: PageSummary[] | undefined }) {
+  const { t } = useTranslation()
+  return (
+    <div className='rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-[10px]'>
+      <div className='flex items-center justify-between gap-2'>
+        <div className='flex min-w-0 items-center gap-1.5'>
+          <span className='font-medium text-foreground'>
+            {t(`phase.${batch.stage}`, { defaultValue: batch.stage })}
+          </span>
+          <span className='text-muted-foreground tabular-nums'>
+            {formatPageRange(batch.pages, pages)}
+          </span>
+        </div>
+        <span
+          className={cn(
+            'shrink-0 rounded px-1.5 py-0.5 text-[9px]',
+            batch.state === 'running'
+              ? 'bg-primary/15 text-primary'
+              : batch.state === 'split'
+                ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                : 'bg-muted text-muted-foreground',
+          )}
+        >
+          {t(`activity.telemetry.batchState.${batch.state}`)}
+        </span>
+      </div>
+      {batch.model && (
+        <p className='mt-0.5 truncate font-mono text-[9px] text-muted-foreground'>{batch.model}</p>
+      )}
+      <div className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] text-muted-foreground tabular-nums'>
+        {batch.elapsedMs > 0 && <span>{formatDuration(batch.elapsedMs)}</span>}
+        {batch.queueWaitMs > 50 && (
+          <span>
+            {t('activity.telemetry.queueWait', { time: formatDuration(batch.queueWaitMs) })}
+          </span>
+        )}
+        {hasTokens(batch.tokens) && (
+          <span>
+            {t('activity.telemetry.tokensShort', {
+              in: formatCompactCount(batch.tokens.input),
+              out: formatCompactCount(batch.tokens.output),
+            })}
+            {batch.tokens.cached > 0 &&
+              ` · ${t('activity.telemetry.cached', { count: formatCompactCount(batch.tokens.cached) })}`}
+          </span>
+        )}
+        {batch.resources?.ram_bytes != null && (
+          <span>RAM {formatBytes(batch.resources.ram_bytes)}</span>
+        )}
+        {batch.resources?.vram_bytes != null && batch.resources.vram_bytes > 0 && (
+          <span>VRAM {formatBytes(batch.resources.vram_bytes)}</span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function TabPill({
+  active,
+  onClick,
+  children,
+}: {
+  active: boolean
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <button
+      type='button'
+      onClick={onClick}
+      className={cn(
+        'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors',
+        active
+          ? 'bg-background text-foreground shadow-xs'
+          : 'text-muted-foreground hover:text-foreground',
+      )}
+    >
+      {children}
+    </button>
   )
 }
 
@@ -391,16 +927,23 @@ function Failure({
   detail,
   onRetry,
   onDismiss,
+  noBorder = false,
 }: {
   message: string
   detail?: ReactNode
   onRetry?: () => void
   onDismiss: () => void
+  noBorder?: boolean
 }) {
   const { t } = useTranslation()
   const [copied, setCopied] = useState(false)
   return (
-    <div className='grid grid-cols-[1rem_minmax(0,1fr)_auto_1.5rem] items-start gap-x-2.5 border-b p-3 text-[11px] last:border-b-0'>
+    <div
+      className={cn(
+        'grid grid-cols-[1rem_minmax(0,1fr)_auto_1.5rem] items-start gap-x-2.5 p-3 text-[11px]',
+        !noBorder && 'border-b last:border-b-0',
+      )}
+    >
       <CircleAlert className='mt-0.5 size-3.5 justify-self-center text-destructive' />
       <div className='min-w-0'>
         <p className='max-h-60 overflow-y-auto wrap-anywhere text-destructive'>{message}</p>

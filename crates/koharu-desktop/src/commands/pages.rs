@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow, ensure};
+use image::{ExtendedColorType, ImageEncoder as _, codecs::jpeg::JpegEncoder};
 use koharu_scene::PageId;
 use tauri::{State, Window};
 use tauri_runtime_cef::CefRuntime;
@@ -19,6 +20,9 @@ const HEIGHT: u32 = 256;
 /// How wide a thumbnail can be, in pixels: libwebp's `WEBP_MAX_DIMENSION`,
 /// which the webp crate doesn't export.
 const WEBP_WIDEST: u32 = 16_383;
+
+/// JPEG's maximum dimension per side.
+const JPEG_MAX_DIMENSION: u32 = 65_535;
 
 /// The page as it renders, `HEIGHT` pixels tall, or `WEBP_WIDEST` wide for a
 /// page too wide for that, as WebP: drawn twice as large and shrunk, as masks'
@@ -53,6 +57,67 @@ pub async fn get_page_thumbnail(
             .encode_simple(false, 80.0)
             .map_err(|error| anyhow!("libwebp failed with {error:?}"))?;
         Ok(Bytes(encoded.to_vec()))
+    })
+    .await??)
+}
+
+/// The page as it renders for the reader, optionally showing only the original
+/// scan without layers, scaled down to `max_width` when wider, encoded as JPEG.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_page_image(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    page: PageId,
+    original: bool,
+    max_width: Option<u32>,
+) -> Result<Bytes> {
+    let app = Arc::clone(&app);
+    let label = window.label().to_owned();
+    Ok(tokio::task::spawn_blocking(move || {
+        let session = app.session(&label)?;
+        let frame = app.renderer.passing().render(&session.lock(), page)?;
+        let scan = original
+            .then(|| frame.background().map(|bg| bg.cropped()))
+            .flatten();
+        let target = scan.as_ref().unwrap_or(&frame);
+        let area = target.area();
+        ensure!(!area.is_zero_area(), "the page is empty");
+        let native_w = area.width().max(1.0);
+        let native_h = area.height().max(1.0);
+        let mut scale = 1.0_f64;
+        if let Some(limit) = max_width.filter(|&w| w > 0) {
+            scale = scale.min(f64::from(limit) / native_w);
+        }
+        scale = scale.min(f64::from(JPEG_MAX_DIMENSION) / native_w.max(native_h));
+        let drawn = if scale < 0.999 {
+            let width = (native_w * scale).round().max(1.0) as u32;
+            let height = (native_h * scale).round().max(1.0) as u32;
+            target.rasterize_scaled(width, height)?
+        } else {
+            target.rasterize()?.image
+        };
+        let (width, height) = drawn.dimensions();
+        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+        for &[r, g, b, a] in drawn.as_raw().as_chunks::<4>().0 {
+            if a == u8::MAX {
+                rgb.extend_from_slice(&[r, g, b]);
+            } else {
+                let alpha = u16::from(a);
+                let inv = 255 - alpha;
+                rgb.push(((u16::from(r) * alpha + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(g) * alpha + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(b) * alpha + 255 * inv + 127) / 255) as u8);
+            }
+        }
+        let mut encoded = Vec::new();
+        JpegEncoder::new_with_quality(&mut encoded, 92).write_image(
+            &rgb,
+            width,
+            height,
+            ExtendedColorType::Rgb8,
+        )?;
+        Ok(Bytes(encoded))
     })
     .await??)
 }

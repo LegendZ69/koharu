@@ -3,7 +3,13 @@
     "author": "Yazar",
     "description": "Manga çeviri araçları",
     "unavailable": "Kullanılamıyor",
-    "version": "Sürüm"
+    "version": "Sürüm",
+    "branch": "Dal",
+    "checkForUpdates": "Güncellemeleri Denetle",
+    "commit": "Commit",
+    "dirty": "değiştirildi",
+    "upstreamBase": "Upstream tabanı",
+    "versionHistory": "Sürüm Geçmişi"
   },
   "activity": {
     "dismiss": "Kapat",
@@ -20,7 +26,30 @@
     "timeLeft": "yaklaşık {{time}} kaldı",
     "title": "Etkinlik",
     "waitingForConnection": "Bağlantı bekleniyor…",
-    "retry": "Yeniden dene"
+    "retry": "Yeniden dene",
+    "completed": "Tamamlandı",
+    "processingParallel": "İşleniyor ({{count}} aşama)",
+    "stopped": "Durduruldu",
+    "telemetry": {
+      "avgPerPage": "{{time}}/sayfa",
+      "batchState": {
+        "done": "Bitti",
+        "running": "Çalışıyor",
+        "split": "Bölündü"
+      },
+      "batches": "Gruplar",
+      "cached": "{{count}} önbellek",
+      "details": "Ayrıntılar",
+      "elapsed": "Geçen {{time}}",
+      "eta": "Kalan {{time}}",
+      "etaCalculating": "Süre hesaplanıyor…",
+      "noBatches": "Henüz grup yok.",
+      "pages": "Sayfalar",
+      "queueWait": "Sırada {{time}}",
+      "stages": "Aşamalar",
+      "tokensShort": "{{in}} giriş / {{out}} çıkış",
+      "vram": "Tepe VRAM"
+    }
   },
   "agent": {
     "cancel": "İptal",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} başarısız",
     "used": "{{tool}} kullanıldı",
     "using": "{{tool}} kullanılıyor",
-    "working": "Çalışıyor…"
+    "working": "Çalışıyor…",
+    "allProviders": "Tüm sağlayıcılar…",
+    "connect": "Bağla",
+    "connectProviders": "Sağlayıcıları bağla",
+    "connectTitle": "Bir sağlayıcı bağla"
   },
   "canvas": {
     "empty": "Başlamak için bir sayfa seçin.",
@@ -65,7 +98,8 @@
     "clearSearch": "Aramayı temizle",
     "copied": "Kopyalandı",
     "copy": "Kopyala",
-    "loading": "Yükleniyor…"
+    "loading": "Yükleniyor…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "İşlem tamamlanamadı",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} çevrilmemiş sayfa",
     "untranslatedPages": "Çevrilmemiş sayfalar",
     "untranslatedCount_one": "{{count}} çevrilmemiş sayfa",
-    "untranslatedCount_other": "{{count}} çevrilmemiş sayfa"
+    "untranslatedCount_other": "{{count}} çevrilmemiş sayfa",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "Alta hizala",
@@ -344,7 +381,17 @@
     "zoomIn": "Yakınlaştır",
     "zoomOut": "Uzaklaştır",
     "fitWidth": "Genişliğe sığdır",
-    "newWindow": "Yeni pencere"
+    "newWindow": "Yeni pencere",
+    "versionHistory": "Sürüm Geçmişi",
+    "continuousPageScroll": "Sürekli sayfa kaydırma",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "Temel URL",
@@ -357,7 +404,31 @@
     "noResults": "Bu aramayla eşleşen model yok.",
     "search": "Model ara",
     "title": "Model seç",
-    "useModel": "{{provider}} sağlayıcısından {{model}} kullan"
+    "useModel": "{{provider}} sağlayıcısından {{model}} kullan",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "{{page}} için eylemler",
@@ -387,7 +458,28 @@
     "selectAll": "Tüm sayfaları seç",
     "selectFailed": "Başarısızları seç ({{count}})",
     "selectMenu": "Sayfa seçim işlemleri",
-    "selectUntranslated": "Çevrilmemişleri seç ({{count}})"
+    "selectUntranslated": "Çevrilmemişleri seç ({{count}})",
+    "clearFilter": "Filtreyi temizle",
+    "filter": {
+      "all": "Tümü",
+      "failed": "Başarısız",
+      "noText": "Metin yok",
+      "partial": "Kısmi",
+      "translated": "Çevrilmiş",
+      "untranslated": "Çevrilmemiş"
+    },
+    "filterAndSort": "Filtrele ve sırala",
+    "filterByStatus": "Durum",
+    "filterPages": "Sayfaları filtrele…",
+    "noMatchingPages": "Bu filtrelere uyan sayfa yok.",
+    "resetFilters": "Sıfırla",
+    "sort": {
+      "fewestTexts": "En az metin bloğu",
+      "mostTexts": "En çok metin bloğu",
+      "order": "Sayfa sırası",
+      "untranslated": "Önce çevrilmemişler"
+    },
+    "sortBy": "Sırala"
   },
   "outputPicker": {
     "noResults": "Bu aramayla eşleşen dil yok.",
@@ -425,7 +517,8 @@
     "rtl": "Sağdan sola",
     "jumpToPage": "Sayfaya git",
     "singlePage": "Tek sayfa",
-    "spread": "Çift sayfa"
+    "spread": "Çift sayfa",
+    "continuous": "Sürekli kaydırma"
   },
   "reasoning": {
     "high": "Yüksek",
@@ -471,7 +564,17 @@
       "spacing": "Aralık",
       "spacingDescription": "Çizgilerin sayfanın sol üst köşesinden itibaren konumu.",
       "subdivisions": "Alt bölümler",
-      "title": "Tuval"
+      "title": "Tuval",
+      "navigation": "Gezinme",
+      "navigationDescription": "Düzenleme modunda isteğe bağlı kaydırma ve sığdırma varsayılanları.",
+      "editFitWidth": "Varsayılan olarak genişliğe sığdır",
+      "editFitWidthDescription": "Düzenleme modunda sayfaları tuval genişliğine sığdırarak açar ve değiştirir.",
+      "editScrollPages": "Sürekli sayfa kaydırma",
+      "editScrollPagesDescription": "Bir sayfanın üst veya alt kenarını geçerek kaydırdığınızda önceki veya sonraki sayfaya geçer.",
+      "reader": "Okuyucu",
+      "readerDescription": "Okuma modunda varsayılan düzen ve ölçekleme.",
+      "readerLayout": "Düzen",
+      "readerFit": "Sığdırma"
     },
     "gallery": {
       "accounts": "Hesaplar",
@@ -560,7 +663,8 @@
         },
         "batchPages": "İstek başına sayfa",
         "batching": "Toplu çeviri",
-        "batchingDescription": "Birden fazla sayfayı tek çeviri isteğinde gruplar. Her sayfa kendi geri alma adımı olarak kaydedilir."
+        "batchingDescription": "Birden fazla sayfayı tek çeviri isteğinde gruplar. Her sayfa kendi geri alma adımı olarak kaydedilir.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "{{provider}} oturumunu kapat",
       "signingIn": "Oturum açma bekleniyor…",
       "subscription": "Abonelik",
-      "title": "Sağlayıcılar"
+      "title": "Sağlayıcılar",
+      "location": "Konum",
+      "optional": "İsteğe bağlı",
+      "projectId": "Proje Kimliği",
+      "vertexCredentialPlaceholder": "API anahtarı, hizmet hesabı veya OAuth / ADC JSON",
+      "vertexHint": "Google ile giriş yapın (OAuth istemci JSON veya gcloud ADC), Gemini, Claude ve DeepSeek için hizmet hesabı JSON veya Gemini için Express Mode API anahtarı kullanın.",
+      "googleCredentialPlaceholder": "API anahtarı veya Google OAuth / ADC JSON",
+      "googleHint": "Gemini API anahtarı kullanın, Google OAuth istemcisi veya ADC JSON yükleyin ya da Google ile giriş yapın.",
+      "loadGoogleJson": "Google JSON yükle (hizmet hesabı, ADC veya OAuth istemcisi)",
+      "signInWithGoogle": "Google ile giriş yap"
     },
     "tabs": {
       "appearance": "Görünüm",
@@ -592,7 +705,8 @@
       "keyboard": "Klavye",
       "pipeline": "İşlem hattı",
       "providers": "Sağlayıcılar",
-      "typesetting": "Oluşturucu"
+      "typesetting": "Oluşturucu",
+      "translation": "Translation"
     },
     "title": "Ayarlar",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "Stiller",
       "stylesDescription": "Bir çeviri, kaynağının yazı tipinin stilini alır. Varsayılan bırakılan bir stil, aynı yazı sistemindeki Antika'nın yazı tipini alır.",
       "title": "Oluşturucu"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "Yeni pencerede aç",
     "renameAction": "Yeniden adlandır",
     "renameTitle": "Projeyi yeniden adlandır",
-    "revealAction": "Dosya yöneticisinde göster"
+    "revealAction": "Dosya yöneticisinde göster",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "Yerel yapay zekâ çalışma zamanları yükleniyor ve çalışma alanı hazırlanıyor. İlk açılış biraz sürebilir.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "Sürüm notu sağlanmadı.",
     "retry": "Tekrar dene",
-    "update": "Güncelle"
+    "update": "Güncelle",
+    "checkError": {
+      "description": "Güncellemeler denetlenemedi",
+      "title": "Güncelleme denetimi başarısız"
+    },
+    "checking": {
+      "description": "Çatal ve upstream depolarındaki sürümler ve son commit'ler denetleniyor…",
+      "title": "Güncellemeler denetleniyor…"
+    },
+    "compare": "Karşılaştır",
+    "confirm": {
+      "action": "Yükle",
+      "description": "Bu işlem mevcut yapıyı {{repo}} deposundaki {{name}} ile değiştirecektir.",
+      "downgrade": "Mevcut {{current}} sürümünün üzerine daha eski veya farklı bir sürüm ({{version}}) yüklemek üzeresiniz.",
+      "title": "{{version}} yüklensin mi?",
+      "upstreamWarning": "Bu sürüm upstream (koharu-rs/koharu) deposundandır ve better-koharu çatal yapınızı değiştirecektir."
+    },
+    "devNotice": "Otomatik değiştirme yalnızca paketlenmiş sürümlerde çalışır. Yine de yükleyiciyi uygulama içinden indirebilir veya yerel deponuzu eşitleyebilirsiniz.",
+    "installing": "Güncelleme yükleniyor…",
+    "noReleases": "Yayınlanmış sürüm yok",
+    "openRelease": "Sürümü aç",
+    "repo": {
+      "fork": "Çatal",
+      "upstream": "Upstream"
+    },
+    "status": {
+      "ahead": "{{count}} ileride",
+      "ahead_one": "{{count}} ileride",
+      "ahead_other": "{{count}} ileride",
+      "behind": "{{count}} yeni commit",
+      "behind_one": "{{count}} yeni commit",
+      "behind_other": "{{count}} yeni commit",
+      "diverged": "Ayrıldı ({{behind}} geride, {{ahead}} ileride)",
+      "unknown": "Yerel yapı",
+      "upToDate": "Güncel"
+    },
+    "versionHistory": "Sürüm Geçmişi",
+    "downloadInApp": "Uygulamada indir",
+    "downloaded": {
+      "title": "Yükleyici indirildi",
+      "description": "Koharu {{version}} indirildi ve doğrulandı."
+    },
+    "fullChangelog": "Tam değişiklik günlüğü",
+    "localSync": {
+      "action": "Yerel depoyu eşitle",
+      "syncingTitle": "Yerel depo eşitleniyor…",
+      "syncingDescription": "Yerel kopyada {{repo}} alınıyor ve güncelleniyor…",
+      "doneTitle": "Yerel depo eşitlendi",
+      "rebuildHint": "Yeni alınan commit’leri çalıştırmak için uygulamayı yeniden derleyin."
+    }
   },
   "window": {
     "close": "Kapat",
     "maximize": "Ekranı kapla",
     "minimize": "Simge durumuna küçült",
     "restore": "Geri yükle"
+  },
+  "versionHistory": {
+    "commits": "Commit'ler",
+    "current": "Mevcut",
+    "currentBuild": "Mevcut yapı",
+    "description": "Çatal ve upstream depolarındaki sürümleri, sürüm notlarını ve son commit'leri inceleyin.",
+    "download": "İndir",
+    "emptyCommits": "Commit'ler yüklenemedi.",
+    "emptyReleases": "Bu depoda henüz yayınlanmış bir sürüm yok.",
+    "install": "Yükle",
+    "installedBase": "Taban",
+    "latest": "En yeni",
+    "openOnGitHub": "GitHub",
+    "prerelease": "Ön sürüm",
+    "refresh": "Yenile",
+    "reinstall": "Yeniden yükle",
+    "releaseNotes": "Sürüm notları",
+    "releases": "Sürümler",
+    "title": "Sürüm Geçmişi",
+    "viewCommits": "Commit'leri gör",
+    "backToHistory": "Geri",
+    "changelog": "Değişiklikler",
+    "changelogUnavailable": "Değişiklik günlüğü ayrıntıları yüklenemedi.",
+    "commitsCount": "{{count}} commit",
+    "diffTruncated": "Fark çıktısı görüntüleme için kısaltıldı.",
+    "diffUnavailable": "Bu dosya için metin farkı kullanılamıyor.",
+    "files": "Dosyalar",
+    "filesChanged": "{{count}} dosya değişti",
+    "loadMore": "Daha fazla yükle",
+    "loadingChangelog": "Tam değişiklik günlüğü yükleniyor…",
+    "noFileChanges": "Bu aralıkta dosya değişikliği yok.",
+    "viewDiff": "Fark"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

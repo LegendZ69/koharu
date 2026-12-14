@@ -82,14 +82,19 @@ impl Turn {
     }
 }
 
+/// Converts a scroll event delta into viewport physical pixels.
+pub(crate) fn scroll_pixels(view: &View, delta: ScrollDelta) -> Vec2 {
+    let line = LINE * view.scale();
+    let page = view.size();
+    let pixels = delta.to_pixel_delta((line, line).into(), (page.width, page.height).into());
+    Vec2::new(pixels.x, pixels.y)
+}
+
 /// The wheel pans, by a line or a page as a browser scrolls one; with Ctrl
 /// or Command it zooms about the pointer, and with Alt and a brush tool it
 /// steps the brush.
 pub(crate) fn wheel(cx: &Context, sample: Sample, delta: ScrollDelta) -> Vec<Effect> {
-    let line = LINE * cx.view.scale();
-    let page = cx.view.size();
-    let pixels = delta.to_pixel_delta((line, line).into(), (page.width, page.height).into());
-    let delta = Vec2::new(pixels.x, pixels.y);
+    let delta = scroll_pixels(cx.view, delta);
     let modifiers = sample.modifiers;
     if modifiers.alt() && cx.tool.is_brush() {
         if delta.y == 0.0 {

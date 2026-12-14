@@ -10,6 +10,8 @@ use koharu_renderer::RendererConfig;
 use koharu_scene::{EXTENSION, Meta, Session};
 use sanitize_filename::OptionsForCheck;
 
+use crate::legacy;
+
 /// The projects folder.
 pub struct Library {
     root: PathBuf,
@@ -18,12 +20,42 @@ pub struct Library {
 impl Library {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs_err::create_dir_all(&root)?;
-        Ok(Self { root })
+        let library = Self { root };
+        library.migrate_legacy();
+        Ok(library)
+    }
+
+    /// Converts any legacy `.khrproj` folders inside `self.root` into `.khr` files.
+    pub fn migrate_legacy(&self) -> usize {
+        let meta = preferred().unwrap_or_default();
+        legacy::migrate_directory(&self.root, &meta)
+    }
+
+    /// Converts an external legacy `.khrproj` folder into a managed `.khr` file
+    /// inside `self.root` (without altering the source folder) and opens it.
+    pub fn import_legacy_dir(&self, legacy_dir: &Path) -> Result<(String, Session)> {
+        let raw_stem = legacy_dir
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let base = legacy::sanitized_project_name(raw_stem);
+        let name = if !self.path(&base)?.exists() {
+            base
+        } else {
+            self.next_imported_name(&base)?
+        };
+        let dest = self.path(&name)?;
+        let meta = preferred()?;
+        legacy::convert_legacy_project(legacy_dir, &dest, meta.clone())?;
+        let session = Session::open(&dest, meta)
+            .with_context(|| format!("failed to open converted project {}", dest.display()))?;
+        Ok((name, session))
     }
 
     /// The projects' names, the last changed first; two changed at once in
     /// name order, numbers by value.
     pub fn list(&self) -> Result<Vec<String>> {
+        self.migrate_legacy();
         let mut projects: Vec<(Option<SystemTime>, String)> = fs_err::read_dir(&self.root)?
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
@@ -138,6 +170,20 @@ impl Library {
             }
         }
         bail!("couldn't pick a free copy name for {name:?}")
+    }
+
+    fn next_imported_name(&self, name: &str) -> Result<String> {
+        for n in 1u32..=9999 {
+            let candidate = if n == 1 {
+                format!("{name} (imported)")
+            } else {
+                format!("{name} (imported {n})")
+            };
+            if !self.path(&candidate)?.exists() {
+                return Ok(candidate);
+            }
+        }
+        bail!("couldn't pick a free import name for {name:?}")
     }
 
     /// A project's file, for a name that is a file name on every platform.

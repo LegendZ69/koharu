@@ -5,8 +5,10 @@ import { StrictMode, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 
 import { TitleBar } from '@/components/app/TitleBar'
+import { useUpdater } from '@/components/app/Updater'
 import { WindowControls } from '@/components/app/WindowChrome'
 import { queryClient } from '@/lib/queries'
+import { commands } from '@koharu/ipc/protocol'
 
 const nativeWindow = vi.hoisted(() => ({
   close: vi.fn(async () => undefined),
@@ -93,7 +95,23 @@ describe('window chrome', () => {
     expect(nativeOpenUrl).toHaveBeenLastCalledWith('https://github.com/koharu-rs/koharu')
   })
 
-  it('shows the current version and author in About', async () => {
+  it('shows the current version, build commit metadata, and author in About', async () => {
+    vi.spyOn(commands, 'getBuildInfo').mockResolvedValue({
+      version: '0.62.0',
+      commit: 'c128141c8010aed53a5bf419ad262f71328db2bd',
+      shortCommit: 'c128141',
+      branch: 'better-koharu',
+      commitDate: '2026-12-07T09:12:12+08:00',
+      commitMessage: 'feat(ui): add QoL features',
+      upstreamBaseCommit: 'd72fc4d71d12d7cb9663a49bbac49522e3942d5a',
+      dirty: false,
+      target: 'darwin-aarch64-app',
+      bundleType: 'app',
+      canInstallInApp: true,
+      isDev: true,
+      workspaceDir: null,
+      hasLocalGit: false,
+    })
     const user = userEvent.setup()
     render(<TitleBar />)
 
@@ -102,7 +120,13 @@ describe('window chrome', () => {
 
     expect(await screen.findByRole('heading', { name: 'Koharu' })).toBeInTheDocument()
     expect(await screen.findByText('0.62.0')).toBeInTheDocument()
+    expect(await screen.findByText('better-koharu')).toBeInTheDocument()
+    expect(screen.getByText('c128141')).toBeInTheDocument()
+    expect(screen.getByText('d72fc4d')).toBeInTheDocument()
     expect(screen.getByText('Mayo Takanashi')).toBeInTheDocument()
     expect(nativeGetVersion).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: 'Version History' }))
+    expect(useUpdater.getState().historyOpen).toBe(true)
   })
 })

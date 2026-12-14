@@ -13,12 +13,15 @@ mod stages;
 
 pub use config::PipelineConfig;
 pub use error::{Error, Result};
-pub use event::{Event, Outcome, RunId};
+pub use event::{Event, Outcome, ResourceSample, RunId, TokenUsage};
+pub use gpu::LoadedModel;
 pub use pipeline::Pipeline;
 pub use request::{Area, Request, Stage, Target};
 pub use stages::{
     detect::{Detector, DetectorConfig, Thresholds},
-    inpaint::{Inpainter, InpainterConfig},
+    inpaint::{DEFAULT_INPAINT_PROMPT, Inpainter, InpainterConfig},
     recognize::{Recognizer, RecognizerConfig},
-    translate::{Batching, TranslatorConfig},
+    translate::{
+        Batching, DEFAULT_BATCH_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT, TranslatorConfig,
+    },
 };

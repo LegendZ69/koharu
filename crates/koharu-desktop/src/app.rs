@@ -35,6 +35,7 @@ use crate::{
     commands::{agent, import},
     events::{self, Event},
     library::Library,
+    resources::{Collector, LoadedModelInfo, ResourceMonitor, SystemResources},
     screen::{self, Screen},
 };
 
@@ -60,6 +61,7 @@ pub struct App {
     pub library: Library,
     pub renderer: Renderer,
     pub pipeline: Pipeline,
+    pub resources: Arc<ResourceMonitor>,
     workspaces: Mutex<HashMap<String, Arc<Workspace>>>,
     /// Label of the most recently focused editor window.
     focused: Mutex<String>,
@@ -113,7 +115,12 @@ pub struct Project {
 }
 
 impl App {
-    pub fn new(library: Library, renderer: Renderer, pipeline: Pipeline) -> Self {
+    pub fn new(
+        library: Library,
+        renderer: Renderer,
+        pipeline: Pipeline,
+        resources: Arc<ResourceMonitor>,
+    ) -> Self {
         let mut workspaces = HashMap::new();
         workspaces.insert(
             screen::MAIN.to_owned(),
@@ -123,6 +130,7 @@ impl App {
             library,
             renderer,
             pipeline,
+            resources,
             workspaces: Mutex::new(workspaces),
             focused: Mutex::new(screen::MAIN.to_owned()),
             next_window: AtomicU64::new(1),
@@ -195,16 +203,66 @@ impl App {
         self.screen(&self.active_label()).screenshot()
     }
 
-    /// Starts forwarding pipeline events (per-window) and downloads (global),
-    /// and serving MCP.
+    /// Current system resource snapshot (CPU, RAM, GPU/VRAM, loaded models).
+    pub fn system_resources(&self) -> SystemResources {
+        let mut snapshot = self.resources.snapshot();
+        snapshot.loaded_models = self.loaded_models();
+        snapshot
+    }
+
+    fn loaded_models(&self) -> Vec<LoadedModelInfo> {
+        let mut models: Vec<LoadedModelInfo> = self
+            .pipeline
+            .loaded_models()
+            .into_iter()
+            .map(|model| LoadedModelInfo {
+                stage: model.stage.to_string(),
+                name: model.name,
+                device: model.device,
+            })
+            .collect();
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        for ws in workspaces {
+            if let Some(project) = ws.project.lock().as_ref()
+                && let Some((model, _)) = &project.conversation
+                && model.starts_with("koharu/")
+                && !models.iter().any(|m| m.stage == "agent" && m.name == *model)
+            {
+                models.push(LoadedModelInfo {
+                    stage: "agent".to_owned(),
+                    name: model.clone(),
+                    device: "Local LLM".to_owned(),
+                });
+            }
+        }
+        models
+    }
+
+    /// Starts forwarding pipeline events (per-window), downloads (global),
+    /// system resource telemetry, and serving MCP.
     pub fn start(self: &Arc<Self>, handle: AppHandle<CefRuntime>) {
         let _ = self.handle.set(handle);
         let app = Arc::clone(self);
         let mut runs = self.pipeline.events();
+        let active_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_runs_poll = Arc::clone(&active_runs);
         tauri::async_runtime::spawn(async move {
             loop {
                 match runs.recv().await {
                     Ok(event) => {
+                        match &event {
+                            PipelineEvent::Queued { .. } => {
+                                active_runs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            PipelineEvent::Ended { .. } => {
+                                let _ = active_runs.try_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |n| Some(n.saturating_sub(1)),
+                                );
+                            }
+                            _ => {}
+                        }
                         let owner = app.run_owners.lock().get(&event_run(&event)).cloned();
                         match owner {
                             Some(label) => app.emit_to(&label, events::PIPELINE, event),
@@ -214,6 +272,27 @@ impl App {
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return,
                 }
+            }
+        });
+        let app = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let collector = Arc::new(Mutex::new(Collector::new()));
+            loop {
+                let busy = active_runs_poll.load(Ordering::Relaxed) > 0;
+                let models = app.loaded_models();
+                let col = Arc::clone(&collector);
+                if let Ok(snapshot) =
+                    tokio::task::spawn_blocking(move || col.lock().collect(models)).await
+                {
+                    app.resources.update(snapshot.clone());
+                    app.emit(events::RESOURCES, snapshot);
+                }
+                let interval = if busy {
+                    std::time::Duration::from_millis(600)
+                } else {
+                    std::time::Duration::from_millis(2000)
+                };
+                tokio::time::sleep(interval).await;
             }
         });
         let app = Arc::clone(self);
@@ -392,6 +471,7 @@ impl App {
         let (projects, pages): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
             file.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+                || crate::legacy::is_legacy_project_dir(file)
         });
         let app = Arc::clone(self);
         tauri::async_runtime::spawn_blocking(move || {
@@ -405,7 +485,10 @@ impl App {
             let open = || -> Result<()> {
                 let mut target = app.active_label();
                 if let Some(path) = projects.last() {
-                    if let Some(owner) = app.find_project_path_window(path) {
+                    if crate::legacy::is_legacy_project_dir(path) {
+                        let (name, session) = app.library.import_legacy_dir(path)?;
+                        app.open(&target, name, session)?;
+                    } else if let Some(owner) = app.find_project_path_window(path) {
                         app.focus_window(&owner);
                         target = owner;
                     } else {
@@ -599,6 +682,13 @@ impl App {
                 let showing = Arc::clone(&app);
                 let target = label.clone();
                 let shown = tokio::task::spawn_blocking(move || {
+                    let before_pages = {
+                        let ws = showing.workspace(&target);
+                        let project = ws.project.lock();
+                        project.as_ref().map(|open| {
+                            (open.page, open.facing.map(|facing| facing.page))
+                        })
+                    };
                     let shown = showing.settle(&target);
                     if lagged {
                         let name = showing
@@ -609,10 +699,31 @@ impl App {
                             .map(|open| open.name.clone());
                         showing.emit_to(&target, events::PROJECT, name);
                     }
+                    let needs_render = lagged
+                        || match (&before_pages, &shown) {
+                            (Some((bp, bf)), Some((_, sp, sf))) => {
+                                *bp != *sp
+                                    || *bf != sf.map(|f| f.page)
+                                    || told.iter().any(|change| {
+                                        change.pages.reordered
+                                            || !change.pages.added.is_empty()
+                                            || !change.pages.removed.is_empty()
+                                            || sp.is_some_and(|p| change.pages.changed.contains(&p))
+                                            || sf.is_some_and(|f| {
+                                                change.pages.changed.contains(&f.page)
+                                            })
+                                    })
+                            }
+                            _ => true,
+                        };
                     for change in told {
                         showing.emit_to(&target, events::CHANGE, change);
                     }
-                    shown.map_or(Ok(()), |shown| showing.show(&target, shown))
+                    if needs_render {
+                        shown.map_or(Ok(()), |shown| showing.show(&target, shown))
+                    } else {
+                        Ok(())
+                    }
                 })
                 .await;
                 if let Err(error) = shown.map_err(anyhow::Error::from).and_then(|result| result) {
@@ -731,6 +842,10 @@ impl App {
                     .clipboard(|clipboard| clipboard.get_text())
                     .map(|text| self.screen(label).insert(text.replace("\r\n", "\n")))
                     .context("the clipboard has no text"),
+                Effect::StepPage(delta) => {
+                    self.emit_to(label, events::STEP_PAGE, delta);
+                    Ok(())
+                }
                 Effect::Inpaint {
                     page,
                     layer,
@@ -772,6 +887,8 @@ impl App {
 fn event_run(event: &PipelineEvent) -> RunId {
     match *event {
         PipelineEvent::Queued { run, .. }
+        | PipelineEvent::BatchStarted { run, .. }
+        | PipelineEvent::BatchFinished { run, .. }
         | PipelineEvent::Started { run, .. }
         | PipelineEvent::Finished { run, .. }
         | PipelineEvent::Failed { run, .. }

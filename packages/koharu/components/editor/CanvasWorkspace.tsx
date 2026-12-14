@@ -126,6 +126,17 @@ export function CanvasWorkspace() {
     send(commands.setOriginal, original)
     return () => send(commands.setOriginal, false)
   }, [original])
+  const editScrollPages = useKoharuStore((state) => state.editScrollPages)
+  useEffect(() => {
+    send(commands.setScrollPages, editScrollPages)
+    return () => send(commands.setScrollPages, false)
+  }, [editScrollPages])
+  const editFitWidth = useKoharuStore((state) => state.editFitWidth)
+  const projectName = project?.name ?? null
+  const hasPage = project?.page !== null && project?.page !== undefined
+  useEffect(() => {
+    if (hasPage && editFitWidth) send(commands.fitWidth)
+  }, [editFitWidth, projectName, hasPage])
   const rulers = useKoharuStore((state) => state.rulers)
   useEffect(() => {
     send(commands.setRulers, rulers)

@@ -3,7 +3,13 @@
     "author": "Autor",
     "description": "Herramientas de traducción de manga",
     "unavailable": "No disponible",
-    "version": "Versión"
+    "version": "Versión",
+    "branch": "Rama",
+    "checkForUpdates": "Buscar actualizaciones",
+    "commit": "Commit",
+    "dirty": "modificado",
+    "upstreamBase": "Base upstream",
+    "versionHistory": "Historial de versiones"
   },
   "activity": {
     "dismiss": "Descartar",
@@ -20,7 +26,30 @@
     "timeLeft": "quedan unos {{time}}",
     "title": "Actividad",
     "waitingForConnection": "Esperando la conexión…",
-    "retry": "Reintentar"
+    "retry": "Reintentar",
+    "completed": "Completado",
+    "processingParallel": "Procesando ({{count}} etapas)",
+    "stopped": "Detenido",
+    "telemetry": {
+      "avgPerPage": "{{time}}/pág.",
+      "batchState": {
+        "done": "Hecho",
+        "running": "En curso",
+        "split": "Dividido"
+      },
+      "batches": "Lotes",
+      "cached": "{{count}} en caché",
+      "details": "Detalles",
+      "elapsed": "Transcurrido {{time}}",
+      "eta": "Restante {{time}}",
+      "etaCalculating": "Calculando tiempo…",
+      "noBatches": "Aún no hay lotes.",
+      "pages": "Páginas",
+      "queueWait": "En cola {{time}}",
+      "stages": "Etapas",
+      "tokensShort": "{{in}} ent. / {{out}} sal.",
+      "vram": "Pico de VRAM"
+    }
   },
   "agent": {
     "cancel": "Cancelar",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} falló",
     "used": "Usó {{tool}}",
     "using": "Usando {{tool}}",
-    "working": "Trabajando…"
+    "working": "Trabajando…",
+    "allProviders": "Todos los proveedores…",
+    "connect": "Conectar",
+    "connectProviders": "Conectar proveedores",
+    "connectTitle": "Conectar un proveedor"
   },
   "canvas": {
     "empty": "Selecciona una página para empezar.",
@@ -65,7 +98,8 @@
     "clearSearch": "Borrar búsqueda",
     "copied": "Copiado",
     "copy": "Copiar",
-    "loading": "Cargando…"
+    "loading": "Cargando…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "No se pudo completar la acción",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} páginas sin traducir",
     "untranslatedCount_one": "{{count}} página sin traducir",
     "untranslatedCount_other": "{{count}} páginas sin traducir",
-    "untranslatedPages": "Páginas sin traducir"
+    "untranslatedPages": "Páginas sin traducir",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "Alinear abajo",
@@ -344,7 +381,17 @@
     "zoomIn": "Acercar",
     "zoomOut": "Alejar",
     "fitWidth": "Ajustar al ancho",
-    "newWindow": "Nueva ventana"
+    "newWindow": "Nueva ventana",
+    "versionHistory": "Historial de versiones",
+    "continuousPageScroll": "Desplazamiento continuo entre páginas",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "URL base",
@@ -357,7 +404,31 @@
     "noResults": "Ningún modelo coincide con esta búsqueda.",
     "search": "Buscar modelos",
     "title": "Elegir un modelo",
-    "useModel": "Usar {{model}} de {{provider}}"
+    "useModel": "Usar {{model}} de {{provider}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "Acciones para {{page}}",
@@ -387,7 +458,28 @@
     "selectAll": "Seleccionar todas las páginas",
     "selectFailed": "Seleccionar fallidas ({{count}})",
     "selectMenu": "Acciones de selección de páginas",
-    "selectUntranslated": "Seleccionar sin traducir ({{count}})"
+    "selectUntranslated": "Seleccionar sin traducir ({{count}})",
+    "clearFilter": "Limpiar filtro",
+    "filter": {
+      "all": "Todas",
+      "failed": "Fallidas",
+      "noText": "Sin texto",
+      "partial": "Parcial",
+      "translated": "Traducidas",
+      "untranslated": "Sin traducir"
+    },
+    "filterAndSort": "Filtrar y ordenar",
+    "filterByStatus": "Estado",
+    "filterPages": "Filtrar páginas…",
+    "noMatchingPages": "Ninguna página coincide con estos filtros.",
+    "resetFilters": "Restablecer",
+    "sort": {
+      "fewestTexts": "Menos bloques de texto",
+      "mostTexts": "Más bloques de texto",
+      "order": "Orden de páginas",
+      "untranslated": "Sin traducir primero"
+    },
+    "sortBy": "Ordenar por"
   },
   "outputPicker": {
     "noResults": "Ningún idioma coincide con esta búsqueda.",
@@ -425,7 +517,8 @@
     "rtl": "De derecha a izquierda",
     "jumpToPage": "Ir a la página",
     "singlePage": "Página única",
-    "spread": "Doble página"
+    "spread": "Doble página",
+    "continuous": "Desplazamiento continuo"
   },
   "reasoning": {
     "high": "Alto",
@@ -471,7 +564,17 @@
       "spacing": "Espaciado",
       "spacingDescription": "Dónde caen sus líneas, desde la esquina superior izquierda de la página.",
       "subdivisions": "Subdivisiones",
-      "title": "Lienzo"
+      "title": "Lienzo",
+      "navigation": "Navegación",
+      "navigationDescription": "Opciones de desplazamiento y ajuste predeterminados en el modo de edición.",
+      "editFitWidth": "Ajustar al ancho por defecto",
+      "editFitWidthDescription": "Abre y cambia las páginas ajustadas al ancho del lienzo en el modo de edición.",
+      "editScrollPages": "Desplazamiento continuo entre páginas",
+      "editScrollPagesDescription": "Desplázate más allá del borde superior o inferior de una página para ir a la anterior o siguiente.",
+      "reader": "Lector",
+      "readerDescription": "Diseño y ajuste predeterminados en el modo de lectura.",
+      "readerLayout": "Diseño",
+      "readerFit": "Ajuste"
     },
     "gallery": {
       "accounts": "Cuentas",
@@ -560,7 +663,8 @@
         },
         "batchPages": "Páginas por solicitud",
         "batching": "Agrupación por lotes",
-        "batchingDescription": "Agrupa varias páginas en una sola solicitud de traducción. Cada página conserva su propio paso de deshacer."
+        "batchingDescription": "Agrupa varias páginas en una sola solicitud de traducción. Cada página conserva su propio paso de deshacer.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "Cerrar sesión en {{provider}}",
       "signingIn": "Esperando el inicio de sesión…",
       "subscription": "Suscripción",
-      "title": "Proveedores"
+      "title": "Proveedores",
+      "location": "Ubicación",
+      "optional": "Opcional",
+      "projectId": "ID del proyecto",
+      "vertexCredentialPlaceholder": "Clave de API, cuenta de servicio o JSON de OAuth / ADC",
+      "vertexHint": "Inicia sesión con Google (JSON de cliente OAuth o gcloud ADC), usa un JSON de cuenta de servicio para Gemini, Claude y DeepSeek, o una clave Express Mode para Gemini.",
+      "googleCredentialPlaceholder": "Clave de API o JSON de Google OAuth / ADC",
+      "googleHint": "Usa una clave de Gemini API, carga un JSON de cliente OAuth o ADC de Google, o inicia sesión con Google.",
+      "loadGoogleJson": "Cargar JSON de Google (cuenta de servicio, ADC o cliente OAuth)",
+      "signInWithGoogle": "Iniciar sesión con Google"
     },
     "tabs": {
       "appearance": "Apariencia",
@@ -592,7 +705,8 @@
       "keyboard": "Teclado",
       "pipeline": "Canalización",
       "providers": "Proveedores",
-      "typesetting": "Renderizador"
+      "typesetting": "Renderizador",
+      "translation": "Translation"
     },
     "title": "Ajustes",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "Estilos",
       "stylesDescription": "Una traducción toma el estilo del tipo de letra de su original. Un estilo en Predeterminada toma la fuente de Antique en el mismo sistema de escritura.",
       "title": "Renderizador"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "Abrir en nueva ventana",
     "renameAction": "Renombrar",
     "renameTitle": "Renombrar proyecto",
-    "revealAction": "Mostrar en el gestor de archivos"
+    "revealAction": "Mostrar en el gestor de archivos",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "Cargando los entornos locales de IA y preparando el espacio de trabajo. El primer inicio puede tardar un momento.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "No se proporcionaron notas de versión.",
     "retry": "Reintentar",
-    "update": "Actualizar"
+    "update": "Actualizar",
+    "checkError": {
+      "description": "No se pudieron buscar actualizaciones",
+      "title": "Error al buscar actualizaciones"
+    },
+    "checking": {
+      "description": "Comprobando versiones y últimos commits del fork y upstream…",
+      "title": "Buscando actualizaciones…"
+    },
+    "compare": "Comparar",
+    "confirm": {
+      "action": "Instalar",
+      "description": "Esto reemplazará la compilación actual con {{name}} de {{repo}}.",
+      "downgrade": "Vas a instalar una versión anterior o distinta ({{version}}) sobre {{current}}.",
+      "title": "¿Instalar {{version}}?",
+      "upstreamWarning": "Esta versión proviene del repositorio upstream (koharu-rs/koharu) y reemplazará tu compilación del fork better-koharu."
+    },
+    "devNotice": "El reemplazo automático requiere una compilación empaquetada. Aún puedes descargar el instalador o sincronizar tu repositorio local dentro de la aplicación.",
+    "installing": "Instalando actualización…",
+    "noReleases": "No hay versiones publicadas",
+    "openRelease": "Abrir versión",
+    "repo": {
+      "fork": "Fork",
+      "upstream": "Upstream"
+    },
+    "status": {
+      "ahead": "{{count}} por delante",
+      "ahead_one": "{{count}} por delante",
+      "ahead_other": "{{count}} por delante",
+      "behind": "{{count}} commit nuevo",
+      "behind_one": "{{count}} commit nuevo",
+      "behind_other": "{{count}} commits nuevos",
+      "diverged": "Divergente ({{behind}} atrás, {{ahead}} adelante)",
+      "unknown": "Compilación local",
+      "upToDate": "Actualizado"
+    },
+    "versionHistory": "Historial de versiones",
+    "downloadInApp": "Descargar en la app",
+    "downloaded": {
+      "title": "Instalador descargado",
+      "description": "Koharu {{version}} se ha descargado y verificado."
+    },
+    "fullChangelog": "Registro completo",
+    "localSync": {
+      "action": "Sincronizar repo local",
+      "syncingTitle": "Sincronizando repositorio local…",
+      "syncingDescription": "Obteniendo y actualizando {{repo}} en tu copia local…",
+      "doneTitle": "Repositorio local sincronizado",
+      "rebuildHint": "Vuelve a compilar la aplicación para ejecutar los nuevos commits."
+    }
   },
   "window": {
     "close": "Cerrar",
     "maximize": "Maximizar",
     "minimize": "Minimizar",
     "restore": "Restaurar"
+  },
+  "versionHistory": {
+    "commits": "Commits",
+    "current": "Actual",
+    "currentBuild": "Compilación actual",
+    "description": "Consulta versiones, notas de lanzamiento y commits recientes tanto del fork como de upstream.",
+    "download": "Descargar",
+    "emptyCommits": "No se pudieron cargar los commits.",
+    "emptyReleases": "Aún no se ha publicado ninguna versión en este repositorio.",
+    "install": "Instalar",
+    "installedBase": "Base",
+    "latest": "Última",
+    "openOnGitHub": "GitHub",
+    "prerelease": "Preliminar",
+    "refresh": "Actualizar",
+    "reinstall": "Reinstalar",
+    "releaseNotes": "Notas de versión",
+    "releases": "Versiones",
+    "title": "Historial de versiones",
+    "viewCommits": "Ver commits",
+    "backToHistory": "Volver",
+    "changelog": "Cambios",
+    "changelogUnavailable": "No se pudieron cargar los detalles del registro de cambios.",
+    "commitsCount": "{{count}} commits",
+    "diffTruncated": "Salida de diferencias truncada para su visualización.",
+    "diffUnavailable": "No hay diferencias de texto disponibles para este archivo.",
+    "files": "Archivos",
+    "filesChanged": "{{count}} archivos modificados",
+    "loadMore": "Cargar más",
+    "loadingChangelog": "Cargando registro completo…",
+    "noFileChanges": "No hay cambios de archivos en este rango.",
+    "viewDiff": "Diff"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

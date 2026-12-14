@@ -255,15 +255,31 @@ fn read_paths(picked: Vec<PathBuf>) -> anyhow::Result<Vec<Pages>> {
     Ok(pages)
 }
 
-/// A file itself, or the page files directly in a folder.
+/// A file itself, or every page file recursively inside a dropped/picked folder
+/// (skipping OS metadata directories like `__MACOSX` and hidden entries).
 fn page_files(path: PathBuf) -> io::Result<Vec<PathBuf>> {
     if !path.is_dir() {
         return Ok(vec![path]);
     }
-    Ok(fs_err::read_dir(path)?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| path.is_file() && reader(path).is_some())
-        .collect())
+    let mut found = Vec::new();
+    let mut stack = vec![path];
+    while let Some(dir) = stack.pop() {
+        for entry in fs_err::read_dir(&dir)? {
+            let Ok(entry) = entry else { continue };
+            let candidate = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str.eq_ignore_ascii_case("__MACOSX") {
+                continue;
+            }
+            if candidate.is_dir() {
+                stack.push(candidate);
+            } else if candidate.is_file() && reader(&candidate).is_some() {
+                found.push(candidate);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Adds `pages` after the project's last, and gives back the first; nothing

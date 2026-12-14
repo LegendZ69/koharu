@@ -3,7 +3,13 @@
     "author": "المؤلف",
     "description": "أدوات ترجمة المانغا",
     "unavailable": "غير متاح",
-    "version": "الإصدار"
+    "version": "الإصدار",
+    "branch": "الفرع",
+    "checkForUpdates": "التحقق من التحديثات",
+    "commit": "الالتزام",
+    "dirty": "معدّل",
+    "upstreamBase": "أساس المنبع",
+    "versionHistory": "سجل الإصدارات"
   },
   "activity": {
     "dismiss": "تجاهل",
@@ -20,7 +26,30 @@
     "timeLeft": "بقي نحو {{time}}",
     "title": "النشاط",
     "waitingForConnection": "في انتظار الاتصال…",
-    "retry": "إعادة المحاولة"
+    "retry": "إعادة المحاولة",
+    "completed": "مكتمل",
+    "processingParallel": "قيد المعالجة ({{count}} مراحل)",
+    "stopped": "متوقف",
+    "telemetry": {
+      "avgPerPage": "{{time}}/صفحة",
+      "batchState": {
+        "done": "تم",
+        "running": "قيد التشغيل",
+        "split": "مقسّم"
+      },
+      "batches": "الدفعات",
+      "cached": "{{count}} مخبأ",
+      "details": "التفاصيل",
+      "elapsed": "المنقضي {{time}}",
+      "eta": "المتبقي {{time}}",
+      "etaCalculating": "جارٍ حساب الوقت المتبقي…",
+      "noBatches": "لا توجد دفعات بعد.",
+      "pages": "الصفحات",
+      "queueWait": "في الانتظار {{time}}",
+      "stages": "المراحل",
+      "tokensShort": "{{in}} إدخال / {{out}} إخراج",
+      "vram": "ذروة VRAM"
+    }
   },
   "agent": {
     "cancel": "إلغاء",
@@ -41,7 +70,11 @@
     "toolFailed": "فشل {{tool}}",
     "used": "استخدم {{tool}}",
     "using": "يستخدم {{tool}}",
-    "working": "جارٍ العمل..."
+    "working": "جارٍ العمل...",
+    "allProviders": "جميع المزودين…",
+    "connect": "اتصال",
+    "connectProviders": "ربط المزودين",
+    "connectTitle": "ربط مزود"
   },
   "canvas": {
     "empty": "اختر صفحة للبدء.",
@@ -65,7 +98,8 @@
     "clearSearch": "مسح البحث",
     "copied": "تم النسخ",
     "copy": "نسخ",
-    "loading": "جارٍ التحميل…"
+    "loading": "جارٍ التحميل…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "تعذّر إكمال هذا الإجراء",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} صفحة غير مترجمة",
     "untranslatedPages": "الصفحات غير المترجمة",
     "untranslatedCount_one": "{{count}} صفحة غير مترجمة",
-    "untranslatedCount_other": "{{count}} صفحة غير مترجمة"
+    "untranslatedCount_other": "{{count}} صفحة غير مترجمة",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "محاذاة للأسفل",
@@ -344,7 +381,17 @@
     "zoomIn": "تكبير",
     "zoomOut": "تصغير",
     "fitWidth": "ملاءمة العرض",
-    "newWindow": "نافذة جديدة"
+    "newWindow": "نافذة جديدة",
+    "versionHistory": "سجل الإصدارات",
+    "continuousPageScroll": "التمرير المستمر بين الصفحات",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "عنوان URL الأساسي",
@@ -357,7 +404,31 @@
     "noResults": "لا توجد نماذج تطابق هذا البحث.",
     "search": "ابحث عن نماذج",
     "title": "اختر نموذجًا",
-    "useModel": "استخدام {{model}} من {{provider}}"
+    "useModel": "استخدام {{model}} من {{provider}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "إجراءات {{page}}",
@@ -387,7 +458,28 @@
     "selectAll": "تحديد كل الصفحات",
     "selectFailed": "تحديد الصفحات الفاشلة ({{count}})",
     "selectMenu": "إجراءات تحديد الصفحات",
-    "selectUntranslated": "تحديد غير المترجمة ({{count}})"
+    "selectUntranslated": "تحديد غير المترجمة ({{count}})",
+    "clearFilter": "مسح التصفية",
+    "filter": {
+      "all": "الكل",
+      "failed": "فشلت",
+      "noText": "بلا نص",
+      "partial": "جزئي",
+      "translated": "مترجمة",
+      "untranslated": "غير مترجمة"
+    },
+    "filterAndSort": "تصفية وترتيب",
+    "filterByStatus": "الحالة",
+    "filterPages": "تصفية الصفحات…",
+    "noMatchingPages": "لا توجد صفحات تطابق هذه الفلاتر.",
+    "resetFilters": "إعادة تعيين",
+    "sort": {
+      "fewestTexts": "أقل كتل نصية",
+      "mostTexts": "أكثر كتل نصية",
+      "order": "ترتيب الصفحات",
+      "untranslated": "غير المترجمة أولاً"
+    },
+    "sortBy": "ترتيب حسب"
   },
   "outputPicker": {
     "noResults": "لا توجد لغات تطابق هذا البحث.",
@@ -425,7 +517,8 @@
     "rtl": "من اليمين إلى اليسار",
     "jumpToPage": "الانتقال إلى صفحة",
     "singlePage": "صفحة واحدة",
-    "spread": "صفحتان متقابلتان"
+    "spread": "صفحتان متقابلتان",
+    "continuous": "تمرير مستمر"
   },
   "reasoning": {
     "high": "عالٍ",
@@ -471,7 +564,17 @@
       "spacing": "التباعد",
       "spacingDescription": "مواضع خطوطها بدءًا من الزاوية العلوية اليسرى للصفحة.",
       "subdivisions": "التقسيمات الفرعية",
-      "title": "لوحة الرسم"
+      "title": "لوحة الرسم",
+      "navigation": "التنقل",
+      "navigationDescription": "إعدادات التمرير والملاءمة الاختيارية أثناء التحرير.",
+      "editFitWidth": "الملاءمة مع العرض افتراضيًا",
+      "editFitWidthDescription": "فتح الصفحات والتنقل بينها بملاءمة عرض اللوحة في وضع التحرير.",
+      "editScrollPages": "التمرير المستمر بين الصفحات",
+      "editScrollPagesDescription": "التمرير بعد الحافة العلوية أو السفلية للصفحة للانتقال إلى الصفحة السابقة أو التالية.",
+      "reader": "القارئ",
+      "readerDescription": "التخطيط والملاءمة الافتراضيان في وضع القراءة.",
+      "readerLayout": "التخطيط",
+      "readerFit": "الملاءمة"
     },
     "gallery": {
       "accounts": "الحسابات",
@@ -560,7 +663,8 @@
         },
         "batchPages": "الصفحات لكل طلب",
         "batching": "الترجمة بالدفعات",
-        "batchingDescription": "تجميع عدة صفحات في طلب ترجمة واحد. تبقى لكل صفحة خطوة تراجع مستقلة."
+        "batchingDescription": "تجميع عدة صفحات في طلب ترجمة واحد. تبقى لكل صفحة خطوة تراجع مستقلة.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "تسجيل الخروج من {{provider}}",
       "signingIn": "في انتظار تسجيل الدخول…",
       "subscription": "الاشتراك",
-      "title": "المزوّدون"
+      "title": "المزوّدون",
+      "location": "الموقع",
+      "optional": "اختياري",
+      "projectId": "معرّف المشروع",
+      "vertexCredentialPlaceholder": "مفتاح API أو حساب خدمة أو JSON لـ OAuth / ADC",
+      "vertexHint": "سجّل الدخول عبر Google (عميل OAuth أو gcloud ADC)، أو استخدم JSON لحساب الخدمة لنماذج Gemini وClaude وDeepSeek، أو مفتاح Express Mode لـ Gemini.",
+      "googleCredentialPlaceholder": "مفتاح API أو ملف JSON لـ Google OAuth / ADC",
+      "googleHint": "استخدم مفتاح Gemini API أو حمّل ملف JSON لعميل Google OAuth أو ADC أو سجّل الدخول عبر Google.",
+      "loadGoogleJson": "تحميل ملف JSON من Google (حساب خدمة أو ADC أو عميل OAuth)",
+      "signInWithGoogle": "تسجيل الدخول عبر Google"
     },
     "tabs": {
       "appearance": "المظهر",
@@ -592,7 +705,8 @@
       "keyboard": "لوحة المفاتيح",
       "pipeline": "خط المعالجة",
       "providers": "المزوّدون",
-      "typesetting": "محرك العرض"
+      "typesetting": "محرك العرض",
+      "translation": "Translation"
     },
     "title": "الإعدادات",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "الأنماط",
       "stylesDescription": "تأخذ الترجمة نمط خط النص الأصلي. النمط المتروك على الافتراضي يأخذ خط الأنتيك في نظام الكتابة نفسه.",
       "title": "محرك العرض"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "فتح في نافذة جديدة",
     "renameAction": "إعادة تسمية",
     "renameTitle": "إعادة تسمية المشروع",
-    "revealAction": "إظهار في مدير الملفات"
+    "revealAction": "إظهار في مدير الملفات",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "جارٍ تحميل بيئات الذكاء الاصطناعي المحلية وتحضير مساحة العمل. قد يستغرق التشغيل الأول لحظة.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "لا توجد ملاحظات إصدار.",
     "retry": "إعادة المحاولة",
-    "update": "تحديث"
+    "update": "تحديث",
+    "checkError": {
+      "description": "تعذّر التحقق من التحديثات",
+      "title": "فشل التحقق من التحديثات"
+    },
+    "checking": {
+      "description": "جارٍ التحقق من الإصدارات وأحدث الالتزامات في الفرع والمنبع…",
+      "title": "جارٍ التحقق من التحديثات…"
+    },
+    "compare": "مقارنة",
+    "confirm": {
+      "action": "تثبيت",
+      "description": "سيؤدي هذا إلى استبدال البنية الحالية بـ {{name}} من {{repo}}.",
+      "downgrade": "أنت على وشك تثبيت إصدار أقدم أو مختلف ({{version}}) فوق {{current}}.",
+      "title": "تثبيت {{version}}؟",
+      "upstreamWarning": "هذا الإصدار من المستودع الأصلي (koharu-rs/koharu) وسيستبدل بنية فرع better-koharu."
+    },
+    "devNotice": "الاستبدال التلقائي متاح فقط في الإصدارات المجمّعة. لا يزال بإمكانك تنزيل المثبّت أو مزامنة المستودع المحلي داخل التطبيق.",
+    "installing": "جارٍ تثبيت التحديث…",
+    "noReleases": "لا توجد إصدارات منشورة",
+    "openRelease": "فتح الإصدار",
+    "repo": {
+      "fork": "الفرع",
+      "upstream": "المنبع"
+    },
+    "status": {
+      "ahead": "متقدّم بـ {{count}}",
+      "ahead_one": "متقدّم بـ {{count}}",
+      "ahead_other": "متقدّم بـ {{count}}",
+      "behind": "{{count}} التزام جديد",
+      "behind_one": "{{count}} التزام جديد",
+      "behind_other": "{{count}} التزامات جديدة",
+      "diverged": "متشعّب (متأخر {{behind}}، متقدّم {{ahead}})",
+      "unknown": "بنية محلية",
+      "upToDate": "محدّث"
+    },
+    "versionHistory": "سجل الإصدارات",
+    "downloadInApp": "تنزيل داخل التطبيق",
+    "downloaded": {
+      "title": "تم تنزيل المثبّت",
+      "description": "تم تنزيل Koharu {{version}} والتحقق منه."
+    },
+    "fullChangelog": "سجل التغييرات الكامل",
+    "localSync": {
+      "action": "مزامنة المستودع المحلي",
+      "syncingTitle": "جارٍ مزامنة المستودع المحلي…",
+      "syncingDescription": "جارٍ جلب وتحديث {{repo}} في النسخة المحلية…",
+      "doneTitle": "تمت مزامنة المستودع المحلي",
+      "rebuildHint": "أعد بناء التطبيق لتشغيل التعديلات التي تم جلبها حديثاً."
+    }
   },
   "window": {
     "close": "إغلاق",
     "maximize": "تكبير",
     "minimize": "تصغير",
     "restore": "استعادة"
+  },
+  "versionHistory": {
+    "commits": "الالتزامات",
+    "current": "الحالي",
+    "currentBuild": "البنية الحالية",
+    "description": "عرض الإصدارات وملاحظات الإصدار وأحدث الالتزامات من الفرع والمستودع الأصلي.",
+    "download": "تنزيل",
+    "emptyCommits": "تعذّر تحميل الالتزامات.",
+    "emptyReleases": "لم تُنشر أي إصدارات في هذا المستودع بعد.",
+    "install": "تثبيت",
+    "installedBase": "الأساس",
+    "latest": "الأحدث",
+    "openOnGitHub": "GitHub",
+    "prerelease": "إصدار تجريبي",
+    "refresh": "تحديث",
+    "reinstall": "إعادة التثبيت",
+    "releaseNotes": "ملاحظات الإصدار",
+    "releases": "الإصدارات",
+    "title": "سجل الإصدارات",
+    "viewCommits": "عرض الالتزامات",
+    "backToHistory": "رجوع",
+    "changelog": "التغييرات",
+    "changelogUnavailable": "تعذّر تحميل تفاصيل سجل التغييرات.",
+    "commitsCount": "{{count}} تعديلات",
+    "diffTruncated": "تم اختصار الفروقات للعرض.",
+    "diffUnavailable": "لا توجد فروقات نصية متاحة لهذا الملف.",
+    "files": "الملفات",
+    "filesChanged": "تم تغيير {{count}} ملفات",
+    "loadMore": "تحميل المزيد",
+    "loadingChangelog": "جارٍ تحميل سجل التغييرات الكامل…",
+    "noFileChanges": "لا توجد تغييرات في الملفات ضمن هذا النطاق.",
+    "viewDiff": "الفروقات"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

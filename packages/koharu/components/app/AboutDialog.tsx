@@ -2,9 +2,13 @@
 
 import { useQuery } from '@tanstack/react-query'
 import { getVersion } from '@tauri-apps/api/app'
+import { History, RefreshCw } from 'lucide-react'
 import Image from 'next/image'
 import { useTranslation } from 'react-i18next'
 
+import { checkForUpdates, openVersionHistory } from '@/components/app/Updater'
+import { commands } from '@koharu/ipc/protocol'
+import { Button } from '@koharu/ui/components/button'
 import {
   Dialog,
   DialogContent,
@@ -29,10 +33,15 @@ export function AboutDialog({
     queryFn: () => getVersion().catch(() => null),
     enabled: open,
   }).data
+  const buildInfo = useQuery({
+    queryKey: ['buildInfo'],
+    queryFn: () => commands.getBuildInfo().catch(() => null),
+    enabled: open,
+  }).data
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-w-xs gap-4 p-5'>
+      <DialogContent className='gap-4 p-5 sm:max-w-sm'>
         <div className='flex items-center gap-3'>
           <div className='grid size-12 shrink-0 place-items-center rounded-xl bg-primary/10'>
             <Image src='/icon.png' alt='' width={30} height={30} priority />
@@ -48,9 +57,61 @@ export function AboutDialog({
           <dd className='text-right font-medium'>
             {version === null ? t('about.unavailable') : (version ?? t('common.loading'))}
           </dd>
+          {buildInfo?.branch && (
+            <>
+              <dt className='text-muted-foreground'>{t('about.branch')}</dt>
+              <dd className='text-right font-mono font-medium'>{buildInfo.branch}</dd>
+            </>
+          )}
+          {buildInfo?.shortCommit && (
+            <>
+              <dt className='text-muted-foreground'>{t('about.commit')}</dt>
+              <dd className='text-right font-mono font-medium'>
+                {buildInfo.shortCommit}
+                {buildInfo.dirty ? ` (${t('about.dirty')})` : ''}
+              </dd>
+            </>
+          )}
+          {buildInfo?.upstreamBaseCommit && (
+            <>
+              <dt className='text-muted-foreground'>{t('about.upstreamBase')}</dt>
+              <dd className='text-right font-mono font-medium'>
+                {buildInfo.upstreamBaseCommit.slice(0, 7)}
+              </dd>
+            </>
+          )}
           <dt className='text-muted-foreground'>{t('about.author')}</dt>
           <dd className='text-right font-medium'>{author}</dd>
         </dl>
+
+        <div className='flex items-center gap-2 border-t border-border/70 pt-3'>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='flex-1 gap-1.5 text-[11px]'
+            onClick={() => {
+              onOpenChange(false)
+              void checkForUpdates(true)
+            }}
+          >
+            <RefreshCw className='size-3.5' />
+            {t('about.checkForUpdates')}
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            className='flex-1 gap-1.5 text-[11px]'
+            onClick={() => {
+              onOpenChange(false)
+              openVersionHistory()
+            }}
+          >
+            <History className='size-3.5' />
+            {t('about.versionHistory')}
+          </Button>
+        </div>
       </DialogContent>
     </Dialog>
   )

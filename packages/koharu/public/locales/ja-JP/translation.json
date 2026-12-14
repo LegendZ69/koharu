@@ -3,7 +3,13 @@
     "author": "作者",
     "description": "漫画翻訳ツール",
     "unavailable": "利用不可",
-    "version": "バージョン"
+    "version": "バージョン",
+    "branch": "ブランチ",
+    "checkForUpdates": "アップデートを確認",
+    "commit": "コミット",
+    "dirty": "変更あり",
+    "upstreamBase": "上流ベース",
+    "versionHistory": "バージョン履歴"
   },
   "activity": {
     "dismiss": "閉じる",
@@ -20,7 +26,30 @@
     "timeLeft": "残り約 {{time}}",
     "title": "アクティビティ",
     "waitingForConnection": "接続を待っています…",
-    "retry": "再試行"
+    "retry": "再試行",
+    "completed": "完了",
+    "processingParallel": "処理中（{{count}} ステージ）",
+    "stopped": "停止済み",
+    "telemetry": {
+      "avgPerPage": "{{time}}/ページ",
+      "batchState": {
+        "done": "完了",
+        "running": "実行中",
+        "split": "分割"
+      },
+      "batches": "バッチ",
+      "cached": "キャッシュ {{count}}",
+      "details": "詳細",
+      "elapsed": "経過 {{time}}",
+      "eta": "残り約 {{time}}",
+      "etaCalculating": "残り時間を計算中…",
+      "noBatches": "バッチはまだありません。",
+      "pages": "ページ",
+      "queueWait": "待機 {{time}}",
+      "stages": "ステージ",
+      "tokensShort": "入力 {{in}} / 出力 {{out}}",
+      "vram": "ピーク VRAM"
+    }
   },
   "agent": {
     "cancel": "キャンセル",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} が失敗しました",
     "used": "{{tool}} を使用しました",
     "using": "{{tool}} を使用中",
-    "working": "作業中…"
+    "working": "作業中…",
+    "allProviders": "すべてのプロバイダー…",
+    "connect": "接続",
+    "connectProviders": "プロバイダーを接続",
+    "connectTitle": "プロバイダーを接続"
   },
   "canvas": {
     "empty": "ページを選択して開始します。",
@@ -65,7 +98,8 @@
     "clearSearch": "検索をクリア",
     "copied": "コピーしました",
     "copy": "コピー",
-    "loading": "読み込み中…"
+    "loading": "読み込み中…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "操作を完了できませんでした",
@@ -213,7 +247,10 @@
     "untranslatedCount": "未翻訳 {{count}} ページ",
     "untranslatedPages": "未翻訳ページ",
     "untranslatedCount_one": "未翻訳 {{count}} ページ",
-    "untranslatedCount_other": "未翻訳 {{count}} ページ"
+    "untranslatedCount_other": "未翻訳 {{count}} ページ",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "下揃え",
@@ -344,7 +381,17 @@
     "zoomIn": "ズームイン",
     "zoomOut": "ズームアウト",
     "fitWidth": "幅に合わせる",
-    "newWindow": "新しいウィンドウ"
+    "newWindow": "新しいウィンドウ",
+    "versionHistory": "バージョン履歴",
+    "continuousPageScroll": "連続スクロールでページ移動",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "ベース URL",
@@ -357,7 +404,31 @@
     "noResults": "この検索に一致するモデルはありません。",
     "search": "モデルを検索",
     "title": "モデルを選択",
-    "useModel": "{{provider}}の{{model}}を使用"
+    "useModel": "{{provider}}の{{model}}を使用",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "{{page}}の操作",
@@ -387,7 +458,28 @@
     "selectAll": "すべてのページを選択",
     "selectFailed": "失敗したページを選択 ({{count}})",
     "selectMenu": "ページ選択メニュー",
-    "selectUntranslated": "未翻訳ページを選択 ({{count}})"
+    "selectUntranslated": "未翻訳ページを選択 ({{count}})",
+    "clearFilter": "フィルターをクリア",
+    "filter": {
+      "all": "すべて",
+      "failed": "失敗",
+      "noText": "テキストなし",
+      "partial": "一部翻訳済み",
+      "translated": "翻訳済み",
+      "untranslated": "未翻訳"
+    },
+    "filterAndSort": "フィルターと並べ替え",
+    "filterByStatus": "ステータス",
+    "filterPages": "ページを絞り込み…",
+    "noMatchingPages": "条件に一致するページがありません。",
+    "resetFilters": "リセット",
+    "sort": {
+      "fewestTexts": "テキストが少ない順",
+      "mostTexts": "テキストが多い順",
+      "order": "ページ順",
+      "untranslated": "未翻訳を優先"
+    },
+    "sortBy": "並べ替え"
   },
   "outputPicker": {
     "noResults": "この検索に一致する言語はありません。",
@@ -425,7 +517,8 @@
     "rtl": "右から左",
     "jumpToPage": "ページへ移動",
     "singlePage": "単ページ",
-    "spread": "見開き"
+    "spread": "見開き",
+    "continuous": "連続スクロール"
   },
   "reasoning": {
     "high": "高",
@@ -471,7 +564,17 @@
       "spacing": "間隔",
       "spacingDescription": "ページの左上からの線の位置です。",
       "subdivisions": "分割数",
-      "title": "キャンバス"
+      "title": "キャンバス",
+      "navigation": "ナビゲーション",
+      "navigationDescription": "編集モード時のスクロールと表示倍率のオプション設定。",
+      "editFitWidth": "デフォルトで幅に合わせる",
+      "editFitWidthDescription": "編集モードでページを開いたり切り替えたときにキャンバス幅に合わせます。",
+      "editScrollPages": "連続スクロールでページ移動",
+      "editScrollPagesDescription": "ページの上端または下端を超えてスクロールすると前後のページへ移動します。",
+      "reader": "リーダー",
+      "readerDescription": "閲覧モードのデフォルトレイアウトと表示サイズ。",
+      "readerLayout": "レイアウト",
+      "readerFit": "表示サイズ"
     },
     "gallery": {
       "accounts": "アカウント",
@@ -560,7 +663,8 @@
         },
         "batchPages": "1リクエストのページ数",
         "batching": "バッチ処理",
-        "batchingDescription": "複数ページをまとめて1回の翻訳リクエストで送信します。各ページは個別の元に戻す履歴として記録されます。"
+        "batchingDescription": "複数ページをまとめて1回の翻訳リクエストで送信します。各ページは個別の元に戻す履歴として記録されます。",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "{{provider}}からサインアウト",
       "signingIn": "サインインを待機中…",
       "subscription": "サブスクリプション",
-      "title": "プロバイダー"
+      "title": "プロバイダー",
+      "location": "ロケーション",
+      "optional": "任意",
+      "projectId": "プロジェクト ID",
+      "vertexCredentialPlaceholder": "API キー、サービスアカウント、または OAuth / ADC JSON",
+      "vertexHint": "Google サインイン（OAuth クライアント JSON または gcloud ADC）、Gemini・Claude・DeepSeek 用のサービスアカウント JSON、または Gemini 用の Express Mode API キーを使用できます。",
+      "googleCredentialPlaceholder": "API キーまたは Google OAuth / ADC JSON",
+      "googleHint": "Gemini API キー、Google OAuth クライアント / ADC JSON の読み込み、または Google サインインを利用できます。",
+      "loadGoogleJson": "Google JSON を読み込む（サービスアカウント / ADC / OAuth クライアント）",
+      "signInWithGoogle": "Google でサインイン"
     },
     "tabs": {
       "appearance": "外観",
@@ -592,7 +705,8 @@
       "keyboard": "キーボード",
       "pipeline": "パイプライン",
       "providers": "プロバイダー",
-      "typesetting": "レンダラー"
+      "typesetting": "レンダラー",
+      "translation": "Translation"
     },
     "title": "設定",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "書体",
       "stylesDescription": "訳文は原文の書体を引き継ぎます。既定のままの書体は、同じ用字系のアンチックのフォントを使います。",
       "title": "レンダラー"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "新しいウィンドウで開く",
     "renameAction": "名前を変更",
     "renameTitle": "プロジェクト名を変更",
-    "revealAction": "ファイルマネージャーで表示"
+    "revealAction": "ファイルマネージャーで表示",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "ローカル AI ランタイムを読み込み、ワークスペースを準備しています。初回起動には少し時間がかかる場合があります。",
@@ -750,12 +932,119 @@
     },
     "noNotes": "リリースノートはありません。",
     "retry": "再試行",
-    "update": "更新"
+    "update": "更新",
+    "checkError": {
+      "description": "アップデートを確認できませんでした",
+      "title": "アップデート確認に失敗しました"
+    },
+    "checking": {
+      "description": "フォークと上流のリリースおよび最新コミットを確認しています…",
+      "title": "アップデートを確認中…"
+    },
+    "compare": "比較",
+    "confirm": {
+      "action": "インストール",
+      "description": "{{repo}} の {{name}} で現在のビルドを置き換えます。",
+      "downgrade": "現在の {{current}} に異なるまたは古いバージョン（{{version}}）をインストールしようとしています。",
+      "title": "{{version}} をインストールしますか？",
+      "upstreamWarning": "このリリースは上流（koharu-rs/koharu）のものであり、better-koharu フォークビルドを置き換えます。"
+    },
+    "devNotice": "自動置き換えはパッケージ版のみ対応しています。アプリ内でインストーラーをダウンロードするか、ローカルリポジトリを同期できます。",
+    "installing": "アップデートをインストール中…",
+    "noReleases": "公開されたリリースはありません",
+    "openRelease": "リリースを開く",
+    "repo": {
+      "fork": "フォーク",
+      "upstream": "上流"
+    },
+    "status": {
+      "ahead": "{{count}} 件先行",
+      "ahead_one": "{{count}} 件先行",
+      "ahead_other": "{{count}} 件先行",
+      "behind": "{{count}} 件の新しいコミット",
+      "behind_one": "{{count}} 件の新しいコミット",
+      "behind_other": "{{count}} 件の新しいコミット",
+      "diverged": "分岐（{{behind}} 件遅れ / {{ahead}} 件先行）",
+      "unknown": "ローカルビルド",
+      "upToDate": "最新"
+    },
+    "versionHistory": "バージョン履歴",
+    "downloadInApp": "アプリ内でダウンロード",
+    "downloaded": {
+      "title": "インストーラーをダウンロードしました",
+      "description": "Koharu {{version}} のダウンロードと検証が完了しました。"
+    },
+    "fullChangelog": "完全な変更履歴",
+    "localSync": {
+      "action": "ローカルリポジトリを同期",
+      "syncingTitle": "ローカルリポジトリを同期中…",
+      "syncingDescription": "ローカルチェックアウトで {{repo}} を取得・更新しています…",
+      "doneTitle": "ローカルリポジトリを同期しました",
+      "rebuildHint": "新しく取得したコミットを実行するにはアプリを再ビルドしてください。"
+    }
   },
   "window": {
     "close": "閉じる",
     "maximize": "最大化",
     "minimize": "最小化",
     "restore": "元のサイズに戻す"
+  },
+  "versionHistory": {
+    "commits": "コミット",
+    "current": "現在",
+    "currentBuild": "現在のビルド",
+    "description": "フォークと上流のリリース、リリースノート、最近のコミットを確認します。",
+    "download": "ダウンロード",
+    "emptyCommits": "コミットを読み込めませんでした。",
+    "emptyReleases": "このリポジトリにはまだリリースがありません。",
+    "install": "インストール",
+    "installedBase": "ベース",
+    "latest": "最新",
+    "openOnGitHub": "GitHub",
+    "prerelease": "プレリリース",
+    "refresh": "更新",
+    "reinstall": "再インストール",
+    "releaseNotes": "リリースノート",
+    "releases": "リリース",
+    "title": "バージョン履歴",
+    "viewCommits": "コミットを見る",
+    "backToHistory": "戻る",
+    "changelog": "変更履歴",
+    "changelogUnavailable": "変更履歴の詳細を読み込めませんでした。",
+    "commitsCount": "{{count}} 件のコミット",
+    "diffTruncated": "差分が長いため一部を省略して表示しています。",
+    "diffUnavailable": "このファイルのテキスト差分は表示できません。",
+    "files": "ファイル",
+    "filesChanged": "{{count}} 個のファイルを変更",
+    "loadMore": "さらに読み込む",
+    "loadingChangelog": "完全な変更履歴を読み込み中…",
+    "noFileChanges": "この範囲にファイル変更はありません。",
+    "viewDiff": "差分"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

@@ -3,7 +3,13 @@
     "author": "Author",
     "description": "Manga translation tools",
     "unavailable": "Unavailable",
-    "version": "Version"
+    "version": "Version",
+    "branch": "Branch",
+    "checkForUpdates": "Check for Updates",
+    "commit": "Commit",
+    "dirty": "modified",
+    "upstreamBase": "Upstream base",
+    "versionHistory": "Version History"
   },
   "activity": {
     "dismiss": "Dismiss",
@@ -20,7 +26,30 @@
     "timeLeft": "about {{time}} left",
     "title": "Activity",
     "waitingForConnection": "Waiting for the connection…",
-    "retry": "Retry"
+    "retry": "Retry",
+    "completed": "Completed",
+    "processingParallel": "Processing ({{count}} stages)",
+    "stopped": "Stopped",
+    "telemetry": {
+      "avgPerPage": "{{time}}/page",
+      "batchState": {
+        "done": "Done",
+        "running": "Running",
+        "split": "Split"
+      },
+      "batches": "Batches",
+      "cached": "{{count}} cached",
+      "details": "Details",
+      "elapsed": "Elapsed {{time}}",
+      "eta": "ETA {{time}}",
+      "etaCalculating": "Calculating ETA…",
+      "noBatches": "No batches yet.",
+      "pages": "Pages",
+      "queueWait": "Queued {{time}}",
+      "stages": "Stages",
+      "tokensShort": "{{in}} in / {{out}} out",
+      "vram": "Peak VRAM"
+    }
   },
   "agent": {
     "cancel": "Cancel",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} failed",
     "used": "Used {{tool}}",
     "using": "Using {{tool}}",
-    "working": "Working..."
+    "working": "Working...",
+    "allProviders": "All providers…",
+    "connect": "Connect",
+    "connectProviders": "Connect providers",
+    "connectTitle": "Connect a provider"
   },
   "canvas": {
     "empty": "Select a page to begin.",
@@ -65,7 +98,8 @@
     "clearSearch": "Clear search",
     "copied": "Copied",
     "copy": "Copy",
-    "loading": "Loading…"
+    "loading": "Loading…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "Could not complete that action",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} untranslated pages",
     "untranslatedCount_one": "{{count}} untranslated page",
     "untranslatedCount_other": "{{count}} untranslated pages",
-    "untranslatedPages": "Untranslated pages"
+    "untranslatedPages": "Untranslated pages",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "Align bottom",
@@ -344,7 +381,17 @@
     "zoomIn": "Zoom In",
     "zoomOut": "Zoom Out",
     "fitWidth": "Fit Width",
-    "newWindow": "New Window"
+    "newWindow": "New Window",
+    "versionHistory": "Version History",
+    "continuousPageScroll": "Continuous Page Scroll",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "Base URL",
@@ -357,7 +404,31 @@
     "noResults": "No models match this search.",
     "search": "Search models",
     "title": "Choose a model",
-    "useModel": "Use {{model}} from {{provider}}"
+    "useModel": "Use {{model}} from {{provider}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "Actions for {{page}}",
@@ -387,7 +458,28 @@
     "selectAll": "Select all pages",
     "selectFailed": "Select failed ({{count}})",
     "selectMenu": "Page selection actions",
-    "selectUntranslated": "Select untranslated ({{count}})"
+    "selectUntranslated": "Select untranslated ({{count}})",
+    "clearFilter": "Clear filter",
+    "filter": {
+      "all": "All",
+      "failed": "Failed",
+      "noText": "No text",
+      "partial": "Partial",
+      "translated": "Translated",
+      "untranslated": "Untranslated"
+    },
+    "filterAndSort": "Filter and sort",
+    "filterByStatus": "Status",
+    "filterPages": "Filter pages…",
+    "noMatchingPages": "No pages match these filters.",
+    "resetFilters": "Reset",
+    "sort": {
+      "fewestTexts": "Fewest text blocks",
+      "mostTexts": "Most text blocks",
+      "order": "Page order",
+      "untranslated": "Untranslated first"
+    },
+    "sortBy": "Sort by"
   },
   "outputPicker": {
     "noResults": "No languages match this search.",
@@ -425,7 +517,8 @@
     "rtl": "Right to left",
     "jumpToPage": "Jump to page",
     "singlePage": "Single page",
-    "spread": "Two-page spread"
+    "spread": "Two-page spread",
+    "continuous": "Continuous scroll"
   },
   "reasoning": {
     "high": "High",
@@ -471,7 +564,17 @@
       "spacing": "Spacing",
       "spacingDescription": "Where its lines fall, from the page's top-left corner.",
       "subdivisions": "Subdivisions",
-      "title": "Canvas"
+      "title": "Canvas",
+      "navigation": "Navigation",
+      "navigationDescription": "Optional scrolling and fitting defaults while editing.",
+      "editFitWidth": "Default to Fit Width",
+      "editFitWidthDescription": "Open and switch pages fitted to the canvas width in Edit mode.",
+      "editScrollPages": "Continuous page scroll",
+      "editScrollPagesDescription": "Scroll past the top or bottom edge of a page to move to the previous or next page.",
+      "reader": "Reader",
+      "readerDescription": "Default layout and scaling in Read mode.",
+      "readerLayout": "Layout",
+      "readerFit": "Fit"
     },
     "gallery": {
       "accounts": "Accounts",
@@ -560,7 +663,8 @@
         },
         "batchPages": "Pages per request",
         "batching": "Batching",
-        "batchingDescription": "Group multiple pages into one translation request. Each page still commits as its own undo step."
+        "batchingDescription": "Group multiple pages into one translation request. Each page still commits as its own undo step.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "Sign out of {{provider}}",
       "signingIn": "Waiting for sign-in…",
       "subscription": "Subscription",
-      "title": "Providers"
+      "title": "Providers",
+      "location": "Location",
+      "optional": "Optional",
+      "projectId": "Project ID",
+      "vertexCredentialPlaceholder": "API key, service account, or OAuth / ADC JSON",
+      "vertexHint": "Sign in with Google (OAuth client JSON or gcloud ADC), use a service account JSON for Gemini, Claude, and DeepSeek, or an Express Mode API key for Gemini.",
+      "googleCredentialPlaceholder": "API key or Google OAuth / ADC JSON",
+      "googleHint": "Use a Gemini API key, load a Google OAuth client or ADC JSON, or sign in with Google.",
+      "loadGoogleJson": "Load Google JSON (service account, ADC, or OAuth client)",
+      "signInWithGoogle": "Sign in with Google"
     },
     "tabs": {
       "appearance": "Appearance",
@@ -592,7 +705,8 @@
       "keyboard": "Keyboard",
       "pipeline": "Pipeline",
       "providers": "Providers",
-      "typesetting": "Renderer"
+      "typesetting": "Renderer",
+      "translation": "Translation"
     },
     "title": "Settings",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "Styles",
       "stylesDescription": "A translation takes the style of its source's typeface. A style left at Default takes Antique's font in the same script.",
       "title": "Renderer"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "Open in New Window",
     "renameAction": "Rename",
     "renameTitle": "Rename project",
-    "revealAction": "Reveal in file manager"
+    "revealAction": "Reveal in file manager",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "Loading local AI runtimes and preparing the workspace. First launch can take a moment.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "No release notes provided.",
     "retry": "Retry",
-    "update": "Update"
+    "update": "Update",
+    "checkError": {
+      "description": "Could not check for updates",
+      "title": "Update check failed"
+    },
+    "checking": {
+      "description": "Checking releases and latest commits on fork and upstream…",
+      "title": "Checking for updates…"
+    },
+    "compare": "Compare",
+    "confirm": {
+      "action": "Install",
+      "description": "This will replace the current build with {{name}} from {{repo}}.",
+      "downgrade": "You are about to install an older or different release ({{version}}) over {{current}}.",
+      "title": "Install {{version}}?",
+      "upstreamWarning": "This release is from upstream (koharu-rs/koharu) and will replace your better-koharu fork build."
+    },
+    "devNotice": "Auto-replacement requires a packaged build. You can still download the installer or sync your local repository right inside the app.",
+    "installing": "Installing update…",
+    "noReleases": "No releases published",
+    "openRelease": "Open release",
+    "repo": {
+      "fork": "Fork",
+      "upstream": "Upstream"
+    },
+    "status": {
+      "ahead": "Ahead by {{count}}",
+      "ahead_one": "Ahead by {{count}}",
+      "ahead_other": "Ahead by {{count}}",
+      "behind": "{{count}} new commit",
+      "behind_one": "{{count}} new commit",
+      "behind_other": "{{count}} new commits",
+      "diverged": "Diverged ({{behind}} behind, {{ahead}} ahead)",
+      "unknown": "Local build",
+      "upToDate": "Up to date"
+    },
+    "versionHistory": "Version History",
+    "downloadInApp": "Download in app",
+    "downloaded": {
+      "title": "Installer downloaded",
+      "description": "Koharu {{version}} was downloaded and verified."
+    },
+    "fullChangelog": "Full changelog",
+    "localSync": {
+      "action": "Sync local repo",
+      "syncingTitle": "Syncing local repository…",
+      "syncingDescription": "Fetching and updating {{repo}} in your local checkout…",
+      "doneTitle": "Local repository synced",
+      "rebuildHint": "Rebuild the app to run the newly fetched commits."
+    }
   },
   "window": {
     "close": "Close",
     "maximize": "Maximize",
     "minimize": "Minimize",
     "restore": "Restore"
+  },
+  "versionHistory": {
+    "commits": "Commits",
+    "current": "Current",
+    "currentBuild": "Current build",
+    "description": "Inspect releases, release notes, and recent commits from both the fork and upstream.",
+    "download": "Download",
+    "emptyCommits": "No commits could be loaded.",
+    "emptyReleases": "No releases have been published in this repository yet.",
+    "install": "Install",
+    "installedBase": "Base",
+    "latest": "Latest",
+    "openOnGitHub": "GitHub",
+    "prerelease": "Pre-release",
+    "refresh": "Refresh",
+    "reinstall": "Reinstall",
+    "releaseNotes": "Release notes",
+    "releases": "Releases",
+    "title": "Version History",
+    "viewCommits": "View commits",
+    "backToHistory": "Back",
+    "changelog": "Changelog",
+    "changelogUnavailable": "Could not load changelog details.",
+    "commitsCount": "{{count}} commits",
+    "diffTruncated": "Diff output truncated for display.",
+    "diffUnavailable": "No textual diff available for this file.",
+    "files": "Files",
+    "filesChanged": "{{count}} files changed",
+    "loadMore": "Load more",
+    "loadingChangelog": "Loading full changelog…",
+    "noFileChanges": "No file changes in this range.",
+    "viewDiff": "Diff"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

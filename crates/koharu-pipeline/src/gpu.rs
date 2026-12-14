@@ -18,11 +18,20 @@ use std::{
 use bytesize::ByteSize;
 use koharu_runtime::Device;
 use koharu_torch::Cuda;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Result, Stage, scheduler::Priority};
+
+/// Summary of a model currently resident on the pipeline GPU thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, specta::Type)]
+pub struct LoadedModel {
+    pub stage: Stage,
+    pub name: String,
+    pub device: String,
+}
 
 /// Work for the GPU thread.
 pub(crate) type Work = Box<dyn FnOnce(&mut Models) + Send>;
@@ -41,7 +50,7 @@ pub(crate) enum Turn {
 pub(crate) struct Gpu(mpsc::Sender<(Turn, Work)>);
 
 impl Gpu {
-    pub(crate) fn spawn(runtime: Handle) -> Self {
+    pub(crate) fn spawn(runtime: Handle, mirror: Arc<RwLock<Vec<LoadedModel>>>) -> Self {
         let (sender, receiver) = mpsc::channel::<(Turn, Work)>();
         let shutdown = CancellationToken::new();
         let loading = Arc::new(Mutex::new(()));
@@ -62,6 +71,7 @@ impl Gpu {
                     loading,
                     loaded: HashMap::new(),
                     device: None,
+                    mirror,
                 };
                 let mut queue = BinaryHeap::new();
                 let mut sent = 0;
@@ -162,15 +172,37 @@ pub(crate) struct Models {
     loaded: HashMap<Key, Box<dyn Any + Send>>,
     /// The runtime's device, once a model has loaded on it.
     device: Option<&'static Device>,
+    /// Snapshot mirrored for system resource telemetry without blocking the GPU thread.
+    mirror: Arc<RwLock<Vec<LoadedModel>>>,
 }
 
 impl Models {
+    fn sync_mirror(&self) {
+        let device = self
+            .device
+            .map(|dev| dev.description.clone())
+            .unwrap_or_else(|| "CPU".to_owned());
+        let mut list: Vec<LoadedModel> = self
+            .loaded
+            .keys()
+            .map(|key| LoadedModel {
+                stage: key.stage,
+                name: key.name.clone(),
+                device: device.clone(),
+            })
+            .collect();
+        list.sort_by(|a, b| (a.stage, &a.name).cmp(&(b.stage, &b.name)));
+        *self.mirror.write() = list;
+    }
+
     /// The model `key` names, which `load` gives the first time, on the
-    /// runtime's device.
+    /// runtime's device. If loading fails while other stages' models are
+    /// resident (e.g. VRAM pressure), evicts those models, empties libtorch's
+    /// cache, and retries once.
     pub(crate) fn get<M, F>(
         &mut self,
         key: &Key,
-        load: impl FnOnce(&'static Device) -> F,
+        mut load: impl FnMut(&'static Device) -> F,
     ) -> Result<&M>
     where
         M: Send + 'static,
@@ -178,29 +210,37 @@ impl Models {
     {
         if !self.loaded.contains_key(key) {
             let _span = tracing::info_span!("load", model = %key.name).entered();
-            // This thread isn't the runtime's, so a load here would outlive
-            // its shutdown, and Tokio panics on a timer polled after, as a
-            // download waiting to retry polls one; `Shutdown` stops the load
-            // and waits for it to let `loading` go.
-            let shutdown = &self.shutdown;
-            let _loading = self.loading.lock();
-            let (model, device) = self.runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => Err(Error::Shutdown),
-                    loaded = loaded(key, load) => loaded,
+            let attempt = |models: &Models, load: &mut dyn FnMut(&'static Device) -> F| {
+                let shutdown = &models.shutdown;
+                let _loading = models.loading.lock();
+                models.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => Err(Error::Shutdown),
+                        loaded = loaded(key, |device| load(device)) => loaded,
+                    }
+                })
+            };
+            let (model, device) = match attempt(self, &mut load) {
+                Ok(ok) => ok,
+                Err(Error::Shutdown) => return Err(Error::Shutdown),
+                Err(first_err) if !self.loaded.is_empty() => {
+                    tracing::warn!(
+                        model = %key.name,
+                        "model load failed while {} other model(s) resident; evicting and retrying: {first_err}",
+                        self.loaded.len()
+                    );
+                    self.loaded.clear();
+                    self.empty_cache();
+                    self.sync_mirror();
+                    attempt(self, &mut load)?
                 }
-            })?;
+                Err(err) => return Err(err),
+            };
             self.device = Some(device);
             self.loaded.insert(key.clone(), Box::new(model));
+            self.sync_mirror();
         }
-        // libtorch reads some choices from the thread's current device, not
-        // from the tensors': `scaled_dot_product_attention` picks its kernel
-        // by it, so on a second GPU it would pick by the first, as the math
-        // fallback over a whole score matrix where the first is an integrated
-        // GPU AOTriton doesn't cover (koharu-rs/koharu#1408). Every call makes
-        // it current, as ggml, which stable-diffusion.cpp runs here on, sets
-        // it too.
         if let Some(device) = self.device
             && Cuda::device_count() > 0
         {
@@ -222,6 +262,7 @@ impl Models {
         self.loaded.retain(|key, _| wanted.contains(key));
         if self.loaded.len() < loaded {
             self.empty_cache();
+            self.sync_mirror();
         }
     }
 

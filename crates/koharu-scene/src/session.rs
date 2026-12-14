@@ -7,7 +7,11 @@ use tokio::sync::broadcast;
 
 use crate::{
     Change, Edit, Error, Hash, History, LayerId, Meta, Project, ProjectId, Rect, Result, Revision,
-    Tiles, change, edit, project::Picture, store::Store, tiles,
+    Tiles, change, edit,
+    history::{ProjectDigest, StepDiff},
+    project::Picture,
+    store::{LoadedStep, Store},
+    tiles,
 };
 
 /// A project file's extension, without the dot.
@@ -25,6 +29,7 @@ pub struct Session {
     store: Store,
     path: PathBuf,
     project: Project,
+    digest: ProjectDigest,
     revision: Revision,
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -34,6 +39,7 @@ pub struct Session {
 /// A project to go back to: the one before an edit, on the undo stack, or the
 /// one after it, on the redo stack.
 struct Step {
+    seq: i64,
     label: String,
     project: Project,
     revision: Revision,
@@ -45,7 +51,8 @@ impl Session {
     pub fn create(path: impl AsRef<Path>, meta: Meta) -> Result<Self> {
         let path = path.as_ref();
         let (store, project) = Store::create(path, meta)?;
-        Ok(Self::assemble(store, path, project))
+        let digest = ProjectDigest::of(&project);
+        Ok(Self::assemble(store, path, project, digest, Vec::new(), Vec::new()))
     }
 
     /// The project at `path`. A file from before a project held its own
@@ -53,8 +60,26 @@ impl Session {
     /// them from its first write.
     pub fn open(path: impl AsRef<Path>, meta: Meta) -> Result<Self> {
         let path = path.as_ref();
-        let (store, project) = Store::open(path, meta)?;
-        Ok(Self::assemble(store, path, project))
+        let (store, opened) = Store::open(path, meta)?;
+        let to_steps = |steps: Vec<LoadedStep>| {
+            steps
+                .into_iter()
+                .map(|step| Step {
+                    seq: step.seq,
+                    label: step.label,
+                    project: step.project,
+                    revision: Revision::new(),
+                })
+                .collect()
+        };
+        Ok(Self::assemble(
+            store,
+            path,
+            opened.project,
+            opened.digest,
+            to_steps(opened.undo),
+            to_steps(opened.redo),
+        ))
     }
 
     /// Deletes the project file at `path`, which no session may hold, with
@@ -75,14 +100,22 @@ impl Session {
         Store::duplicate(from.as_ref(), to.as_ref())
     }
 
-    fn assemble(store: Store, path: &Path, project: Project) -> Self {
+    fn assemble(
+        store: Store,
+        path: &Path,
+        project: Project,
+        digest: ProjectDigest,
+        undo: Vec<Step>,
+        redo: Vec<Step>,
+    ) -> Self {
         Self {
             store,
             path: path.to_owned(),
             project,
+            digest,
             revision: Revision::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo,
+            redo,
             changes: broadcast::channel(CHANGES).0,
         }
     }
@@ -136,19 +169,48 @@ impl Session {
         }
     }
 
+    /// Clears the in-memory and persisted undo/redo history stacks.
+    pub fn clear_history(&mut self) -> Result<()> {
+        self.store.clear_history()?;
+        self.undo.clear();
+        self.redo.clear();
+        Ok(())
+    }
+
     /// Runs `edit` as one undo step. If it fails, nothing changes.
     pub fn apply(&mut self, edit: Edit) -> Result<Change> {
         let tx = self.store.begin()?;
         let (next, created) = edit::run(&self.project, &edit, &tx)?;
         tx.write_diff(&self.project, &next)?;
+        let changed = next != self.project;
+        let persisted = if changed {
+            let diff = StepDiff::between(&self.project, &next);
+            let mut next_digest = self.digest.clone();
+            next_digest.update(&self.project, &next);
+            let current_seq = self.undo.last().map_or(0, |step| step.seq);
+            let next_seq = current_seq + 1;
+            let evict_seq = (self.undo.len() >= STEPS).then(|| self.undo[0].seq);
+            tx.push_history_step(
+                current_seq,
+                next_seq,
+                &edit.label,
+                &diff,
+                evict_seq,
+                &next_digest.hash(),
+            )?;
+            Some((next_seq, next_digest))
+        } else {
+            None
+        };
         // An edit that changes nothing still commits, so a file it added is
         // kept, but it adds no undo step.
         tx.commit()?;
         let (pages, layers) = change::changed(&self.project, &next);
-        let changed = next != self.project;
-        if changed {
+        if let Some((next_seq, next_digest)) = persisted {
             let before = std::mem::replace(&mut self.project, next);
+            self.digest = next_digest;
             self.undo.push(Step {
+                seq: next_seq,
                 label: edit.label,
                 project: before,
                 revision: std::mem::replace(&mut self.revision, Revision::new()),
@@ -306,9 +368,20 @@ impl Session {
             true => &self.undo[step].project,
             false => &self.redo[total - step].project,
         };
+        let target_seq = if step == 0 {
+            0
+        } else if step < current {
+            self.undo[step - 1].seq
+        } else {
+            self.redo[total - step].seq
+        };
+        let mut next_digest = self.digest.clone();
+        next_digest.update(&self.project, target);
         let tx = self.store.begin()?;
         tx.write_diff(&self.project, target)?;
+        tx.set_history_cursor(target_seq, &next_digest.hash())?;
         tx.commit()?;
+        self.digest = next_digest;
         let before = self.project.clone();
         while self.undo.len() > step {
             shift(
@@ -344,6 +417,7 @@ impl Session {
 fn shift(project: &mut Project, revision: &mut Revision, from: &mut Vec<Step>, to: &mut Vec<Step>) {
     let step = from.pop().expect("a step to move");
     to.push(Step {
+        seq: step.seq,
         label: step.label,
         project: std::mem::replace(project, step.project),
         revision: std::mem::replace(revision, step.revision),

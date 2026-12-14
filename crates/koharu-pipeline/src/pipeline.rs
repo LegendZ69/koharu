@@ -11,8 +11,8 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Error, Event, PipelineConfig, Request, Result, RunId,
-    event::Events,
+    Error, Event, LoadedModel, PipelineConfig, Request, ResourceSample, Result, RunId, Stage,
+    event::{Events, ResourceSampler, now_ms},
     scheduler::{Command, Plan, Run, Scheduler},
 };
 
@@ -26,6 +26,7 @@ struct Shared {
     config: Arc<RwLock<PipelineConfig>>,
     events: Events,
     commands: mpsc::UnboundedSender<Command>,
+    loaded: Arc<RwLock<Vec<LoadedModel>>>,
     next: AtomicU64,
 }
 
@@ -34,15 +35,30 @@ impl Pipeline {
     /// Tokio runtime. Models load on first use.
     #[must_use]
     pub fn new(config: PipelineConfig) -> Self {
+        Self::with_sampler(config, Arc::new(ResourceSample::default))
+    }
+
+    /// Starts the pipeline with a resource sampler called when stages, batches,
+    /// and runs finish to attach CPU/RAM/VRAM telemetry.
+    #[must_use]
+    pub fn with_sampler(config: PipelineConfig, sampler: ResourceSampler) -> Self {
         let config = Arc::new(RwLock::new(config));
-        let events = Events::new();
-        let commands = Scheduler::spawn(Arc::clone(&config), events.clone());
+        let events = Events::new(sampler);
+        let loaded = Arc::new(RwLock::new(Vec::new()));
+        let commands = Scheduler::spawn(Arc::clone(&config), events.clone(), Arc::clone(&loaded));
         Self(Arc::new(Shared {
             config,
             events,
             commands,
+            loaded,
             next: AtomicU64::new(0),
         }))
+    }
+
+    /// Snapshot of all ML models currently resident on the pipeline GPU thread.
+    #[must_use]
+    pub fn loaded_models(&self) -> Vec<LoadedModel> {
+        self.0.loaded.read().clone()
     }
 
     /// Follows a changed `[pipeline]`. A model switched away from leaves
@@ -68,9 +84,14 @@ impl Pipeline {
         let plan = Plan::new(&project, &request.target, &request.stages)?;
         let id = RunId(self.0.next.fetch_add(1, Ordering::Relaxed));
         // Told before the scheduler can tell anything of the run.
+        let pages = plan.page_ids();
+        let stages: Vec<Stage> = request.stages.iter().copied().collect();
         self.0.events.send(Event::Queued {
             run: id,
-            steps: plan.pages() * request.stages.len(),
+            steps: pages.len() * stages.len(),
+            pages,
+            stages,
+            started_at_ms: now_ms(),
         });
         let run = Run::new(id, session, project.id(), config, plan, &request.stages);
         self.send(Command::Run(run));
@@ -167,16 +188,19 @@ mod tests {
             config: None,
         };
         let run = pipeline.run(session, request).expect("the run starts");
-        let ended = Event::Ended {
-            run,
-            outcome: Outcome::Done,
-        };
         for _ in 0..2 {
             let history = pipeline
                 .history(run, Duration::from_secs(5))
                 .await
                 .expect("a history");
-            assert_eq!(history.last(), Some(&ended));
+            assert!(matches!(
+                history.last(),
+                Some(Event::Ended {
+                    run: ended_run,
+                    outcome: Outcome::Done,
+                    ..
+                }) if *ended_run == run
+            ));
         }
     }
 
@@ -217,15 +241,17 @@ mod tests {
             history_a.last(),
             Some(Event::Ended {
                 run,
-                outcome: Outcome::Stopped | Outcome::Done
+                outcome: Outcome::Stopped | Outcome::Done,
+                ..
             }) if *run == run_a
         ));
-        assert_eq!(
+        assert!(matches!(
             history_b.last(),
-            Some(&Event::Ended {
-                run: run_b,
+            Some(Event::Ended {
+                run,
                 outcome: Outcome::Done,
-            })
-        );
+                ..
+            }) if *run == run_b
+        ));
     }
 }

@@ -12,10 +12,13 @@ import type {
   PageId,
   PageSummary,
   PipelineEvent,
+  ResourceSample,
   RunId,
   Size,
   Stage,
   Stamp,
+  SystemResources,
+  TokenUsage,
   Tool,
   Transfer,
   Typed,
@@ -53,8 +56,19 @@ export interface Camera {
 
 /** The right pane's tabs. */
 export type Panel = 'layers' | 'story' | 'agent'
+export type SettingsTab =
+  | 'appearance'
+  | 'canvas'
+  | 'keyboard'
+  | 'pipeline'
+  | 'providers'
+  | 'translation'
+  | 'typesetting'
+  | 'gallery'
 export type PipelineScope = 'selected-pages' | 'untranslated-pages' | 'project'
 export type ExportImageChoice = 'png' | 'jpeg' | 'webp'
+export type ReaderLayout = 'continuous' | 'single' | 'spread'
+export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
 /** Pages still needing work for `stages`: includes undetected (`texts === 0`)
@@ -73,6 +87,59 @@ export function untranslatedPageIds(
     .map((page) => page.id)
 }
 
+export interface StepTelemetry {
+  state: 'running' | 'done' | 'failed'
+  startedAt: number
+  endedAt: number | null
+  elapsedMs: number
+  queueWaitMs: number
+  inferenceMs: number
+  batchId: number | null
+  tokens: TokenUsage | null
+  resources: ResourceSample | null
+  error: string | null
+}
+
+export interface BatchTelemetry {
+  batchId: number
+  stage: Stage
+  pages: PageId[]
+  model: string
+  state: 'running' | 'done' | 'split'
+  startedAt: number
+  endedAt: number | null
+  elapsedMs: number
+  queueWaitMs: number
+  tokens: TokenUsage | null
+  resources: ResourceSample | null
+}
+
+export interface StageTelemetry {
+  total: number
+  completed: number
+  failed: number
+  active: number
+  elapsedMs: number
+  queueWaitMs: number
+  inferenceMs: number
+  ewmaMs: number | null
+  peakRamBytes: number | null
+  peakVramBytes: number | null
+  avgCpuPercent: number | null
+  cpuSum: number
+  cpuSamples: number
+  tokens: TokenUsage
+}
+
+export interface PageTelemetry {
+  page: PageId
+  elapsedMs: number
+  peakRamBytes: number | null
+  peakVramBytes: number | null
+  tokens: TokenUsage
+  stages: Partial<Record<Stage, StepTelemetry>>
+}
+
 /** A pipeline run as the activity center shows it, from the pipeline's events. */
 export interface Job {
   id: RunId
@@ -88,12 +155,27 @@ export interface Job {
   failed: PageId[]
   /** Stages that failed on at least one page, in pipeline order. */
   failedStages: Stage[]
+  startedAt: number
+  endedAt: number | null
+  elapsedMs: number | null
+  pages: PageId[]
+  stages: Stage[]
+  /** Currently executing page-stage pairs, keyed by `${page}:${stage}`. */
+  active: Record<string, { page: PageId; stage: Stage; batchId: number | null; startedAt: number }>
+  stageStats: Partial<Record<Stage, StageTelemetry>>
+  batches: BatchTelemetry[]
+  pageStats: Record<string, PageTelemetry>
+  peakRamBytes: number | null
+  peakVramBytes: number | null
+  avgCpuPercent: number | null
+  tokens: TokenUsage
 }
 
 interface KoharuStore {
   initialized: boolean
   jobs: Record<string, Job>
   downloads: Record<string, Transfer>
+  resources: SystemResources | null
   /** None while the canvas element is new, until the native canvas places the page in it. */
   camera: Camera | null
   /** Where the canvas's selection lies on the page as it's laid out, a point text's lines
@@ -123,6 +205,7 @@ interface KoharuStore {
   processingScope: PipelineScope
   processingStages: Stage[]
   settingsOpen: boolean
+  settingsTab: SettingsTab
   /** Whether the canvas shows the page's scan alone. */
   original: boolean
   /** Whether the canvas shows its rulers, as Photoshop's View → Rulers. */
@@ -140,8 +223,14 @@ interface KoharuStore {
   galleryOpen: boolean
   /** Whether the main window reads the open project, not edits it. */
   reading: boolean
-  /** Whether the reader pairs two pages side by side on wide windows. */
-  readerSpread: boolean
+  /** How pages are laid out in Read mode (continuous vertical scroll by default). */
+  readerLayout: ReaderLayout
+  /** How pages fit the viewport in Read mode (fit width by default). */
+  readerFit: ReaderFit
+  /** Whether Edit mode opens and switches pages fitted to canvas width by default. */
+  editFitWidth: boolean
+  /** Whether scrolling past a page's top or bottom edge advances pages in Edit mode. */
+  editScrollPages: boolean
   /** Last image format chosen in the CBZ export dialog. */
   exportCbzFormat: ExportImageChoice
   /** Last JPEG/WebP quality chosen in the export dialog. */
@@ -153,7 +242,8 @@ interface KoharuStore {
   setStoryHover: (layer: LayerId | null) => void
   setProcessingScope: (scope: PipelineScope) => void
   setProcessingStages: (stages: Stage[]) => void
-  setSettingsOpen: (open: boolean) => void
+  setSettingsOpen: (open: boolean, tab?: SettingsTab) => void
+  setSettingsTab: (tab: SettingsTab) => void
   setOriginal: (original: boolean) => void
   setRulers: (rulers: boolean) => void
   setGrid: (grid: Partial<Grid>) => void
@@ -163,7 +253,10 @@ interface KoharuStore {
   setHistoryOpen: (open: boolean) => void
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
-  setReaderSpread: (spread: boolean) => void
+  setReaderLayout: (layout: ReaderLayout) => void
+  setReaderFit: (fit: ReaderFit) => void
+  setEditFitWidth: (fitWidth: boolean) => void
+  setEditScrollPages: (scrollPages: boolean) => void
   setExportCbzFormat: (format: ExportImageChoice) => void
   setExportQuality: (quality: number) => void
   selectLayers: (layers: LayerId[]) => void
@@ -181,6 +274,7 @@ export const useKoharuStore = create<KoharuStore>()(
       initialized: false,
       jobs: {},
       downloads: {},
+      resources: null,
       camera: null,
       selectionBounds: null,
       fitScale: null,
@@ -200,6 +294,7 @@ export const useKoharuStore = create<KoharuStore>()(
       processingScope: 'project',
       processingStages: [...pipelineStages],
       settingsOpen: false,
+      settingsTab: 'appearance',
       original: false,
       rulers: false,
       grid: { shown: false, snap: true, every: 100, subdivisions: 4 },
@@ -209,7 +304,10 @@ export const useKoharuStore = create<KoharuStore>()(
       historyOpen: false,
       galleryOpen: false,
       reading: false,
-      readerSpread: true,
+      readerLayout: 'continuous',
+      readerFit: 'width',
+      editFitWidth: false,
+      editScrollPages: false,
       exportCbzFormat: 'png',
       exportQuality: 90,
       loading: null,
@@ -218,7 +316,12 @@ export const useKoharuStore = create<KoharuStore>()(
       setStoryHover: (storyHover) => set({ storyHover }),
       setProcessingScope: (processingScope) => set({ processingScope }),
       setProcessingStages: (processingStages) => set({ processingStages }),
-      setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+      setSettingsOpen: (settingsOpen, tab) =>
+        set((state) => ({
+          settingsOpen,
+          settingsTab: tab ?? (settingsOpen ? state.settingsTab : 'appearance'),
+        })),
+      setSettingsTab: (settingsTab) => set({ settingsTab }),
       setOriginal: (original) => set({ original }),
       setRulers: (rulers) => set({ rulers }),
       setGrid: (grid) => set((state) => ({ grid: { ...state.grid, ...grid } })),
@@ -228,7 +331,10 @@ export const useKoharuStore = create<KoharuStore>()(
       setHistoryOpen: (historyOpen) => set({ historyOpen }),
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
-      setReaderSpread: (readerSpread) => set({ readerSpread }),
+      setReaderLayout: (readerLayout) => set({ readerLayout }),
+      setReaderFit: (readerFit) => set({ readerFit }),
+      setEditFitWidth: (editFitWidth) => set({ editFitWidth }),
+      setEditScrollPages: (editScrollPages) => set({ editScrollPages }),
       setExportCbzFormat: (exportCbzFormat) => set({ exportCbzFormat }),
       setExportQuality: (exportQuality) => set({ exportQuality }),
       selectLayers: (selectedLayers) => set({ selectedLayers: [...new Set(selectedLayers)] }),
@@ -267,7 +373,10 @@ export const useKoharuStore = create<KoharuStore>()(
         processingScope,
         processingStages,
         galleryOpen,
-        readerSpread,
+        readerLayout,
+        readerFit,
+        editFitWidth,
+        editScrollPages,
         exportCbzFormat,
         exportQuality,
       }) => ({
@@ -283,7 +392,10 @@ export const useKoharuStore = create<KoharuStore>()(
         processingScope,
         processingStages,
         galleryOpen,
-        readerSpread,
+        readerLayout,
+        readerFit,
+        editFitWidth,
+        editScrollPages,
         exportCbzFormat,
         exportQuality,
       }),
@@ -318,7 +430,56 @@ function failed(
   return { ...job, error: reason, failed: pages, failedStages: stages }
 }
 
+function emptyTokens(): TokenUsage {
+  return { input: 0, output: 0, cached: 0 }
+}
+
+function addTokens(a: TokenUsage, b: TokenUsage | null | undefined): TokenUsage {
+  if (!b) return a
+  return {
+    input: a.input + (b.input ?? 0),
+    output: a.output + (b.output ?? 0),
+    cached: a.cached + (b.cached ?? 0),
+  }
+}
+
+function maxOpt(a: number | null, b: number | null | undefined): number | null {
+  if (b == null) return a
+  return a == null ? b : Math.max(a, b)
+}
+
+function emptyStageTelemetry(total: number): StageTelemetry {
+  return {
+    total,
+    completed: 0,
+    failed: 0,
+    active: 0,
+    elapsedMs: 0,
+    queueWaitMs: 0,
+    inferenceMs: 0,
+    ewmaMs: null,
+    peakRamBytes: null,
+    peakVramBytes: null,
+    avgCpuPercent: null,
+    cpuSum: 0,
+    cpuSamples: 0,
+    tokens: emptyTokens(),
+  }
+}
+
+function emptyPageTelemetry(page: PageId): PageTelemetry {
+  return {
+    page,
+    elapsedMs: 0,
+    peakRamBytes: null,
+    peakVramBytes: null,
+    tokens: emptyTokens(),
+    stages: {},
+  }
+}
+
 function fold(job: Job | undefined, event: PipelineEvent): Job {
+  const now = Date.now()
   const current: Job = job ?? {
     id: event.run,
     state: 'running',
@@ -329,22 +490,342 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     error: null,
     failed: [],
     failedStages: [],
+    startedAt: now,
+    endedAt: null,
+    elapsedMs: null,
+    pages: [],
+    stages: [],
+    active: {},
+    stageStats: {},
+    batches: [],
+    pageStats: {},
+    peakRamBytes: null,
+    peakVramBytes: null,
+    avgCpuPercent: null,
+    tokens: emptyTokens(),
   }
   switch (event.kind) {
-    case 'queued':
-      return { ...current, total: event.steps }
-    case 'started':
-      return { ...current, stage: event.stage, page: event.page }
-    case 'finished':
-      return { ...current, completed: current.completed + 1 }
-    case 'failed':
-      return { ...failed(current, event), completed: current.completed + 1 }
+    case 'queued': {
+      const pages = event.pages ?? []
+      const stages = event.stages ?? []
+      const stageStats: Partial<Record<Stage, StageTelemetry>> = {}
+      for (const stage of stages) {
+        stageStats[stage] = emptyStageTelemetry(pages.length)
+      }
+      const pageStats: Record<string, PageTelemetry> = {}
+      for (const page of pages) {
+        pageStats[page] = emptyPageTelemetry(page)
+      }
+      return {
+        ...current,
+        total: event.steps,
+        pages,
+        stages,
+        startedAt: event.started_at_ms || now,
+        stageStats,
+        pageStats,
+      }
+    }
+    case 'batch_started': {
+      const batch: BatchTelemetry = {
+        batchId: event.batch_id,
+        stage: event.stage,
+        pages: event.pages,
+        model: event.model,
+        state: 'running',
+        startedAt: event.started_at_ms || now,
+        endedAt: null,
+        elapsedMs: 0,
+        queueWaitMs: 0,
+        tokens: null,
+        resources: null,
+      }
+      return {
+        ...current,
+        batches: [...current.batches.filter((b) => b.batchId !== event.batch_id), batch],
+      }
+    }
+    case 'batch_finished': {
+      const idx = current.batches.findIndex((b) => b.batchId === event.batch_id)
+      const existing = idx >= 0 ? current.batches[idx] : null
+      const updated: BatchTelemetry = {
+        batchId: event.batch_id,
+        stage: event.stage,
+        pages: event.pages,
+        model: existing?.model ?? '',
+        state: event.split ? 'split' : 'done',
+        startedAt: existing?.startedAt ?? Math.max(0, now - event.elapsed_ms),
+        endedAt: now,
+        elapsedMs: event.elapsed_ms,
+        queueWaitMs: event.queue_wait_ms,
+        tokens: event.tokens,
+        resources: event.resources,
+      }
+      const batches =
+        idx >= 0
+          ? [...current.batches.slice(0, idx), updated, ...current.batches.slice(idx + 1)]
+          : [...current.batches, updated]
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        tokens: addTokens(prevStage.tokens, event.tokens),
+        peakRamBytes: maxOpt(prevStage.peakRamBytes, event.resources?.ram_bytes),
+        peakVramBytes: maxOpt(prevStage.peakVramBytes, event.resources?.vram_bytes),
+      }
+      return {
+        ...current,
+        batches,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
+        peakRamBytes: maxOpt(current.peakRamBytes, event.resources?.ram_bytes),
+        peakVramBytes: maxOpt(current.peakVramBytes, event.resources?.vram_bytes),
+        tokens: addTokens(current.tokens, event.tokens),
+      }
+    }
+    case 'started': {
+      const key = `${event.page}:${event.stage}`
+      const startedAt = event.started_at_ms || now
+      const active = {
+        ...current.active,
+        [key]: {
+          page: event.page,
+          stage: event.stage,
+          batchId: event.batch_id ?? null,
+          startedAt,
+        },
+      }
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const alreadyActive = key in current.active
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        active: alreadyActive ? prevStage.active : prevStage.active + 1,
+      }
+      const prevPage = current.pageStats[event.page] ?? emptyPageTelemetry(event.page)
+      const nextPage: PageTelemetry = {
+        ...prevPage,
+        stages: {
+          ...prevPage.stages,
+          [event.stage]: {
+            state: 'running',
+            startedAt,
+            endedAt: null,
+            elapsedMs: 0,
+            queueWaitMs: 0,
+            inferenceMs: 0,
+            batchId: event.batch_id ?? null,
+            tokens: null,
+            resources: null,
+            error: null,
+          },
+        },
+      }
+      return {
+        ...current,
+        stage: event.stage,
+        page: event.page,
+        active,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
+        pageStats: { ...current.pageStats, [event.page]: nextPage },
+      }
+    }
+    case 'finished': {
+      const key = `${event.page}:${event.stage}`
+      const activeEntry = current.active[key]
+      const active = { ...current.active }
+      delete active[key]
+      const elapsedMs = event.elapsed_ms ?? 0
+      const queueWaitMs = event.queue_wait_ms ?? 0
+      const inferenceMs = event.inference_ms ?? 0
+      const resources = event.resources ?? null
+      const tokens = event.tokens ?? null
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      // Smooth EWMA for stable ETA estimates; ignore 0ms skipped pages when another estimate exists.
+      const ewmaMs =
+        elapsedMs > 0
+          ? prevStage.ewmaMs == null
+            ? elapsedMs
+            : prevStage.ewmaMs * 0.7 + elapsedMs * 0.3
+          : prevStage.ewmaMs
+      const cpuSum =
+        resources?.cpu_percent != null ? prevStage.cpuSum + resources.cpu_percent : prevStage.cpuSum
+      const cpuSamples =
+        resources?.cpu_percent != null ? prevStage.cpuSamples + 1 : prevStage.cpuSamples
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        completed: prevStage.completed + 1,
+        active: Math.max(0, prevStage.active - (activeEntry ? 1 : 0)),
+        elapsedMs: prevStage.elapsedMs + elapsedMs,
+        queueWaitMs: prevStage.queueWaitMs + queueWaitMs,
+        inferenceMs: prevStage.inferenceMs + inferenceMs,
+        ewmaMs,
+        peakRamBytes: maxOpt(prevStage.peakRamBytes, resources?.ram_bytes),
+        peakVramBytes: maxOpt(prevStage.peakVramBytes, resources?.vram_bytes),
+        cpuSum,
+        cpuSamples,
+        avgCpuPercent: cpuSamples > 0 ? cpuSum / cpuSamples : prevStage.avgCpuPercent,
+        tokens: event.batch_id == null ? addTokens(prevStage.tokens, tokens) : prevStage.tokens,
+      }
+      const prevPage = current.pageStats[event.page] ?? emptyPageTelemetry(event.page)
+      const nextPage: PageTelemetry = {
+        ...prevPage,
+        elapsedMs: prevPage.elapsedMs + elapsedMs,
+        peakRamBytes: maxOpt(prevPage.peakRamBytes, resources?.ram_bytes),
+        peakVramBytes: maxOpt(prevPage.peakVramBytes, resources?.vram_bytes),
+        tokens: addTokens(prevPage.tokens, tokens),
+        stages: {
+          ...prevPage.stages,
+          [event.stage]: {
+            state: 'done',
+            startedAt: activeEntry?.startedAt ?? Math.max(0, now - elapsedMs),
+            endedAt: now,
+            elapsedMs,
+            queueWaitMs,
+            inferenceMs,
+            batchId: event.batch_id ?? null,
+            tokens,
+            resources,
+            error: null,
+          },
+        },
+      }
+      return {
+        ...current,
+        completed: current.completed + 1,
+        active,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
+        pageStats: { ...current.pageStats, [event.page]: nextPage },
+        peakRamBytes: maxOpt(current.peakRamBytes, resources?.ram_bytes),
+        peakVramBytes: maxOpt(current.peakVramBytes, resources?.vram_bytes),
+        tokens: event.batch_id == null ? addTokens(current.tokens, tokens) : current.tokens,
+      }
+    }
+    case 'failed': {
+      const key = `${event.page}:${event.stage}`
+      const activeEntry = current.active[key]
+      const active = { ...current.active }
+      delete active[key]
+      const elapsedMs = event.elapsed_ms ?? 0
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        failed: prevStage.failed + 1,
+        active: Math.max(0, prevStage.active - (activeEntry ? 1 : 0)),
+        elapsedMs: prevStage.elapsedMs + elapsedMs,
+      }
+      const prevPage = current.pageStats[event.page] ?? emptyPageTelemetry(event.page)
+      const nextPage: PageTelemetry = {
+        ...prevPage,
+        elapsedMs: prevPage.elapsedMs + elapsedMs,
+        stages: {
+          ...prevPage.stages,
+          [event.stage]: {
+            state: 'failed',
+            startedAt: activeEntry?.startedAt ?? Math.max(0, now - elapsedMs),
+            endedAt: now,
+            elapsedMs,
+            queueWaitMs: 0,
+            inferenceMs: 0,
+            batchId: event.batch_id ?? null,
+            tokens: null,
+            resources: null,
+            error: event.reason,
+          },
+        },
+      }
+      return {
+        ...failed(current, event),
+        completed: current.completed + 1,
+        active,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
+        pageStats: { ...current.pageStats, [event.page]: nextPage },
+      }
+    }
     case 'ended': {
       const { outcome } = event
       const ended = outcome.kind === 'failed' ? failed(current, outcome) : current
-      return { ...ended, state: ended.failed.length > 0 ? 'failed' : outcome.kind }
+      const elapsedMs = event.elapsed_ms ?? Math.max(0, now - current.startedAt)
+      return {
+        ...ended,
+        state: ended.failed.length > 0 ? 'failed' : outcome.kind,
+        endedAt: now,
+        elapsedMs,
+        active: {},
+        peakRamBytes: event.peak_ram_bytes ?? current.peakRamBytes,
+        peakVramBytes: event.peak_vram_bytes ?? current.peakVramBytes,
+        avgCpuPercent: event.avg_cpu_percent ?? current.avgCpuPercent,
+        tokens:
+          event.tokens && (event.tokens.input > 0 || event.tokens.output > 0)
+            ? event.tokens
+            : current.tokens,
+      }
     }
   }
+}
+
+/** Estimates remaining milliseconds overall and per stage, accounting for
+ * overlapped GPU (detect/recognize/inpaint) and translation lanes. */
+export function estimateJobEtaMs(
+  job: Job,
+  now: number,
+): { overallMs: number | null; perStageMs: Partial<Record<Stage, number>> } {
+  if (job.state !== 'running') return { overallMs: 0, perStageMs: {} }
+  const perStageMs: Partial<Record<Stage, number>> = {}
+  const activeList = Object.values(job.active)
+  let hasAnyEstimate = false
+
+  for (const stage of job.stages) {
+    const stat = job.stageStats[stage]
+    if (!stat) continue
+    const done = stat.completed + stat.failed
+    const remaining = Math.max(0, stat.total - done)
+    if (remaining === 0) {
+      perStageMs[stage] = 0
+      continue
+    }
+    const rate = stat.ewmaMs
+    if (rate != null && rate > 0) {
+      hasAnyEstimate = true
+      const activeForStage = activeList.filter((item) => item.stage === stage)
+      let inFlightCredit = 0
+      for (const item of activeForStage) {
+        const spent = Math.max(0, now - item.startedAt)
+        inFlightCredit += Math.min(rate * 0.85, spent)
+      }
+      perStageMs[stage] = Math.max(0, remaining * rate - inFlightCredit)
+    }
+  }
+
+  if (hasAnyEstimate) {
+    const gpuStages: Stage[] = ['detect', 'recognize', 'inpaint']
+    let gpuMs = 0
+    let gpuKnown = false
+    for (const stage of gpuStages) {
+      if (perStageMs[stage] != null) {
+        gpuMs += perStageMs[stage]!
+        gpuKnown = true
+      }
+    }
+    const translateMs = perStageMs.translate
+    // When both lanes are active, they overlap; take the critical path max.
+    const overallMs =
+      gpuKnown && translateMs != null
+        ? Math.max(gpuMs, translateMs)
+        : gpuKnown
+          ? gpuMs
+          : (translateMs ?? null)
+    return { overallMs, perStageMs }
+  }
+
+  // Fallback before per-stage EWMAs warm up: simple linear projection once >= 1 step finishes.
+  if (job.completed > 0 && job.total > job.completed) {
+    const elapsed = Math.max(1, now - job.startedAt)
+    const overallMs = (elapsed / job.completed) * (job.total - job.completed)
+    return { overallMs, perStageMs }
+  }
+  return { overallMs: null, perStageMs }
+}
+
+export function receiveResources(resources: SystemResources): void {
+  useKoharuStore.setState({ resources })
 }
 
 export function receiveDownload(download: Transfer): void {

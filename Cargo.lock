@@ -5684,9 +5684,12 @@ dependencies = [
  "alphanumeric-sort",
  "anyhow",
  "arboard",
+ "blake3",
  "block2 0.6.2",
  "cef",
+ "core-foundation 0.10.1",
  "dirs 7.0.0",
+ "flate2",
  "fs-err",
  "futures",
  "globset",
@@ -5694,6 +5697,7 @@ dependencies = [
  "heck",
  "image",
  "indoc",
+ "infer",
  "koharu-agent",
  "koharu-canvas",
  "koharu-config",
@@ -5707,25 +5711,34 @@ dependencies = [
  "koharu-sentry",
  "krilla",
  "kurbo",
+ "libc",
+ "libloading 0.9.1",
  "moxcms 0.9.2",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "parking_lot 0.13.0",
  "rars",
  "rayon",
  "reqwest",
+ "revision",
  "rfd",
  "rig-agent",
  "rig-core",
  "sanitize-filename",
  "schemars 1.2.3",
+ "semver",
  "sentry",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "specta",
  "specta-serde",
  "specta-typescript",
  "specta-util",
+ "sysinfo",
+ "tar",
  "tauri",
  "tauri-plugin-log",
  "tauri-plugin-opener",
@@ -5735,11 +5748,13 @@ dependencies = [
  "tauri-plugin-window-state",
  "tauri-runtime-cef",
  "tauri-winit",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
  "ui-events",
  "url",
+ "uuid",
  "webp",
  "wgpu",
  "windows 0.101.0",
@@ -5832,6 +5847,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
+ "dirs 7.0.0",
  "fs-err",
  "futures",
  "http 1.5.0",
@@ -5849,6 +5865,8 @@ dependencies = [
  "rig-core",
  "rig-memory",
  "rig-reqwest",
+ "ring",
+ "rustls-pki-types",
  "schemars 1.2.3",
  "secrecy",
  "serde",
@@ -9184,6 +9202,27 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.21",
  "tower-service",
+]
+
+[[package]]
+name = "revision"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13b48b66c1cd4bf814516ea48f727d4b3697e3fa8841be99a7d9cbb8c9ac1666"
+dependencies = [
+ "revision-derive",
+ "uuid",
+]
+
+[[package]]
+name = "revision-derive"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d266d798eaaa2921e14188dfe998bb7cc0528ec26e894b4be0e35fe2b19c89d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

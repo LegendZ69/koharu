@@ -87,6 +87,21 @@ pub fn set_original(app: State<'_, Arc<App>>, window: Window<CefRuntime>, origin
     app.screen(window.label()).set_original(original);
 }
 
+/// Whether scrolling past the top or bottom edge of the page steps to the
+/// previous or next page.
+#[tauri::command]
+#[specta::specta]
+pub fn set_scroll_pages(app: State<'_, Arc<App>>, window: Window<CefRuntime>, scroll_pages: bool) {
+    app.screen(window.label()).set_scroll_pages(scroll_pages);
+}
+
+/// Scrolls the canvas by `dx` and `dy` CSS pixels.
+#[tauri::command]
+#[specta::specta]
+pub fn scroll(app: State<'_, Arc<App>>, window: Window<CefRuntime>, dx: f64, dy: f64) {
+    app.screen(window.label()).scroll(Vec2::new(dx, dy));
+}
+
 /// Whether the rulers show along the canvas's top and left, as Photoshop's
 /// View → Rulers.
 #[tauri::command]

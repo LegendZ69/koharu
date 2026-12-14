@@ -3,7 +3,13 @@
     "author": "作者",
     "description": "漫画翻译工具",
     "unavailable": "不可用",
-    "version": "版本"
+    "version": "版本",
+    "branch": "分支",
+    "checkForUpdates": "检查更新",
+    "commit": "提交",
+    "dirty": "已修改",
+    "upstreamBase": "上游基线",
+    "versionHistory": "版本历史"
   },
   "activity": {
     "dismiss": "关闭",
@@ -20,7 +26,30 @@
     "timeLeft": "剩余约 {{time}}",
     "title": "活动",
     "waitingForConnection": "正在等待连接…",
-    "retry": "重试"
+    "retry": "重试",
+    "completed": "已完成",
+    "processingParallel": "处理中（{{count}} 个阶段）",
+    "stopped": "已停止",
+    "telemetry": {
+      "avgPerPage": "{{time}}/页",
+      "batchState": {
+        "done": "完成",
+        "running": "运行中",
+        "split": "已拆分"
+      },
+      "batches": "批次",
+      "cached": "{{count}} 缓存",
+      "details": "详情",
+      "elapsed": "已用 {{time}}",
+      "eta": "预计剩余 {{time}}",
+      "etaCalculating": "计算剩余时间…",
+      "noBatches": "暂无批次。",
+      "pages": "页面",
+      "queueWait": "排队 {{time}}",
+      "stages": "阶段",
+      "tokensShort": "输入 {{in}} / 输出 {{out}}",
+      "vram": "峰值显存"
+    }
   },
   "agent": {
     "cancel": "取消",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} 失败",
     "used": "已使用 {{tool}}",
     "using": "正在使用 {{tool}}",
-    "working": "正在工作…"
+    "working": "正在工作…",
+    "allProviders": "全部提供商…",
+    "connect": "连接",
+    "connectProviders": "连接提供商",
+    "connectTitle": "连接提供商"
   },
   "canvas": {
     "empty": "请选择页面以开始。",
@@ -65,7 +98,8 @@
     "clearSearch": "清除搜索",
     "copied": "已复制",
     "copy": "复制",
-    "loading": "正在加载…"
+    "loading": "正在加载…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "无法完成该操作",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} 个未翻译页面",
     "untranslatedPages": "未翻译页面",
     "untranslatedCount_one": "{{count}} 个未翻译页面",
-    "untranslatedCount_other": "{{count}} 个未翻译页面"
+    "untranslatedCount_other": "{{count}} 个未翻译页面",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "底端对齐",
@@ -344,7 +381,17 @@
     "zoomIn": "放大",
     "zoomOut": "缩小",
     "fitWidth": "适合宽度",
-    "newWindow": "新建窗口"
+    "newWindow": "新建窗口",
+    "versionHistory": "版本历史",
+    "continuousPageScroll": "连续滚动翻页",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "基础 URL",
@@ -357,7 +404,31 @@
     "noResults": "没有与此搜索匹配的模型。",
     "search": "搜索模型",
     "title": "选择模型",
-    "useModel": "使用 {{provider}} 的 {{model}}"
+    "useModel": "使用 {{provider}} 的 {{model}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "{{page}} 的操作",
@@ -387,7 +458,28 @@
     "selectAll": "全选页面",
     "selectFailed": "选择失败页面 ({{count}})",
     "selectMenu": "页面选择操作",
-    "selectUntranslated": "选择未翻译页面 ({{count}})"
+    "selectUntranslated": "选择未翻译页面 ({{count}})",
+    "clearFilter": "清除筛选",
+    "filter": {
+      "all": "全部",
+      "failed": "失败",
+      "noText": "无文本",
+      "partial": "部分已译",
+      "translated": "已翻译",
+      "untranslated": "未翻译"
+    },
+    "filterAndSort": "筛选与排序",
+    "filterByStatus": "状态",
+    "filterPages": "筛选页面…",
+    "noMatchingPages": "没有符合条件的页面。",
+    "resetFilters": "重置",
+    "sort": {
+      "fewestTexts": "文本块最少",
+      "mostTexts": "文本块最多",
+      "order": "页面顺序",
+      "untranslated": "未翻译优先"
+    },
+    "sortBy": "排序方式"
   },
   "outputPicker": {
     "noResults": "没有与此搜索匹配的语言。",
@@ -425,7 +517,8 @@
     "rtl": "从右到左",
     "jumpToPage": "跳转到页面",
     "singlePage": "单页",
-    "spread": "双页跨页"
+    "spread": "双页跨页",
+    "continuous": "连续滚动"
   },
   "reasoning": {
     "high": "高",
@@ -471,7 +564,17 @@
       "spacing": "间距",
       "spacingDescription": "网格线从页面左上角起的位置。",
       "subdivisions": "子网格",
-      "title": "画布"
+      "title": "画布",
+      "navigation": "导航",
+      "navigationDescription": "编辑模式下的可选滚动与缩放默认设置。",
+      "editFitWidth": "默认适应宽度",
+      "editFitWidthDescription": "在编辑模式下打开和切换页面时默认按画布宽度缩放。",
+      "editScrollPages": "连续滚动翻页",
+      "editScrollPagesDescription": "滚过页面顶部或底部边缘时自动切换到上一页或下一页。",
+      "reader": "阅读器",
+      "readerDescription": "阅读模式下的默认布局与缩放方式。",
+      "readerLayout": "布局",
+      "readerFit": "适应方式"
     },
     "gallery": {
       "accounts": "账号",
@@ -560,7 +663,8 @@
         },
         "batchPages": "每次请求页数",
         "batching": "批量翻译",
-        "batchingDescription": "将多页合并到一次翻译请求中。每页仍会作为独立的撤销步骤保存。"
+        "batchingDescription": "将多页合并到一次翻译请求中。每页仍会作为独立的撤销步骤保存。",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "退出 {{provider}} 登录",
       "signingIn": "正在等待登录…",
       "subscription": "订阅",
-      "title": "提供商"
+      "title": "提供商",
+      "location": "区域",
+      "optional": "可选",
+      "projectId": "项目 ID",
+      "vertexCredentialPlaceholder": "API 密钥、服务账号或 OAuth / ADC JSON",
+      "vertexHint": "可使用 Google 登录（OAuth 客户端 JSON 或 gcloud ADC）、服务账号 JSON（支持 Gemini、Claude 和 DeepSeek），或使用 Express Mode API 密钥（支持 Gemini）。",
+      "googleCredentialPlaceholder": "API 密钥或 Google OAuth / ADC JSON",
+      "googleHint": "可使用 Gemini API 密钥、加载 Google OAuth 客户端或 ADC JSON，或通过 Google 登录。",
+      "loadGoogleJson": "加载 Google JSON（服务账号、ADC 或 OAuth 客户端）",
+      "signInWithGoogle": "使用 Google 登录"
     },
     "tabs": {
       "appearance": "外观",
@@ -592,7 +705,8 @@
       "keyboard": "键盘",
       "pipeline": "流水线",
       "providers": "提供商",
-      "typesetting": "渲染器"
+      "typesetting": "渲染器",
+      "translation": "Translation"
     },
     "title": "设置",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "书体",
       "stylesDescription": "译文沿用原文的书体。保持默认的书体使用同一书写系统中日漫黑体的字体。",
       "title": "渲染器"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "在新窗口中打开",
     "renameAction": "重命名",
     "renameTitle": "重命名项目",
-    "revealAction": "在文件管理器中显示"
+    "revealAction": "在文件管理器中显示",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "正在加载本地 AI 运行时并准备工作区。首次启动可能需要一些时间。",
@@ -750,12 +932,119 @@
     },
     "noNotes": "未提供发行说明。",
     "retry": "重试",
-    "update": "更新"
+    "update": "更新",
+    "checkError": {
+      "description": "无法检查更新",
+      "title": "检查更新失败"
+    },
+    "checking": {
+      "description": "正在检查分支和上游的发行版与最新提交…",
+      "title": "正在检查更新…"
+    },
+    "compare": "对比",
+    "confirm": {
+      "action": "安装",
+      "description": "这将使用来自 {{repo}} 的 {{name}} 替换当前构建。",
+      "downgrade": "即将使用旧版或不同版本（{{version}}）替换当前版本（{{current}}）。",
+      "title": "安装 {{version}}？",
+      "upstreamWarning": "此版本来自上游仓库（koharu-rs/koharu），将会替换当前的 better-koharu 分支构建。"
+    },
+    "devNotice": "自动替换仅适用于打包版，你仍可在应用内直接下载安装包或同步本地仓库。",
+    "installing": "正在安装更新…",
+    "noReleases": "尚未发布发行版",
+    "openRelease": "打开发行页",
+    "repo": {
+      "fork": "分支",
+      "upstream": "上游"
+    },
+    "status": {
+      "ahead": "领先 {{count}} 个提交",
+      "ahead_one": "领先 {{count}} 个提交",
+      "ahead_other": "领先 {{count}} 个提交",
+      "behind": "有 {{count}} 个新提交",
+      "behind_one": "有 {{count}} 个新提交",
+      "behind_other": "有 {{count}} 个新提交",
+      "diverged": "已分叉（落后 {{behind}}，领先 {{ahead}}）",
+      "unknown": "本地构建",
+      "upToDate": "已是最新"
+    },
+    "versionHistory": "版本历史",
+    "downloadInApp": "应用内下载",
+    "downloaded": {
+      "title": "安装包已下载",
+      "description": "Koharu {{version}} 已下载并校验完成。"
+    },
+    "fullChangelog": "完整更新日志",
+    "localSync": {
+      "action": "同步本地仓库",
+      "syncingTitle": "正在同步本地仓库…",
+      "syncingDescription": "正在本地仓库中获取并更新 {{repo}}…",
+      "doneTitle": "本地仓库已同步",
+      "rebuildHint": "请重新构建应用以运行最新获取的提交。"
+    }
   },
   "window": {
     "close": "关闭",
     "maximize": "最大化",
     "minimize": "最小化",
     "restore": "还原"
+  },
+  "versionHistory": {
+    "commits": "提交",
+    "current": "当前",
+    "currentBuild": "当前构建",
+    "description": "查看分支与上游仓库的发行版、发行说明以及近期提交记录。",
+    "download": "下载",
+    "emptyCommits": "未能加载提交记录。",
+    "emptyReleases": "该仓库尚未发布任何发行版。",
+    "install": "安装",
+    "installedBase": "基线",
+    "latest": "最新",
+    "openOnGitHub": "GitHub",
+    "prerelease": "预发布",
+    "refresh": "刷新",
+    "reinstall": "重新安装",
+    "releaseNotes": "发行说明",
+    "releases": "发行版",
+    "title": "版本历史",
+    "viewCommits": "查看提交",
+    "backToHistory": "返回",
+    "changelog": "更新日志",
+    "changelogUnavailable": "无法加载更新日志详情。",
+    "commitsCount": "{{count}} 个提交",
+    "diffTruncated": "差异内容过长，已截断显示。",
+    "diffUnavailable": "此文件没有可显示的文本差异。",
+    "files": "文件",
+    "filesChanged": "变更了 {{count}} 个文件",
+    "loadMore": "加载更多",
+    "loadingChangelog": "正在加载完整更新日志…",
+    "noFileChanges": "此范围内没有文件变更。",
+    "viewDiff": "查看差异"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

@@ -8,10 +8,16 @@ export type VendorTraits = {
   server?: boolean
   /** The user gives the context window its server runs models with, which the server doesn't say. */
   contextWindow?: boolean
+  /** Accepts a Google API key, Google JSON (service account, ADC, or OAuth client), or Google sign-in. */
+  googleAuth?: boolean
+  /** Vertex AI: also accepts optional GCP project ID and location. */
+  vertex?: boolean
 }
 
 /** Each vendor's traits, by rig's name, as `list_vendors` names them. */
 export const vendorTraits: Record<string, VendorTraits> = {
+  'gcp.gemini': { googleAuth: true },
+  vertexai: { googleAuth: true, vertex: true },
   chatgpt: { signsIn: true },
   copilot: { signsIn: true },
   grok: { signsIn: true },
@@ -25,6 +31,7 @@ const vendorNames: Record<string, string> = {
   openai: 'OpenAI',
   anthropic: 'Anthropic',
   'gcp.gemini': 'Google Gemini',
+  vertexai: 'Google Vertex AI',
   xai: 'xAI',
   deepseek: 'DeepSeek',
   minimax: 'MiniMax',

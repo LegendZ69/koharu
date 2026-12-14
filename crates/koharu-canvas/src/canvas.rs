@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -18,6 +18,7 @@ use koharu_scene::{CharStyle, Content, Layer, LayerId, PageId, Projection, Rgba,
 use kurbo::{Affine, Point, Rect, Shape as _, Size, TranslateScale, Vec2};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use ui_events::ScrollDelta;
 use ui_events::keyboard::{Code, Key, KeyState, KeyboardEvent, Modifiers, NamedKey};
 use ui_events::pointer::{
     PointerButton, PointerButtonEvent, PointerEvent, PointerGesture, PointerGestureEvent,
@@ -42,6 +43,17 @@ use crate::{
     typing::{Drag, Keyed, RubyEdit, Typed, Typing},
     view::{Sample, View},
 };
+
+/// Overscroll past the top or bottom page edge (in DIPs) needed before
+/// continuous page scroll steps to the previous or next page.
+const EDGE_SCROLL_THRESHOLD: f64 = 120.0;
+
+/// Pause after a continuous edge-scroll page step so trackpad momentum doesn't
+/// skip multiple pages at once.
+const EDGE_SCROLL_COOLDOWN: Duration = Duration::from_millis(350);
+
+/// Gap after which stale edge overscroll resets to zero.
+const EDGE_SCROLL_RESET: Duration = Duration::from_millis(400);
 
 /// How near a press, in device-independent pixels, still lands on the text
 /// being typed.
@@ -85,6 +97,11 @@ pub struct Canvas {
     grid: Grid,
     story: Story,
     original: bool,
+    scroll_pages: bool,
+    /// Accumulated vertical overscroll in DIPs past the page's top or bottom edge.
+    overscroll: f64,
+    last_overscroll: Option<Instant>,
+    last_page_step: Option<Instant>,
     /// Story's numbers laid out, by number and whether it's a sound
     /// effect's, until the colours change.
     numbers: RefCell<HashMap<(usize, bool), Label>>,
@@ -170,6 +187,10 @@ impl Canvas {
             grid: Grid::default(),
             story: Story::default(),
             original: false,
+            scroll_pages: false,
+            overscroll: 0.0,
+            last_overscroll: None,
+            last_page_step: None,
             numbers: RefCell::new(HashMap::new()),
             marks: RefCell::new(HashMap::new()),
             selection: Selection::default(),
@@ -229,6 +250,8 @@ impl Canvas {
         if other {
             self.deselect();
             self.source = None;
+            self.overscroll = 0.0;
+            self.last_overscroll = None;
         }
         self.snapshot = Some(snapshot);
         self.generation += 1;
@@ -273,6 +296,28 @@ impl Canvas {
     /// Whether the page shows its scan alone, without its layers.
     pub fn set_original(&mut self, original: bool) {
         self.original = original;
+    }
+
+    /// Whether scrolling past the top or bottom edge of the page steps to the
+    /// previous or next page.
+    pub fn set_scroll_pages(&mut self, scroll_pages: bool) {
+        self.scroll_pages = scroll_pages;
+        self.overscroll = 0.0;
+        self.last_overscroll = None;
+    }
+
+    /// Scrolls the viewport by `delta` in CSS pixels, clamped to the page's
+    /// vertical edges when taller than the viewport.
+    pub fn scroll_by(&mut self, delta: Vec2) {
+        let phys = delta * self.view.scale();
+        let (min_y, max_y) = self.view.vertical_bounds();
+        let mut camera = self.view.camera() - self.view.unturned_by(phys);
+        if min_y < max_y {
+            camera.translation.y = camera.translation.y.clamp(min_y, max_y);
+        } else {
+            camera.translation.y = self.view.camera().translation.y;
+        }
+        self.view.set_camera(camera);
     }
 
     pub fn camera(&self) -> TranslateScale {
@@ -730,10 +775,7 @@ impl Canvas {
                 state,
             }) => {
                 let sample = self.view.sample(&pointer, &state);
-                match self.context() {
-                    Some(cx) => tools::pan::wheel(&cx, sample, delta),
-                    None => Vec::new(),
-                }
+                self.scroll(sample, delta)
             }
             PointerEvent::Gesture(PointerGestureEvent {
                 pointer,
@@ -750,6 +792,61 @@ impl Canvas {
             }
         };
         Ok(self.apply(effects))
+    }
+
+    fn scroll(&mut self, sample: Sample, delta: ScrollDelta) -> Vec<Effect> {
+        let Some(cx) = self.context() else {
+            return Vec::new();
+        };
+        let modifiers = sample.modifiers;
+        if !self.scroll_pages
+            || modifiers.alt()
+            || tools::command(modifiers)
+            || modifiers.shift()
+            || self.gesture.is_some()
+            || self.typing.is_some()
+            || self.view.turn() != 0.0
+        {
+            return tools::pan::wheel(&cx, sample, delta);
+        }
+        let pixels = tools::pan::scroll_pixels(cx.view, delta);
+        if pixels.y == 0.0 || pixels.y.abs() <= pixels.x.abs() {
+            return tools::pan::wheel(&cx, sample, delta);
+        }
+        let (min_y, max_y) = self.view.vertical_bounds();
+        let camera = self.view.camera();
+        let fits_vertically = min_y >= max_y;
+        let at_edge = if pixels.y > 0.0 {
+            fits_vertically || camera.translation.y <= min_y + 1.0
+        } else {
+            fits_vertically || camera.translation.y >= max_y - 1.0
+        };
+        if !at_edge {
+            self.overscroll = 0.0;
+            self.last_overscroll = None;
+            let mut next = camera - self.view.unturned_by(pixels);
+            next.translation.y = next.translation.y.clamp(min_y, max_y);
+            return vec![Effect::Camera(next)];
+        }
+        let now = Instant::now();
+        let stale = self
+            .last_overscroll
+            .is_some_and(|prev| now.duration_since(prev) > EDGE_SCROLL_RESET);
+        if stale || self.overscroll * pixels.y < 0.0 {
+            self.overscroll = 0.0;
+        }
+        self.last_overscroll = Some(now);
+        self.overscroll += pixels.y / self.view.scale();
+        let cooled = self
+            .last_page_step
+            .is_none_or(|prev| now.duration_since(prev) >= EDGE_SCROLL_COOLDOWN);
+        if cooled && self.overscroll.abs() >= EDGE_SCROLL_THRESHOLD {
+            let step = if self.overscroll > 0.0 { 1 } else { -1 };
+            self.overscroll = 0.0;
+            self.last_page_step = Some(now);
+            return vec![Effect::StepPage(step)];
+        }
+        Vec::new()
     }
 
     /// What tools read: `None` before a frame is shown.

@@ -11,29 +11,192 @@ use rig_core::{
     effect::Answered,
     error::{ErrorKind, ErrorReport},
     operation::Completion,
-    providers::{chatgpt, copilot, deepseek, huggingface, minimax, moonshot, openrouter, together},
+    providers::{
+        anthropic, chatgpt, copilot, deepseek, gemini, huggingface, minimax, moonshot, openrouter,
+        together,
+    },
     structured_output::json_in_text,
 };
-use serde::de::IgnoredAny;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde_json::{Map, Value, json};
 
-use crate::hosted::openai_compatible;
+use crate::{
+    KOHARU,
+    hosted::{openai_compatible, vertex},
+};
+
+/// Optional generation / sampling parameters for translation requests.
+/// Unset (`None`) fields leave the model or provider's default untouched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(default)]
+pub struct GenerationSettings {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    /// Maximum output tokens per page (scaled by page count in multi-page batches).
+    pub max_tokens: Option<u32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
+}
+
+/// Adjustable provider safety filter level (for Gemini and Vertex AI Gemini).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyFilter {
+    #[default]
+    Default,
+    Off,
+    BlockOnlyHigh,
+    BlockMediumAndAbove,
+    BlockLowAndAbove,
+}
+
+impl SafetyFilter {
+    fn gemini_threshold(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Off => Some("BLOCK_NONE"),
+            Self::BlockOnlyHigh => Some("BLOCK_ONLY_HIGH"),
+            Self::BlockMediumAndAbove => Some("BLOCK_MEDIUM_AND_ABOVE"),
+            Self::BlockLowAndAbove => Some("BLOCK_LOW_AND_ABOVE"),
+        }
+    }
+}
 
 /// rig's agent builder on `model`, asking for answers `schema` describes in
 /// the way its vendor keeps to one. An answer that doesn't fit it is asked for
 /// once more, and fails the run if that one doesn't either.
 #[must_use]
 pub fn answers(model: &DynModel<Completion>, schema: schemars::Schema) -> AgentBuilder {
-    let vendor = model.spec().map_or("", |spec| spec.provider.vendor());
-    let builder = AgentBuilder::new(model.clone())
+    answers_with(model, schema, &GenerationSettings::default(), SafetyFilter::Default, 1, None)
+}
+
+/// Like [`answers`], applying user-configured sampling parameters, safety filter
+/// settings, batch page count (for scaling `max_tokens`), and optional extra
+/// provider parameters without clobbering vendor defaults.
+#[must_use]
+pub fn answers_with(
+    model: &DynModel<Completion>,
+    schema: schemars::Schema,
+    generation: &GenerationSettings,
+    safety: SafetyFilter,
+    pages: usize,
+    extra: Option<Map<String, Value>>,
+) -> AgentBuilder {
+    let spec = model.spec();
+    let vendor = spec.map_or("", |spec| spec.provider.vendor());
+    let model_id = spec.map_or("", |spec| spec.id.as_str());
+    let mut builder = AgentBuilder::new(model.clone())
         .output_schema_raw(schema)
-        .output_mode(output_mode(vendor))
+        .output_mode(output_mode(vendor, model_id))
         .default_max_turns(2)
         .add_hook(Whole);
-    match params(vendor) {
-        Some(params) => builder.additional_params(params),
-        None => builder,
+
+    if let Some(temperature) = generation.temperature {
+        builder = builder.temperature(temperature);
     }
+    if let Some(per_page) = generation.max_tokens.filter(|&n| n > 0) {
+        let scaled = u64::from(per_page).saturating_mul(pages.max(1) as u64);
+        let cap = spec
+            .and_then(|s| s.output_limit().or(s.max_output_tokens))
+            .map(u64::from)
+            .unwrap_or(65_536);
+        builder = builder.max_tokens(scaled.min(cap).max(1));
+    }
+
+    let mut merged = Map::new();
+    if let Some(Value::Object(base)) = params(vendor) {
+        merged.extend(base);
+    }
+
+    let is_gemini_wire = vendor == gemini::PROVIDER_NAME
+        || (vendor == vertex::PROVIDER_NAME && model_id.starts_with("gemini-"));
+
+    if is_gemini_wire {
+        let mut gen_cfg = Map::new();
+        if let Some(top_p) = generation.top_p {
+            gen_cfg.insert("topP".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = generation.top_k {
+            gen_cfg.insert("topK".to_owned(), json!(top_k));
+        }
+        if !gen_cfg.is_empty() {
+            merged.insert("generationConfig".to_owned(), Value::Object(gen_cfg));
+        }
+        if let Some(threshold) = safety.gemini_threshold() {
+            merged.insert(
+                "safetySettings".to_owned(),
+                json!([
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": threshold},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": threshold},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": threshold},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": threshold},
+                ]),
+            );
+        }
+    } else if vendor == KOHARU {
+        if let Some(top_p) = generation.top_p {
+            merged.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = generation.top_k {
+            merged.insert("top_k".to_owned(), json!(top_k));
+        }
+        if let Some(min_p) = generation.min_p {
+            merged.insert("min_p".to_owned(), json!(min_p));
+        }
+        if let Some(repeat_penalty) = generation.repeat_penalty {
+            merged.insert("repeat_penalty".to_owned(), json!(repeat_penalty));
+        }
+        if let Some(frequency_penalty) = generation.frequency_penalty {
+            merged.insert("frequency_penalty".to_owned(), json!(frequency_penalty));
+        }
+        if let Some(presence_penalty) = generation.presence_penalty {
+            merged.insert("presence_penalty".to_owned(), json!(presence_penalty));
+        }
+    } else if vendor == anthropic::PROVIDER_NAME
+        || (vendor == vertex::PROVIDER_NAME && model_id.starts_with("claude-"))
+    {
+        if let Some(top_p) = generation.top_p {
+            merged.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(top_k) = generation.top_k {
+            merged.insert("top_k".to_owned(), json!(top_k));
+        }
+    } else {
+        // OpenAI-compatible and gateway providers.
+        if let Some(top_p) = generation.top_p {
+            merged.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(frequency_penalty) = generation.frequency_penalty {
+            merged.insert("frequency_penalty".to_owned(), json!(frequency_penalty));
+        }
+        if let Some(presence_penalty) = generation.presence_penalty {
+            merged.insert("presence_penalty".to_owned(), json!(presence_penalty));
+        }
+        if matches!(vendor, openrouter::PROVIDER_NAME | "ollama" | "lmstudio" | "openai-compatible")
+        {
+            if let Some(top_k) = generation.top_k {
+                merged.insert("top_k".to_owned(), json!(top_k));
+            }
+            if let Some(min_p) = generation.min_p {
+                merged.insert("min_p".to_owned(), json!(min_p));
+            }
+            if let Some(repeat_penalty) = generation.repeat_penalty {
+                merged.insert("repetition_penalty".to_owned(), json!(repeat_penalty));
+            }
+        }
+    }
+
+    if let Some(extra) = extra {
+        merged.extend(extra);
+    }
+
+    if !merged.is_empty() {
+        builder = builder.additional_params(Value::Object(merged));
+    }
+    builder
 }
 
 /// Stops a run at an answer its provider filtered, or its token limit cut off:
@@ -76,7 +239,7 @@ impl AgentHook for Whole {
 /// even where its vendor's dialect drops the schema: DeepSeek's, Moonshot's,
 /// Together's and Hugging Face's. Copilot relays to vendors that may not all
 /// take one, and an OpenAI-compatible server may take none.
-fn output_mode(vendor: &str) -> OutputMode {
+fn output_mode(vendor: &str, model_id: &str) -> OutputMode {
     match vendor {
         chatgpt::PROVIDER_NAME
         | copilot::PROVIDER_NAME
@@ -86,6 +249,9 @@ fn output_mode(vendor: &str) -> OutputMode {
         | moonshot::PROVIDER_NAME
         | openai_compatible::PROVIDER_NAME
         | together::PROVIDER_NAME => OutputMode::Prompted,
+        // Vertex AI Gemini supports native structured outputs, while partner
+        // routes (Claude rawPredict, OpenAI-compatible MaaS) can reject them.
+        vertex::PROVIDER_NAME if !model_id.starts_with("gemini-") => OutputMode::Prompted,
         _ => OutputMode::Native,
     }
 }

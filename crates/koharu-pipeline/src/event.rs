@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use koharu_scene::PageId;
@@ -19,7 +19,14 @@ use tracing::{Span, info_span};
 use crate::Stage;
 
 /// How many events a slow listener can fall behind by.
-const EVENTS: usize = 1024;
+const EVENTS: usize = 2048;
+
+/// Unix wall-clock timestamp in milliseconds.
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
 
 /// A run, numbered in the order runs were asked for.
 #[derive(
@@ -29,40 +36,106 @@ const EVENTS: usize = 1024;
 #[derive(specta::Type)]
 pub struct RunId(pub u64);
 
-/// A run was queued, a stage started, finished, or failed on a page, or a run
-/// ended. A stage starts when the GPU takes it, or for a hosted translation
-/// when it's sent.
+/// Point-in-time resource reading captured alongside a stage, batch, or run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, specta::Type)]
+pub struct ResourceSample {
+    pub cpu_percent: Option<f32>,
+    pub ram_bytes: Option<u64>,
+    pub vram_bytes: Option<u64>,
+}
+
+/// LLM token usage reported by a translation request or aggregated across a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, specta::Type)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+}
+
+impl TokenUsage {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cached = self.cached.saturating_add(other.cached);
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.input == 0 && self.output == 0 && self.cached == 0
+    }
+}
+
+/// A run was queued, a batch or page stage started, finished, or failed, or a
+/// run ended. A stage starts when the GPU takes it, or for a hosted
+/// translation when it's sent.
 #[derive(Clone, Debug, PartialEq, Serialize, specta::Type)]
 // Named apart from the agent's own `Event`, which crosses to the interface
 // too; JSON carries no container name.
 #[serde(rename = "PipelineEvent", tag = "kind", rename_all = "snake_case")]
 pub enum Event {
-    /// The run's first event: the page stages it does, each of which starts
-    /// once, and finishes or fails, unless the run ends first.
+    /// The run's first event: the pages and stages it will execute.
     Queued {
         run: RunId,
+        pages: Vec<PageId>,
+        stages: Vec<Stage>,
         steps: usize,
+        started_at_ms: u64,
+    },
+    /// A multi-page or single-page batch (OCR or translation) started.
+    BatchStarted {
+        run: RunId,
+        batch_id: u64,
+        stage: Stage,
+        pages: Vec<PageId>,
+        model: String,
+        started_at_ms: u64,
+    },
+    /// A batch finished (or split after refusal/overflow).
+    BatchFinished {
+        run: RunId,
+        batch_id: u64,
+        stage: Stage,
+        pages: Vec<PageId>,
+        elapsed_ms: u64,
+        queue_wait_ms: u64,
+        tokens: Option<TokenUsage>,
+        resources: ResourceSample,
+        split: bool,
     },
     Started {
         run: RunId,
         page: PageId,
         stage: Stage,
+        batch_id: Option<u64>,
+        started_at_ms: u64,
     },
     Finished {
         run: RunId,
         page: PageId,
         stage: Stage,
+        batch_id: Option<u64>,
+        elapsed_ms: u64,
+        queue_wait_ms: u64,
+        inference_ms: u64,
+        tokens: Option<TokenUsage>,
+        resources: ResourceSample,
     },
     /// A failure that is the page's alone: the run goes on.
     Failed {
         run: RunId,
         page: PageId,
         stage: Stage,
+        batch_id: Option<u64>,
+        elapsed_ms: u64,
         reason: String,
     },
     Ended {
         run: RunId,
         outcome: Outcome,
+        elapsed_ms: u64,
+        peak_ram_bytes: Option<u64>,
+        peak_vram_bytes: Option<u64>,
+        avg_cpu_percent: Option<f32>,
+        tokens: TokenUsage,
     },
 }
 
@@ -80,13 +153,17 @@ pub enum Outcome {
     Stopped,
 }
 
-/// Where events go: every run's history and spans, then whoever listens.
-/// Recording as they're sent means a history never misses one, however
-/// slow a listener.
+/// Callback returning the latest process/GPU resource snapshot.
+pub type ResourceSampler = Arc<dyn Fn() -> ResourceSample + Send + Sync>;
+
+/// Where events go: every run's history, aggregate telemetry, and spans, then
+/// whoever listens. Recording as they're sent means a history never misses
+/// one, however slow a listener.
 #[derive(Clone)]
 pub(crate) struct Events {
     sender: broadcast::Sender<Event>,
     runs: Arc<Mutex<HashMap<RunId, Record>>>,
+    sampler: ResourceSampler,
 }
 
 struct Record {
@@ -97,22 +174,96 @@ struct Record {
     span: Option<Span>,
     /// Each page stage's span while it runs.
     stages: BTreeMap<(PageId, Stage), Span>,
+    started: Instant,
+    peak_ram_bytes: Option<u64>,
+    peak_vram_bytes: Option<u64>,
+    cpu_sum: f64,
+    cpu_samples: u64,
+    tokens: TokenUsage,
+}
+
+impl Record {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            ended: watch::channel(false).0,
+            span: None,
+            stages: BTreeMap::new(),
+            started: Instant::now(),
+            peak_ram_bytes: None,
+            peak_vram_bytes: None,
+            cpu_sum: 0.0,
+            cpu_samples: 0,
+            tokens: TokenUsage::default(),
+        }
+    }
+
+    fn observe_resources(&mut self, sample: ResourceSample) {
+        if let Some(ram) = sample.ram_bytes {
+            self.peak_ram_bytes = Some(self.peak_ram_bytes.map_or(ram, |cur| cur.max(ram)));
+        }
+        if let Some(vram) = sample.vram_bytes {
+            self.peak_vram_bytes = Some(self.peak_vram_bytes.map_or(vram, |cur| cur.max(vram)));
+        }
+        if let Some(cpu) = sample.cpu_percent
+            && cpu.is_finite()
+        {
+            self.cpu_sum += f64::from(cpu);
+            self.cpu_samples += 1;
+        }
+    }
 }
 
 impl Events {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(sampler: ResourceSampler) -> Self {
         Self {
             sender: broadcast::channel(EVENTS).0,
             runs: Arc::default(),
+            sampler,
         }
+    }
+
+    pub(crate) fn sample_resources(&self) -> ResourceSample {
+        (self.sampler)()
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.sender.subscribe()
     }
 
+    /// Emits `Event::Ended` populated with the run's aggregated elapsed time,
+    /// peak RAM/VRAM, average CPU, and total token usage.
+    pub(crate) fn end_run(&self, run: RunId, outcome: Outcome) {
+        let sample = self.sample_resources();
+        let (elapsed_ms, peak_ram_bytes, peak_vram_bytes, avg_cpu_percent, tokens) = {
+            let mut runs = self.runs.lock();
+            let record = runs.entry(run).or_insert_with(Record::new);
+            record.observe_resources(sample);
+            let avg_cpu = (record.cpu_samples > 0)
+                .then(|| (record.cpu_sum / record.cpu_samples as f64) as f32);
+            (
+                record.started.elapsed().as_millis() as u64,
+                record.peak_ram_bytes,
+                record.peak_vram_bytes,
+                avg_cpu,
+                record.tokens,
+            )
+        };
+        self.send(Event::Ended {
+            run,
+            outcome,
+            elapsed_ms,
+            peak_ram_bytes,
+            peak_vram_bytes,
+            avg_cpu_percent,
+            tokens,
+        });
+    }
+
     pub(crate) fn send(&self, event: Event) {
         let (Event::Queued { run, .. }
+        | Event::BatchStarted { run, .. }
+        | Event::BatchFinished { run, .. }
         | Event::Started { run, .. }
         | Event::Finished { run, .. }
         | Event::Failed { run, .. }
@@ -122,7 +273,9 @@ impl Events {
             let record = runs.entry(*run).or_insert_with(Record::new);
             match &event {
                 // Sent by `Pipeline::run`, on its caller's thread.
-                Event::Queued { run, steps } => {
+                Event::Queued { run, steps, .. } => {
+                    record.started = Instant::now();
+                    record.observe_resources((self.sampler)());
                     record.span = Some(info_span!(
                         "pipeline run",
                         sentry.op = "pipeline.run",
@@ -130,6 +283,17 @@ impl Events {
                         steps,
                         outcome = tracing::field::Empty,
                     ));
+                }
+                Event::BatchStarted { .. } => {
+                    record.observe_resources((self.sampler)());
+                }
+                Event::BatchFinished {
+                    tokens, resources, ..
+                } => {
+                    record.observe_resources(*resources);
+                    if let Some(usage) = tokens {
+                        record.tokens.add(*usage);
+                    }
                 }
                 Event::Started { page, stage, .. } => {
                     if let Some(span) = &record.span {
@@ -143,7 +307,21 @@ impl Events {
                         record.stages.insert((*page, *stage), stage_span);
                     }
                 }
-                Event::Finished { page, stage, .. } => {
+                Event::Finished {
+                    page,
+                    stage,
+                    batch_id,
+                    tokens,
+                    resources,
+                    ..
+                } => {
+                    record.observe_resources(*resources);
+                    // Only add tokens from non-batched steps to avoid double-counting BatchFinished.
+                    if batch_id.is_none()
+                        && let Some(usage) = tokens
+                    {
+                        record.tokens.add(*usage);
+                    }
                     record.stages.remove(&(*page, *stage));
                 }
                 Event::Failed {
@@ -197,16 +375,5 @@ impl Events {
         // A run still going when the wait is over is told as it is.
         let _ = tokio::time::timeout(wait, ended.wait_for(|ended| *ended)).await;
         Some(self.runs.lock().get(&run)?.events.clone())
-    }
-}
-
-impl Record {
-    fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            ended: watch::channel(false).0,
-            span: None,
-            stages: BTreeMap::new(),
-        }
     }
 }

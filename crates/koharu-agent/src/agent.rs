@@ -36,16 +36,15 @@ use koharu_llm::{Context, KOHARU};
 
 use crate::{Tools, tools::refusal};
 
-/// The system prompt: Koharu's own, not a setting, since it describes the
-/// tools and the project document, which Koharu owns.
-const PROMPT: &str = indoc! {"
+/// The default system prompt describing Koharu's tools and project document.
+pub const DEFAULT_PROMPT: &str = indoc! {"
     You are Koharu Agent, operating a manga translation project inside Koharu.
     The project's state when the request began is the JSON file with id project; tool results report changes since.
     Use the provided tools whenever the user asks to inspect or change the project. Never claim a change succeeded unless its tool result says it succeeded.
     All project changes are revisioned and reversible. Do not ask for permission. Continue using tools until the request is complete or cannot be completed.
     Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
 
-/// `[agent]`: the agent's model and how much it reasons.
+/// `[agent]`: the agent's model, reasoning effort, and optional prompt overrides.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 #[derive(specta::Type)]
@@ -59,6 +58,25 @@ pub struct AgentConfig {
     #[serde(with = "koharu_llm::reasoning")]
     #[specta(type = Option<String>)]
     pub reasoning: Option<Reasoning>,
+    /// Optional replacement for [`DEFAULT_PROMPT`]. Empty or `None` uses the built-in prompt.
+    pub system_prompt: Option<String>,
+    /// Extra instructions appended to the agent system prompt.
+    pub instructions: String,
+}
+
+impl AgentConfig {
+    pub fn effective_prompt(&self) -> String {
+        let base = self
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(DEFAULT_PROMPT);
+        match self.instructions.trim() {
+            "" => base.to_owned(),
+            extra => format!("{base}\n\n{extra}"),
+        }
+    }
 }
 
 impl koharu_config::Section for AgentConfig {
@@ -165,8 +183,9 @@ impl Agent {
         };
         let tools = ToolServer::new().run();
         tools.add_tools(toolset);
+        let preamble = self.config.effective_prompt();
         let mut agent = AgentBuilder::new(self.model.clone())
-            .preamble(PROMPT)
+            .preamble(&preamble)
             .tool_server_handle(tools)
             .add_hook(Window {
                 model: self.model.clone(),

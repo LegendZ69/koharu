@@ -1,16 +1,17 @@
 'use client'
 
-import { getCurrentWindow } from '@tauri-apps/api/window'
-import { useEffect, useEffectEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 
 import { ColorSamplingProvider } from '@/components/controls/ColorSampling'
+import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ActivityCenter } from '@/components/editor/ActivityCenter'
 import { CanvasWorkspace } from '@/components/editor/CanvasWorkspace'
 import { PageRail } from '@/components/editor/PageRail'
 import { Reader } from '@/components/editor/Reader'
 import { RightSidebar } from '@/components/editor/RightSidebar'
-import { useImportPages } from '@/lib/queries'
+import { send, useImportPages } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
+import { commands } from '@koharu/ipc/protocol'
 import {
   ResizableHandle,
   ResizablePanel,
@@ -22,17 +23,14 @@ import {
  * Clip Studio Paint's panels do, so a larger window's width goes to the canvas; the widths a user
  * drags to are remembered. Reading shows the reader alone, without either. */
 export function Editor() {
+  const { t } = useTranslation()
   const reading = useKoharuStore((state) => state.reading)
   const { importPages } = useImportPages()
-  // The interface renders off-screen, so the page never sees a drag from the system: the window
-  // takes the files and folders dropped on it and tells their paths.
-  const drop = useEffectEvent((paths: string[]) => importPages({ paths }))
-  useEffect(() => {
-    const unlisten = getCurrentWindow().onDragDropEvent(({ payload }) => {
-      if (payload.type === 'drop') drop(payload.paths)
-    })
-    return () => void unlisten.then((stop) => stop())
-  }, [])
+  const { dragging, count } = useFileDrop((paths) => {
+    const hasProject = paths.some((path) => path.toLowerCase().endsWith('.khr'))
+    if (hasProject) send(commands.openPaths, paths)
+    else importPages({ paths })
+  })
   const layout = useDefaultLayout({
     id: 'editor',
     storage: typeof window === 'undefined' ? undefined : window.localStorage,
@@ -41,6 +39,11 @@ export function Editor() {
   return (
     <ColorSamplingProvider>
       <div className='relative min-h-0 flex-1 bg-transparent'>
+        <DropOverlay
+          active={dragging}
+          title={count > 1 ? t('drop.editorTitleMany', { count }) : t('drop.editorTitle')}
+          description={t('drop.editorDescription')}
+        />
         <ActivityCenter />
         {reading ? (
           <Reader />

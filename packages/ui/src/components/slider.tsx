@@ -22,7 +22,7 @@ function Slider<Value extends number | readonly number[]>({
 
   return (
     <SliderPrimitive.Root
-      className={cn('data-horizontal:w-full data-vertical:h-full', className)}
+      className={cn('w-full data-vertical:h-full data-vertical:w-auto', className)}
       data-slot='slider'
       defaultValue={defaultValue}
       value={value}

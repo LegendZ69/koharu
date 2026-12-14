@@ -2731,3 +2731,62 @@ fn an_input_methods_composition_shows_until_it_commits() {
     };
     assert_eq!(layer(&fixture, added)["content"], json!([{"insert": "你"}]));
 }
+
+#[test]
+fn continuous_edge_scroll_steps_page_only_past_edge_when_enabled() {
+    let Some(mut fixture) = fixture((400, 1000), Vec::new()) else {
+        return;
+    };
+    let canvas = &mut fixture.canvas;
+    canvas.set_viewport(Rect::new(0.0, 0.0, 400.0, 500.0), 1.0);
+    canvas.fit_width();
+
+    let scroll_event = |dy: f64, modifiers: Modifiers| {
+        PointerEvent::Scroll(PointerScrollEvent {
+            pointer: PointerInfo {
+                pointer_id: Some(PointerId::PRIMARY),
+                persistent_device_id: None,
+                pointer_type: PointerType::Mouse,
+            },
+            delta: ScrollDelta::PixelDelta((0.0, dy).into()),
+            state: PointerState {
+                position: (200.0, 250.0).into(),
+                modifiers,
+                scale_factor: 1.0,
+                ..PointerState::default()
+            },
+        })
+    };
+
+    // Disabled by default: scrolling past the bottom never steps the page.
+    let effects = canvas
+        .input(scroll_event(900.0, Modifiers::default()))
+        .expect("scroll");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::StepPage(_))));
+
+    // Enabled: first scroll clamps cleanly at the bottom edge of the page.
+    canvas.fit_width();
+    canvas.set_scroll_pages(true);
+    let effects = canvas
+        .input(scroll_event(700.0, Modifiers::default()))
+        .expect("scroll to bottom");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::StepPage(_))));
+    assert!((canvas.camera().translation.y - (-500.0)).abs() < 1e-6);
+
+    // Scrolling further past the bottom edge triggers StepPage(1).
+    let effects = canvas
+        .input(scroll_event(150.0, Modifiers::default()))
+        .expect("overscroll");
+    assert!(effects.iter().any(|e| matches!(e, Effect::StepPage(1))));
+
+    // Modifier-held scroll zooms rather than stepping pages.
+    let zoom_modifier = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+    let effects = canvas
+        .input(scroll_event(200.0, zoom_modifier))
+        .expect("zoom scroll");
+    assert!(!effects.iter().any(|e| matches!(e, Effect::StepPage(_))));
+}

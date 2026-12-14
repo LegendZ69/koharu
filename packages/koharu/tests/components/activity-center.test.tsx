@@ -80,11 +80,49 @@ describe('pipeline job actions', () => {
     const run = vi.spyOn(commands, 'runPipeline').mockResolvedValue(12)
     const showPage = vi.spyOn(commands, 'show').mockResolvedValue(null)
 
-    receivePipeline({ kind: 'queued', run: 7, steps: 2 })
-    receivePipeline({ kind: 'started', run: 7, page: 'p1', stage: 'detect' })
-    receivePipeline({ kind: 'queued', run: 8, steps: 1 })
-    receivePipeline({ kind: 'failed', run: 8, page: 'p2', stage: 'translate', reason: 'blocked' })
-    receivePipeline({ kind: 'ended', run: 8, outcome: { kind: 'done' } })
+    receivePipeline({
+      kind: 'queued',
+      run: 7,
+      pages: ['p1', 'p2'],
+      stages: ['detect'],
+      steps: 2,
+      started_at_ms: 0,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 7,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      started_at_ms: 1,
+    })
+    receivePipeline({
+      kind: 'queued',
+      run: 8,
+      pages: ['p2'],
+      stages: ['translate'],
+      steps: 1,
+      started_at_ms: 2,
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 8,
+      page: 'p2',
+      stage: 'translate',
+      batch_id: null,
+      elapsed_ms: 10,
+      reason: 'blocked',
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 8,
+      outcome: { kind: 'done' },
+      elapsed_ms: 10,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
     show()
 
     fireEvent.click(screen.getByRole('button', { name: translations.activity.stop }))

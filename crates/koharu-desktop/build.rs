@@ -1,0 +1,96 @@
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let line = text.lines().next().unwrap_or("").trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+fn env_or_git(name: &str, dir: &Path, args: &[&str]) -> String {
+    println!("cargo:rerun-if-env-changed={name}");
+    if let Ok(value) = env::var(name) {
+        let trimmed = value.lines().next().unwrap_or("").trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    git(dir, args).unwrap_or_default()
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+
+    if let Some(git_dir) = git(&manifest_dir, &["rev-parse", "--absolute-git-dir"]) {
+        let git_dir = PathBuf::from(git_dir);
+        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join("packed-refs").display()
+        );
+        if let Some(symbolic) = git(&manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
+            println!(
+                "cargo:rerun-if-changed={}",
+                git_dir.join(symbolic).display()
+            );
+        }
+        let upstream_ref = git_dir.join("refs/remotes/upstream/main");
+        if upstream_ref.exists() {
+            println!("cargo:rerun-if-changed={}", upstream_ref.display());
+        }
+    }
+    println!("cargo:rerun-if-env-changed=KOHARU_FORK_UPDATER_PUBKEY");
+
+    let commit = env_or_git("KOHARU_GIT_COMMIT", &manifest_dir, &["rev-parse", "HEAD"]);
+    let short_commit = if commit.len() >= 7 {
+        commit[..7].to_owned()
+    } else {
+        git(&manifest_dir, &["rev-parse", "--short=7", "HEAD"]).unwrap_or_default()
+    };
+
+    let mut branch = env_or_git(
+        "KOHARU_GIT_BRANCH",
+        &manifest_dir,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    );
+    if branch == "HEAD" {
+        branch = env::var("GITHUB_REF_NAME")
+            .ok()
+            .filter(|_| env::var("GITHUB_REF_TYPE").ok().as_deref() == Some("branch"))
+            .unwrap_or_default();
+    }
+
+    let commit_date = git(&manifest_dir, &["log", "-1", "--format=%cI"]).unwrap_or_default();
+    let commit_message = git(&manifest_dir, &["log", "-1", "--format=%s"]).unwrap_or_default();
+    let upstream_base = env_or_git(
+        "KOHARU_UPSTREAM_BASE_COMMIT",
+        &manifest_dir,
+        &["merge-base", "HEAD", "upstream/main"],
+    );
+    let dirty = git(
+        &manifest_dir,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .is_some();
+    let workspace_dir = git(&manifest_dir, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+
+    println!("cargo:rustc-env=KOHARU_GIT_COMMIT={commit}");
+    println!("cargo:rustc-env=KOHARU_GIT_SHORT_COMMIT={short_commit}");
+    println!("cargo:rustc-env=KOHARU_GIT_BRANCH={branch}");
+    println!("cargo:rustc-env=KOHARU_GIT_COMMIT_DATE={commit_date}");
+    println!("cargo:rustc-env=KOHARU_GIT_COMMIT_MESSAGE={commit_message}");
+    println!("cargo:rustc-env=KOHARU_UPSTREAM_BASE_COMMIT={upstream_base}");
+    println!("cargo:rustc-env=KOHARU_GIT_DIRTY={dirty}");
+    println!("cargo:rustc-env=KOHARU_WORKSPACE_DIR={workspace_dir}");
+}

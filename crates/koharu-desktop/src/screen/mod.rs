@@ -335,6 +335,24 @@ impl Screen {
         });
     }
 
+    pub fn set_scroll_pages(&self, scroll_pages: bool) {
+        self.change(move |main| {
+            main.settings.scroll_pages = scroll_pages;
+            if let Some(canvas) = &mut main.canvas {
+                canvas.set_scroll_pages(scroll_pages);
+            }
+        });
+    }
+
+    /// Scrolls the canvas by `delta` CSS pixels.
+    pub fn scroll(&self, delta: Vec2) {
+        self.change(move |main| {
+            if let Some(canvas) = &mut main.canvas {
+                canvas.scroll_by(delta);
+            }
+        });
+    }
+
     pub fn set_rulers(&self, rulers: bool) {
         self.change(move |main| {
             main.settings.rulers = rulers;
@@ -548,6 +566,7 @@ struct Settings {
     colors: Colors,
     story: Story,
     original: bool,
+    scroll_pages: bool,
     rulers: bool,
     grid: Grid,
 }
@@ -605,6 +624,7 @@ impl Main {
             canvas.set_colors(settings.colors);
             canvas.set_story(settings.story);
             canvas.set_original(settings.original);
+            canvas.set_scroll_pages(settings.scroll_pages);
             canvas.set_rulers(settings.rulers);
             canvas.set_grid(settings.grid);
             canvas

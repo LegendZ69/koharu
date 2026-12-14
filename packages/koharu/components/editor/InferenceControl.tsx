@@ -1,22 +1,42 @@
 'use client'
 
-import { Bot, Check, ChevronDown, ChevronRight, Play, Settings, Sparkles } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Play,
+  RotateCcw,
+  Settings,
+  Sparkles,
+} from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MenuPanel } from '@/components/controls/MenuPanel'
 import { ModelPicker } from '@/components/controls/ModelPicker'
 import { OutputPicker } from '@/components/controls/OutputPicker'
+import { NumberField } from '@/components/preferences/PreferenceFields'
 import { modelName, vendorOf } from '@/lib/models'
-import { useModels, usePreferences, useSavePreferences } from '@/lib/queries'
+import { send, useModels, usePreferences, useProject, useSavePreferences } from '@/lib/queries'
 import { pipelineStages, useKoharuStore, type PipelineScope } from '@/lib/store'
 import { languageName } from '@/lib/translation'
-import type { Model, Preferences, Stage, TranslatorConfig } from '@koharu/ipc/protocol'
+import {
+  commands,
+  type Batching,
+  type Model,
+  type Preferences,
+  type Stage,
+  type TranslatorConfig,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
 
-type SelectorView = 'root' | 'model' | 'scope' | 'stages' | 'output'
+type SelectorView = 'root' | 'model' | 'scope' | 'stages' | 'output' | 'batching'
+
+const batchModes: readonly Batching['mode'][] = ['auto', 'single', 'halving', 'all', 'custom']
 
 export function InferenceControl({
   onRun,
@@ -28,16 +48,36 @@ export function InferenceControl({
   untranslatedCount?: number
 }) {
   const { t } = useTranslation()
+  const project = useProject().data
   const scope = useKoharuStore((state) => state.processingScope)
   const stages = useKoharuStore((state) => state.processingStages)
   const setScope = useKoharuStore((state) => state.setProcessingScope)
   const setStages = useKoharuStore((state) => state.setProcessingStages)
   const jobs = useKoharuStore((state) => state.jobs)
+  const dismissJob = useKoharuStore((state) => state.dismissJob)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
   const running = Object.values(jobs).find((job) => job.state === 'running') ?? null
   const unavailable =
     (scope === 'selected-pages' && selectedPages.length === 0) ||
     (scope === 'untranslated-pages' && untranslatedCount === 0)
+
+  const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+  const failedJobs = Object.values(jobs).filter(
+    (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
+  )
+  const retryablePages = [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
+    pageIds.has(id),
+  )
+  const retryStages = pipelineStages.filter((stage) =>
+    failedJobs.some((job) => job.failedStages.includes(stage)),
+  )
+
+  const retryFailed = () => {
+    if (retryablePages.length === 0) return
+    const targetStages = retryStages.length > 0 ? retryStages : stages
+    for (const job of failedJobs) dismissJob(String(job.id))
+    send(commands.runPipeline, { pages: retryablePages }, targetStages)
+  }
 
   return (
     <div className='flex items-center gap-1'>
@@ -62,6 +102,30 @@ export function InferenceControl({
         <Play className='size-3' />
         <span>{t('inference.run')}</span>
       </Button>
+
+      {retryablePages.length > 0 && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 gap-1 rounded-lg px-2 text-[11px]'
+                disabled={disabled}
+                aria-label={t('inference.retryFailed', { count: retryablePages.length })}
+                onClick={retryFailed}
+              />
+            }
+          >
+            <RotateCcw className='size-3' />
+            <span>{t('activity.retry')}</span>
+          </TooltipTrigger>
+          <TooltipContent side='bottom'>
+            {t('inference.retryFailed', { count: retryablePages.length })}
+          </TooltipContent>
+        </Tooltip>
+      )}
     </div>
   )
 }
@@ -90,6 +154,7 @@ function RuntimeSelector({
   const models = useModels()
   const saveModel = useSavePreferences()
   const saveOutput = useSavePreferences()
+  const saveBatching = useSavePreferences()
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
   const translator = preferences?.pipeline.translator ?? null
   const model = translator?.model || null
@@ -97,6 +162,12 @@ function RuntimeSelector({
   const modelLabel = model ? modelName(choices, model) : t('inference.noModel')
   const target = translator?.target
   const outputLabel = target ? languageName(target, i18n.language) : t('inference.notSet')
+  const batching: Batching = translator?.batching ?? { mode: 'single' }
+  const customPages = batching.mode === 'custom' ? batching.pages : 4
+  const batchingLabel =
+    batching.mode === 'custom'
+      ? t('inference.batchingCustomShort', { count: batching.pages })
+      : t(`settings.pipeline.translator.batchModes.${batching.mode}`)
 
   /** The preferences with the translator's section changed. */
   const withTranslator = (preferences: Preferences, change: Partial<TranslatorConfig>) => ({
@@ -132,6 +203,21 @@ function RuntimeSelector({
     saveOutput.mutate(withTranslator(preferences, { target: next }))
   }
 
+  const chooseBatching = (mode: Batching['mode']) => {
+    if (!preferences || saveBatching.isPending) return
+    const next: Batching =
+      mode === 'custom' ? { mode: 'custom', pages: Math.max(1, customPages) } : { mode }
+    saveBatching.mutate(withTranslator(preferences, { batching: next }))
+    if (mode !== 'custom') setView('root')
+  }
+
+  const updateCustomPages = (pages: number | null) => {
+    if (!preferences || pages === null) return
+    saveBatching.mutate(
+      withTranslator(preferences, { batching: { mode: 'custom', pages: Math.max(1, pages) } }),
+    )
+  }
+
   const toggleStage = (stage: Stage) => {
     if (stages.includes(stage)) {
       if (stages.length > 1) onStagesChange(stages.filter((candidate) => candidate !== stage))
@@ -161,7 +247,7 @@ function RuntimeSelector({
         <ChevronDown className='size-3 shrink-0' />
       </PopoverTrigger>
 
-      <PopoverContent align='start' sideOffset={4} className='w-64 gap-0 overflow-hidden p-1'>
+      <PopoverContent align='end' sideOffset={4} className='w-72 gap-0 overflow-hidden p-1'>
         {view === 'root' && (
           <div className='grid gap-0.5' aria-label={t('inference.shortcuts')}>
             <SelectorRow
@@ -188,6 +274,11 @@ function RuntimeSelector({
               value={outputLabel}
               onClick={() => setView('output')}
             />
+            <SelectorRow
+              label={t('inference.batching')}
+              value={batchingLabel}
+              onClick={() => setView('batching')}
+            />
             <div className='my-1 border-t border-border/70' />
             <Button
               type='button'
@@ -196,7 +287,7 @@ function RuntimeSelector({
               className='h-7 justify-start gap-2 rounded-md px-2 text-[11px] font-normal text-muted-foreground hover:bg-primary/10 hover:text-foreground'
               onClick={() => {
                 setOpen(false)
-                setSettingsOpen(true)
+                setSettingsOpen(true, 'translation')
               }}
             >
               <Settings className='size-3.5' /> {t('menu.settings')}
@@ -279,6 +370,37 @@ function RuntimeSelector({
             onChange={chooseOutput}
           />
         )}
+
+        {view === 'batching' && translator && (
+          <MenuPanel title={t('inference.batching')} onBack={() => setView('root')}>
+            <div className='grid min-w-0 gap-0.5'>
+              {batchModes.map((mode) => (
+                <SelectorOption
+                  key={mode}
+                  value={mode}
+                  label={t(`settings.pipeline.translator.batchModes.${mode}`)}
+                  detail={t(`settings.translation.batchingModeDescriptions.${mode}`)}
+                  selected={batching.mode === mode}
+                  disabled={saveBatching.isPending}
+                  onSelect={chooseBatching}
+                />
+              ))}
+              {batching.mode === 'custom' && (
+                <div className='mt-1 border-t border-border/60 px-2 pt-2 pb-1'>
+                  <NumberField
+                    label={t('settings.pipeline.translator.batchPages')}
+                    value={batching.pages}
+                    min={1}
+                    max={100}
+                    step={1}
+                    integer
+                    onChange={updateCustomPages}
+                  />
+                </div>
+              )}
+            </div>
+          </MenuPanel>
+        )}
       </PopoverContent>
     </Popover>
   )
@@ -347,13 +469,23 @@ function SelectorOption<Value extends string>({
 /** The models to pick from, with the one the preferences hold first when the list lacks it. */
 function availableModels(selected: string | null, models: Model[]): Model[] {
   if (!selected || models.some((model) => model.reference === selected)) return models
+  const vendor = vendorOf(selected)
   return [
     {
       reference: selected,
       name: selected,
-      vendor: vendorOf(selected),
+      vendor,
       images: false,
       tools: false,
+      context_window: null,
+      max_output_tokens: null,
+      reasoning: false,
+      reasoning_levels: [],
+      reasoning_source: 'none',
+      kind: null,
+      local: vendor === 'koharu' || vendor === 'ollama' || vendor === 'lmstudio',
+      input_price: null,
+      output_price: null,
     },
     ...models,
   ]

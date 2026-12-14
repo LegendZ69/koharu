@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AppWindow,
+  ArrowUpDown,
   Copy,
   ExternalLink,
   Folder,
@@ -15,10 +16,12 @@ import {
   Plus,
   Settings,
   Trash2,
+  Upload,
 } from 'lucide-react'
-import { useRef, useState, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ListSearch } from '@/components/controls/PickerSearch'
 import { Gallery } from '@/components/start/Gallery'
 import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
@@ -63,6 +66,8 @@ import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
+const emptyProjects: string[] = []
+
 export function StartView() {
   const { t } = useTranslation()
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
@@ -70,14 +75,31 @@ export function StartView() {
   const setGalleryOpen = useKoharuStore((state) => state.setGalleryOpen)
   const setReading = useKoharuStore((state) => state.setReading)
   const list = useProjects()
-  const projects = list.data ?? []
+  const projects = list.data ?? emptyProjects
   const [query, setQuery] = useState('')
+  const [sort, setSort] = useState<'recent' | 'name-asc' | 'name-desc'>('recent')
   const filter = useComboboxFilter()
-  const matches = projects.filter((project) => filter.contains(project, query))
+  const matches = useMemo(() => {
+    const filtered = projects.filter((project) => filter.contains(project, query))
+    if (sort === 'recent') return filtered
+    return [...filtered].sort((a, b) =>
+      sort === 'name-asc'
+        ? a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+        : b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }),
+    )
+  }, [filter, projects, query, sort])
   const [name, setName] = useState('')
   const [projectToDelete, setProjectToDelete] = useState<string | null>(null)
   const [projectToRename, setProjectToRename] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
+  const dropping = useMutation({
+    mutationFn: (paths: string[]) => commands.openPaths(paths),
+    onMutate: () => setReading(false),
+    onSuccess: () => refresh(projectsKey, projectKey, pageKey),
+  })
+  const { dragging, count: dropCount } = useFileDrop((paths) => {
+    if (!dropping.isPending) dropping.mutate(paths)
+  }, !galleryOpen)
   const creation = useMutation({
     mutationFn: (projectName: string) => commands.create(projectName),
     onMutate: () => setReading(false),
@@ -135,7 +157,8 @@ export function StartView() {
     openingInNewWindow.isPending ||
     deletion.isPending ||
     renaming.isPending ||
-    duplicating.isPending
+    duplicating.isPending ||
+    dropping.isPending
 
   const createProject = (event: FormEvent) => {
     event.preventDefault()
@@ -147,7 +170,14 @@ export function StartView() {
     <>
       {/* The page scrolls only in a window too short for the panel, which otherwise fills the
           window, its list scrolling inside it. */}
-      <main className='min-h-0 flex-1 overflow-y-auto bg-[var(--surface-canvas)]'>
+      <main className='relative min-h-0 flex-1 overflow-y-auto bg-[var(--surface-canvas)]'>
+        <DropOverlay
+          active={dragging}
+          title={
+            dropCount > 1 ? t('drop.startTitleMany', { count: dropCount }) : t('drop.startTitle')
+          }
+          description={t('drop.startDescription')}
+        />
         <section
           className='mx-auto flex min-h-full w-full max-w-[960px] flex-col px-6 py-10 sm:px-10 sm:py-14'
           aria-labelledby='start-title'
@@ -244,9 +274,15 @@ export function StartView() {
                 </Button>
               </form>
 
-              <p className='mt-auto pt-8 text-[10px] leading-4 text-muted-foreground'>
-                {t('start.storageHint')}
-              </p>
+              <div className='mt-auto space-y-2 pt-8'>
+                <div className='flex items-center gap-2 rounded-xl border border-dashed border-border/80 bg-background/40 px-3 py-2 text-[10px] text-muted-foreground'>
+                  <Upload className='size-3.5 shrink-0 text-primary/80' />
+                  <span>{t('drop.startHint')}</span>
+                </div>
+                <p className='text-[10px] leading-4 text-muted-foreground'>
+                  {t('start.storageHint')}
+                </p>
+              </div>
             </aside>
 
             <section
@@ -262,12 +298,47 @@ export function StartView() {
                 </span>
                 <div className='ml-auto flex items-center gap-1.5'>
                   {projects.length > 0 && (
-                    <ListSearch
-                      query={query}
-                      label={t('start.search')}
-                      className='w-48'
-                      onChange={setQuery}
-                    />
+                    <>
+                      <ListSearch
+                        query={query}
+                        label={t('start.search')}
+                        className='w-44'
+                        onChange={setQuery}
+                      />
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <DropdownMenuTrigger
+                                render={
+                                  <Button
+                                    type='button'
+                                    variant='ghost'
+                                    size='icon-sm'
+                                    className='size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
+                                    aria-label={t('start.sort.label')}
+                                  />
+                                }
+                              >
+                                <ArrowUpDown className='size-3.5' />
+                              </DropdownMenuTrigger>
+                            }
+                          />
+                          <TooltipContent side='bottom'>{t('start.sort.label')}</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align='end' className='w-36'>
+                          {(['recent', 'name-asc', 'name-desc'] as const).map((option) => (
+                            <DropdownMenuItem
+                              key={option}
+                              className={sort === option ? 'font-medium text-primary' : undefined}
+                              onClick={() => setSort(option)}
+                            >
+                              {t(`start.sort.${option}`)}
+                            </DropdownMenuItem>
+                          ))}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </>
                   )}
                   <Tooltip>
                     <TooltipTrigger

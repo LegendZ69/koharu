@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
-import { receiveDownload, receivePipeline, untranslatedPageIds, useKoharuStore } from '@/lib/store'
+import {
+  estimateJobEtaMs,
+  receiveDownload,
+  receivePipeline,
+  untranslatedPageIds,
+  useKoharuStore,
+} from '@/lib/store'
 import type { PageSummary } from '@koharu/ipc/protocol'
 
 const page = (id: string, texts: number, translated: number): PageSummary => ({
@@ -42,14 +48,137 @@ describe('editor state', () => {
 
   it('deduplicates failed pages and preserves failed stages in pipeline order', () => {
     useKoharuStore.setState({ jobs: {} })
-    receivePipeline({ kind: 'queued', run: 4, steps: 3 })
-    receivePipeline({ kind: 'failed', run: 4, page: 'p2', stage: 'translate', reason: 'timeout' })
-    receivePipeline({ kind: 'failed', run: 4, page: 'p2', stage: 'recognize', reason: 'oom' })
-    receivePipeline({ kind: 'ended', run: 4, outcome: { kind: 'done' } })
+    receivePipeline({
+      kind: 'queued',
+      run: 4,
+      pages: ['p2'],
+      stages: ['recognize', 'translate'],
+      steps: 3,
+      started_at_ms: 0,
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 4,
+      page: 'p2',
+      stage: 'translate',
+      batch_id: null,
+      elapsed_ms: 5,
+      reason: 'timeout',
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 4,
+      page: 'p2',
+      stage: 'recognize',
+      batch_id: null,
+      elapsed_ms: 5,
+      reason: 'oom',
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 4,
+      outcome: { kind: 'done' },
+      elapsed_ms: 10,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
     expect(useKoharuStore.getState().jobs['4']).toMatchObject({
       state: 'failed',
       failed: ['p2'],
       failedStages: ['recognize', 'translate'],
     })
+  })
+
+  it('tracks stage, batch, and page telemetry and computes overlapped lane ETA', () => {
+    useKoharuStore.setState({ jobs: {} })
+    receivePipeline({
+      kind: 'queued',
+      run: 9,
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['detect', 'translate'],
+      steps: 6,
+      started_at_ms: 1000,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 9,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      started_at_ms: 1000,
+    })
+    receivePipeline({
+      kind: 'finished',
+      run: 9,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      elapsed_ms: 500,
+      queue_wait_ms: 20,
+      inference_ms: 480,
+      tokens: null,
+      resources: { cpu_percent: 45, ram_bytes: 500_000_000, vram_bytes: 1_000_000_000 },
+    })
+    receivePipeline({
+      kind: 'batch_started',
+      run: 9,
+      batch_id: 1,
+      stage: 'translate',
+      pages: ['p1'],
+      model: 'google/gemini-2.5-flash',
+      started_at_ms: 1500,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 9,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: 1,
+      started_at_ms: 1500,
+    })
+    receivePipeline({
+      kind: 'batch_finished',
+      run: 9,
+      batch_id: 1,
+      stage: 'translate',
+      pages: ['p1'],
+      elapsed_ms: 1200,
+      queue_wait_ms: 0,
+      tokens: { input: 1000, output: 300, cached: 200 },
+      resources: { cpu_percent: 15, ram_bytes: 520_000_000, vram_bytes: 1_000_000_000 },
+      split: false,
+    })
+    receivePipeline({
+      kind: 'finished',
+      run: 9,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: 1,
+      elapsed_ms: 1200,
+      queue_wait_ms: 0,
+      inference_ms: 1200,
+      tokens: { input: 1000, output: 300, cached: 200 },
+      resources: { cpu_percent: 15, ram_bytes: 520_000_000, vram_bytes: 1_000_000_000 },
+    })
+
+    const job = useKoharuStore.getState().jobs['9']!
+    expect(job.completed).toBe(2)
+    expect(job.tokens).toEqual({ input: 1000, output: 300, cached: 200 })
+    expect(job.batches).toHaveLength(1)
+    expect(job.batches[0]).toMatchObject({
+      batchId: 1,
+      stage: 'translate',
+      state: 'done',
+      model: 'google/gemini-2.5-flash',
+    })
+    expect(job.pageStats['p1']?.elapsedMs).toBe(1700)
+    // Remaining: detect has 2 * 500 = 1000ms (GPU lane), translate has 2 * 1200 = 2400ms (LLM lane).
+    // Overlapped critical path is max(1000, 2400) = 2400ms (not 3400ms!).
+    const eta = estimateJobEtaMs(job, 2700)
+    expect(eta.perStageMs.detect).toBe(1000)
+    expect(eta.perStageMs.translate).toBe(2400)
+    expect(eta.overallMs).toBe(2400)
   })
 })

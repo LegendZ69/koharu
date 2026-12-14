@@ -25,7 +25,7 @@ export type Account = {
   name: string | null
 }
 
-/**  `[agent]`: the agent's model and how much it reasons. */
+/**  `[agent]`: the agent's model, reasoning effort, and optional prompt overrides. */
 export type AgentConfig = {
   /**  A `vendor/model` reference, as koharu-llm connects one. */
   model?: string | null
@@ -36,6 +36,10 @@ export type AgentConfig = {
    *  can't stop reasoning.
    */
   reasoning?: string | null
+  /**  Optional replacement for [`DEFAULT_PROMPT`]. Empty or `None` uses the built-in prompt. */
+  system_prompt?: string | null
+  /**  Extra instructions appended to the agent system prompt. */
+  instructions?: string
 }
 
 /**
@@ -163,6 +167,25 @@ export type Brush = {
   color: Rgba
 }
 
+export type BuildInfo = {
+  version: string
+  commit: string | null
+  shortCommit: string | null
+  branch: string | null
+  commitDate: string | null
+  commitMessage: string | null
+  upstreamBaseCommit: string | null
+  dirty: boolean
+  target: string | null
+  bundleType: string | null
+  canInstallInApp: boolean
+  isDev: boolean
+  /**  Local git checkout directory if this binary was built from source and still exists. */
+  workspaceDir: string | null
+  /**  Whether local git fetch/pull/changelog operations are available. */
+  hasLocalGit: boolean
+}
+
 /**
  *  Where the page shows, for the interface over the canvas: a page point `p`
  *  sits at `p * zoom + (x, y)` in device-independent pixels from the
@@ -204,6 +227,20 @@ export type Change = {
    */
   layers: LayerId[]
   history: History
+}
+
+export type ChangelogDetails = {
+  repo: RepoKind
+  baseRef: string
+  headRef: string
+  status: CommitComparisonStatus
+  aheadBy: number
+  behindBy: number
+  totalCommits: number
+  commits: CommitInfo[]
+  releases: ReleaseEntry[]
+  files: DiffFile[]
+  truncated: boolean
 }
 
 export type ChapterLink = {
@@ -258,6 +295,36 @@ export type Colors = {
   ruler_ink: Rgba
 }
 
+export type CommitCheck = {
+  latest: CommitInfo
+  status: CommitComparisonStatus
+  behindBy: number | null
+  aheadBy: number | null
+  compareUrl: string | null
+  recentCommits: CommitInfo[]
+}
+
+export type CommitComparisonStatus = 'upToDate' | 'behind' | 'ahead' | 'diverged' | 'unknown'
+
+export type CommitDetail = {
+  commit: CommitInfo
+  additions: number
+  deletions: number
+  totalChanges: number
+  files: DiffFile[]
+  truncated: boolean
+}
+
+export type CommitInfo = {
+  sha: string
+  shortSha: string
+  message: string
+  body: string | null
+  author: string
+  date: string
+  url: string
+}
+
 /**
  *  A layer's kind and what that kind holds. In JSON its fields sit beside the
  *  layer's own, tagged by `kind`.
@@ -293,6 +360,17 @@ export type Created =
   | { kind: 'page'; id: PageId; label: string | null }
   | { kind: 'layer'; id: LayerId; label: string | null }
 
+/**
+ *  Built-in default prompt templates shown in Settings so users can inspect,
+ *  customize, or reset any prompt without guessing internal wording.
+ */
+export type DefaultPrompts = {
+  translate_system: string
+  translate_batch_system: string
+  inpaint: string
+  agent_system: string
+}
+
 /**  The detectors, by id in the section and by name. */
 export type Detector = 'koharu-layout-highres'
 
@@ -308,6 +386,35 @@ export type DetectorConfig = {
   /**  How far a block's mask reaches past its glyphs, in pixels, or a few. */
   dilation?: number | null
   thresholds?: Thresholds
+}
+
+export type DeviceResources = {
+  name: string
+  backend: string
+  selected: boolean
+  unified_memory: boolean
+  /**  GPU memory allocated by this process (e.g. Metal `currentAllocatedSize`), when known. */
+  process_memory_used_bytes: number | null
+  /**  Total GPU / VRAM currently in use. */
+  memory_used_bytes: number | null
+  /**  Total GPU VRAM or recommended working set budget. */
+  memory_budget_bytes: number | null
+  /**  Overall GPU device utilization (0..100), when known. */
+  utilization_percent: number | null
+  /**  Renderer / compute utilization (Apple Silicon IOKit), when known. */
+  renderer_utilization_percent: number | null
+  /**  Tiler utilization (Apple Silicon IOKit), when known. */
+  tiler_utilization_percent: number | null
+}
+
+export type DiffFile = {
+  filename: string
+  previousFilename: string | null
+  status: string
+  additions: number
+  deletions: number
+  changes: number
+  patch: string | null
 }
 
 export type Direction = 'horizontal' | 'vertical'
@@ -351,6 +458,13 @@ export type Endpoint = {
    *  cuts it off.
    */
   context_window?: number | null
+  /**
+   *  The Google Cloud project ID for Vertex AI (optional when included in the
+   *  service account JSON or when using Vertex AI Express Mode).
+   */
+  project?: string | null
+  /**  The Google Cloud location for Vertex AI, such as `global` or `us-central1`. */
+  location?: string | null
 }
 
 /**  A command's failure, as its message with its causes. */
@@ -462,6 +576,22 @@ export type Frame =
     } & { box?: never })
 
 /**
+ *  Optional generation / sampling parameters for translation requests.
+ *  Unset (`None`) fields leave the model or provider's default untouched.
+ */
+export type GenerationSettings = {
+  temperature?: number | null
+  top_p?: number | null
+  top_k?: number | null
+  /**  Maximum output tokens per page (scaled by page count in multi-page batches). */
+  max_tokens?: number | null
+  min_p?: number | null
+  repeat_penalty?: number | null
+  frequency_penalty?: number | null
+  presence_penalty?: number | null
+}
+
+/**
  *  Photoshop's grid, over the page and for a drag to snap to: a line every
  *  `every` page pixels from the page's top left, each span cut into
  *  `subdivisions`. Its spacing is the host's; until the host sets one there
@@ -552,6 +682,8 @@ export type InpainterConfig = {
    */
   prompt?: string
 }
+
+export type InstallMethod = 'tauriUpdater' | 'directAsset'
 
 /**
  *  The kind of face a text is lettered in, as its source's was: one of the
@@ -678,6 +810,12 @@ export type Listing = {
   next: string | null
 }
 
+export type LoadedModelInfo = {
+  stage: string
+  name: string
+  device: string
+}
+
 /**  How far a chapter's loading went, which the `chapter` event carries. */
 export type Loading = {
   /**
@@ -688,6 +826,14 @@ export type Loading = {
   total: number
   /**  Why it stopped, when it failed. */
   error: string | null
+}
+
+export type LocalUpdateResult = {
+  updated: boolean
+  summary: string
+  previousCommit: string | null
+  newCommit: string | null
+  needsRebuild: boolean
 }
 
 /**
@@ -720,6 +866,27 @@ export type Model = {
   images: boolean
   /**  Whether it calls tools, as the agent needs. */
   tools: boolean
+  /**  Maximum context / input tokens reported by the provider or models.dev catalog. */
+  context_window: number | null
+  /**  Maximum output tokens reported by the provider or models.dev catalog. */
+  max_output_tokens: number | null
+  /**  Whether the model supports reasoning. */
+  reasoning: boolean
+  /**
+   *  Verified reasoning levels from the catalog (e.g. `["off", "low", "medium", "high"]`),
+   *  empty when the catalog doesn't enumerate them or the model does not reason.
+   */
+  reasoning_levels: string[]
+  /**  Where reasoning metadata came from: `"listed"`, `"unknown"`, or `"none"`. */
+  reasoning_source: string
+  /**  Catalog model kind (e.g. `"translation"`), if specified. */
+  kind: string | null
+  /**  Whether this model runs locally on the user's machine. */
+  local: boolean
+  /**  Input price in USD per million tokens, if known. */
+  input_price: number | null
+  /**  Output price in USD per million tokens, if known. */
+  output_price: number | null
 }
 
 /**  What `add_layer` takes, with every default a new layer gets. */
@@ -952,21 +1119,83 @@ export type PipelineConfig = {
 }
 
 /**
- *  A run was queued, a stage started, finished, or failed on a page, or a run
- *  ended. A stage starts when the GPU takes it, or for a hosted translation
- *  when it's sent.
+ *  A run was queued, a batch or page stage started, finished, or failed, or a
+ *  run ended. A stage starts when the GPU takes it, or for a hosted
+ *  translation when it's sent.
  */
 export type PipelineEvent =
-  /**
-   *  The run's first event: the page stages it does, each of which starts
-   *  once, and finishes or fails, unless the run ends first.
-   */
-  | { kind: 'queued'; run: RunId; steps: number }
-  | { kind: 'started'; run: RunId; page: PageId; stage: Stage }
-  | { kind: 'finished'; run: RunId; page: PageId; stage: Stage }
+  /**  The run's first event: the pages and stages it will execute. */
+  | {
+      kind: 'queued'
+      run: RunId
+      pages: PageId[]
+      stages: Stage[]
+      steps: number
+      started_at_ms: number
+    }
+  /**  A multi-page or single-page batch (OCR or translation) started. */
+  | {
+      kind: 'batch_started'
+      run: RunId
+      batch_id: number
+      stage: Stage
+      pages: PageId[]
+      model: string
+      started_at_ms: number
+    }
+  /**  A batch finished (or split after refusal/overflow). */
+  | {
+      kind: 'batch_finished'
+      run: RunId
+      batch_id: number
+      stage: Stage
+      pages: PageId[]
+      elapsed_ms: number
+      queue_wait_ms: number
+      tokens: TokenUsage | null
+      resources: ResourceSample
+      split: boolean
+    }
+  | {
+      kind: 'started'
+      run: RunId
+      page: PageId
+      stage: Stage
+      batch_id: number | null
+      started_at_ms: number
+    }
+  | {
+      kind: 'finished'
+      run: RunId
+      page: PageId
+      stage: Stage
+      batch_id: number | null
+      elapsed_ms: number
+      queue_wait_ms: number
+      inference_ms: number
+      tokens: TokenUsage | null
+      resources: ResourceSample
+    }
   /**  A failure that is the page's alone: the run goes on. */
-  | { kind: 'failed'; run: RunId; page: PageId; stage: Stage; reason: string }
-  | { kind: 'ended'; run: RunId; outcome: Outcome }
+  | {
+      kind: 'failed'
+      run: RunId
+      page: PageId
+      stage: Stage
+      batch_id: number | null
+      elapsed_ms: number
+      reason: string
+    }
+  | {
+      kind: 'ended'
+      run: RunId
+      outcome: Outcome
+      elapsed_ms: number
+      peak_ram_bytes: number | null
+      peak_vram_bytes: number | null
+      avg_cpu_percent: number | null
+      tokens: TokenUsage
+    }
 
 /**
  *  The key standing for a US punctuation key, by its `KeyboardEvent.code`,
@@ -1082,6 +1311,31 @@ export type Rect = {
  */
 export type Ref = string
 
+export type ReleaseAsset = {
+  name: string
+  downloadUrl: string
+  size: number
+  digest: string | null
+}
+
+export type ReleaseEntry = {
+  repo: RepoKind
+  tagName: string
+  name: string
+  version: string | null
+  targetCommitish: string | null
+  body: string | null
+  prerelease: boolean
+  publishedAt: string | null
+  htmlUrl: string
+  isNewerSemver: boolean
+  isCurrent: boolean
+  isUpdateCandidate: boolean
+  manifestUrl: string | null
+  asset: ReleaseAsset | null
+  installMethod: InstallMethod | null
+}
+
 export type RendererConfig = {
   /**
    *  The styles a new project starts with, and a file from before projects
@@ -1089,6 +1343,26 @@ export type RendererConfig = {
    *  code. A project keeps its own from then on.
    */
   styles?: Partial<{ [key in Kernel]: { [key in string]: Face } }>
+}
+
+export type RepoKind = 'fork' | 'upstream'
+
+export type RepoUpdateInfo = {
+  repo: RepoKind
+  slug: string
+  branch: string
+  htmlUrl: string
+  commitCheck: CommitCheck | null
+  latestRelease: ReleaseEntry | null
+  releases: ReleaseEntry[]
+  error: string | null
+}
+
+/**  Point-in-time resource reading captured alongside a stage, batch, or run. */
+export type ResourceSample = {
+  cpu_percent: number | null
+  ram_bytes: number | null
+  vram_bytes: number | null
 }
 
 export type Result<T, E> = ({ Ok: T } & { Err?: never }) | ({ Err: E } & { Ok?: never })
@@ -1148,6 +1422,14 @@ export type RubyEdit =
 
 /**  A run, numbered in the order runs were asked for. */
 export type RunId = number
+
+/**  Adjustable provider safety filter level (for Gemini and Vertex AI Gemini). */
+export type SafetyFilter =
+  | 'default'
+  | 'off'
+  | 'block_only_high'
+  | 'block_medium_and_above'
+  | 'block_low_and_above'
 
 /**  A series: its chapters in reading order. */
 export type Series = {
@@ -1241,6 +1523,26 @@ export type Stroke = {
   width: number
 }
 
+export type SystemResources = {
+  /**  Combined Koharu + helper CPU utilization (0..100 normalized by core count). */
+  process_cpu_percent: number
+  /**  Whole-system CPU utilization (0..100). */
+  system_cpu_percent: number
+  cpu_cores: number
+  /**  Combined Koharu + helper memory usage in bytes. */
+  process_memory_bytes: number
+  /**  Main Koharu process memory footprint in bytes. */
+  main_process_memory_bytes: number
+  /**  Count of running helper child processes (e.g. CEF helpers). */
+  helper_process_count: number
+  system_memory_used_bytes: number
+  system_memory_total_bytes: number
+  system_memory_available_bytes: number
+  devices: DeviceResources[]
+  loaded_models: LoadedModelInfo[]
+  updated_at_ms: number
+}
+
 /**
  *  What a run works on. It runs every stage it's given on everything it
  *  names, replacing what's there, and never a stage it isn't given.
@@ -1308,6 +1610,13 @@ export type Thresholds = {
   onomatopoeia?: number | null
 }
 
+/**  LLM token usage reported by a translation request or aggregated across a run. */
+export type TokenUsage = {
+  input: number
+  output: number
+  cached: number
+}
+
 export type Tool =
   | 'select'
   | 'direct_select'
@@ -1362,10 +1671,13 @@ export type TranslatorConfig = {
   model?: string
   /**  A language CLDR names in English. */
   target?: string
+  /**  Optional replacement for [`DEFAULT_SYSTEM_PROMPT`] (`{target}` is interpolated). */
+  system_prompt?: string | null
+  /**  Optional replacement for [`DEFAULT_BATCH_SYSTEM_PROMPT`] (`{target}` is interpolated). */
+  batch_system_prompt?: string | null
   /**
    *  The user's own instructions to the model, in any language and form,
-   *  such as a name's spelling or the tone; they follow Koharu's own system
-   *  prompt as written, and can't replace it.
+   *  such as a name's spelling or the tone; they follow the system prompt.
    */
   instructions?: string
   /**
@@ -1381,6 +1693,10 @@ export type TranslatorConfig = {
    *  can't stop reasoning.
    */
   reasoning?: string | null
+  /**  Optional sampling / token-limit overrides. */
+  generation?: GenerationSettings
+  /**  Adjustable provider safety filter level (for Gemini and Vertex AI). */
+  safety_filter?: SafetyFilter
   /**  How ready pages are grouped into translation requests. */
   batching?: Batching
 }
@@ -1409,6 +1725,29 @@ export type Typed = {
    *  the text or moves the caret closes it.
    */
   annotating: boolean
+}
+
+export type UpdateDownloadEvent =
+  | {
+      event: 'started'
+      data: {
+        contentLength: number | null
+      }
+    }
+  | {
+      event: 'progress'
+      data: {
+        chunkLength: number
+      }
+    }
+  | { event: 'installing' }
+  | { event: 'finished' }
+
+export type UpdateOverview = {
+  build: BuildInfo
+  fork: RepoUpdateInfo
+  upstream: RepoUpdateInfo
+  checkedAtMs: number
 }
 
 export type Value = null | boolean | number | string | Value[] | { [key in string]: Value }
@@ -1470,6 +1809,9 @@ export const commands = {
   /** Reveals a project file in the system file manager, or opens the projects folder when `name` is omitted. */
   revealProject: (name: string | null) =>
     runner('reveal_project', (options) => invoke<null>('reveal_project', { name }, options)),
+  /** Opens dropped `.khr` projects or creates/opens a project from dropped images, archives, PDFs, or folders and imports them into the calling window. */
+  openPaths: (paths: string[]) =>
+    runner('open_paths', (options) => invoke<null>('open_paths', { paths }, options)),
   close: () => runner('close', (options) => invoke<null>('close', {}, options)),
   /** The calling window's open project name, for an interface that loaded after it opened. */
   getOpenProject: () =>
@@ -1491,6 +1833,11 @@ export const commands = {
   getPageThumbnail: (page: PageId) =>
     runner('get_page_thumbnail', (options) =>
       invoke<ArrayBuffer>('get_page_thumbnail', { page }, options),
+    ),
+  /** The page as it renders for the reader, optionally showing only the original scan without layers, scaled down to `max_width` when wider, encoded as JPEG. */
+  getPageImage: (page: PageId, original: boolean, maxWidth: number | null) =>
+    runner('get_page_image', (options) =>
+      invoke<ArrayBuffer>('get_page_image', { page, original, maxWidth }, options),
     ),
   /** Runs `stages` on `target` in the calling window's project; each run's events go out as `pipeline` to that window. */
   runPipeline: (target: Target, stages: Stage[]) =>
@@ -1518,6 +1865,15 @@ export const commands = {
   savePreferences: (preferences: Preferences) =>
     runner('save_preferences', (options) =>
       invoke<Preferences>('save_preferences', { preferences }, options),
+    ),
+  getDefaultPrompts: () =>
+    runner('get_default_prompts', (options) =>
+      invoke<DefaultPrompts>('get_default_prompts', {}, options),
+    ),
+  /** Checks catalog metadata (context/output limits and supported reasoning levels) for a `vendor/model` reference, combining the live vendor list with the built-in models.dev catalog. */
+  checkModelCapabilities: (reference: string) =>
+    runner('check_model_capabilities', (options) =>
+      invoke<Model | null>('check_model_capabilities', { reference }, options),
     ),
   /** Koharu's own models, and each vendor's that has a key or a sign-in. */
   listModels: () => runner('list_models', (options) => invoke<Model[]>('list_models', {}, options)),
@@ -1601,6 +1957,14 @@ export const commands = {
   /** Whether the page shows its scan alone, as Lightroom's Before view shows a photo without its edits. */
   setOriginal: (original: boolean) =>
     runner('set_original', (options) => invoke<null>('set_original', { original }, options)),
+  /** Whether scrolling past the top or bottom edge of the page steps to the previous or next page. */
+  setScrollPages: (scrollPages: boolean) =>
+    runner('set_scroll_pages', (options) =>
+      invoke<null>('set_scroll_pages', { scrollPages }, options),
+    ),
+  /** Scrolls the canvas by `dx` and `dy` CSS pixels. */
+  scroll: (dx: number, dy: number) =>
+    runner('scroll', (options) => invoke<null>('scroll', { dx, dy }, options)),
   /** Whether the rulers show along the canvas's top and left, as Photoshop's View → Rulers. */
   setRulers: (rulers: boolean) =>
     runner('set_rulers', (options) => invoke<null>('set_rulers', { rulers }, options)),
@@ -1633,6 +1997,54 @@ export const commands = {
     runner('fill', (options) => invoke<RunId | null>('fill', { prompt, model }, options)),
   /** Drops the area the marquee, the lasso, and the magic wand marked, as Photoshop's Deselect does. */
   deselect: () => runner('deselect', (options) => invoke<null>('deselect', {}, options)),
+  /** Returns compile-time version, git commit, branch, and bundle capabilities. */
+  getBuildInfo: () =>
+    runner('get_build_info', (options) => invoke<BuildInfo>('get_build_info', {}, options)),
+  /** Checks fork (`LegendZ69/koharu`) and upstream (`koharu-rs/koharu`) for latest commits, release history, and installable updates. */
+  checkUpdates: (force: boolean) =>
+    runner('check_updates', (options) =>
+      invoke<UpdateOverview>('check_updates', { force }, options),
+    ),
+  /** Downloads and installs a release from `repo` (`fork` or `upstream`) by `tag_name`, streaming progress to `on_event`. Returns whether the app should relaunch afterward. */
+  installUpdate: (repo: RepoKind, tagName: string, onEvent: Channel<UpdateDownloadEvent>) =>
+    runner('install_update', (options) =>
+      invoke<boolean>('install_update', { repo, tagName, onEvent }, options),
+    ),
+  /** Downloads a compatible release installer/archive in-app (for local/unpackaged builds) with streamed progress and SHA-256 verification. Returns the saved file path. */
+  downloadReleaseAsset: (repo: RepoKind, tagName: string, onEvent: Channel<UpdateDownloadEvent>) =>
+    runner('download_release_asset', (options) =>
+      invoke<string>('download_release_asset', { repo, tagName, onEvent }, options),
+    ),
+  /** Fetches the full in-app changelog between `base_ref` and `head_ref`: intermediate releases, all commits, and changed files with unified diffs. */
+  getUpdateChangelog: (repo: RepoKind, baseRef: string | null, headRef: string | null) =>
+    runner('get_update_changelog', (options) =>
+      invoke<ChangelogDetails>('get_update_changelog', { repo, baseRef, headRef }, options),
+    ),
+  /** Fetches a single commit's full message, line stats, and per-file unified diffs in-app. */
+  getCommitDetail: (repo: RepoKind, sha: string) =>
+    runner('get_commit_detail', (options) =>
+      invoke<CommitDetail>('get_commit_detail', { repo, sha }, options),
+    ),
+  /** Loads additional paginated releases in-app. */
+  loadMoreReleases: (repo: RepoKind, page: number) =>
+    runner('load_more_releases', (options) =>
+      invoke<ReleaseEntry[]>('load_more_releases', { repo, page }, options),
+    ),
+  /** Loads additional paginated commits in-app. */
+  loadMoreCommits: (repo: RepoKind, page: number) =>
+    runner('load_more_commits', (options) =>
+      invoke<CommitInfo[]>('load_more_commits', { repo, page }, options),
+    ),
+  /** Fetches and (when clean and fast-forwardable) pulls the selected remote in a local git checkout. */
+  syncLocalRepo: (repo: RepoKind) =>
+    runner('sync_local_repo', (options) =>
+      invoke<LocalUpdateResult>('sync_local_repo', { repo }, options),
+    ),
+  /** Returns the latest sampled system resources snapshot (CPU, RAM, GPU/VRAM, loaded models). */
+  getSystemResources: () =>
+    runner('get_system_resources', (options) =>
+      invoke<SystemResources>('get_system_resources', {}, options),
+    ),
 }
 
 export const events = {
@@ -1668,4 +2080,8 @@ export const events = {
     listen<Transfer>('download', (event) => handler(event.payload)),
   chapter: (handler: (payload: Loading) => void): Promise<UnlistenFn> =>
     listen<Loading>('chapter', (event) => handler(event.payload)),
+  stepPage: (handler: (payload: number) => void): Promise<UnlistenFn> =>
+    listen<number>('step_page', (event) => handler(event.payload)),
+  resources: (handler: (payload: SystemResources) => void): Promise<UnlistenFn> =>
+    listen<SystemResources>('resources', (event) => handler(event.payload)),
 }

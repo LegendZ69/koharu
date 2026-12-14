@@ -13,7 +13,9 @@ mod pages;
 mod preferences;
 mod processing;
 mod project;
+mod resources;
 mod scene;
+mod updates;
 
 use serde::Serialize;
 use specta::{
@@ -65,6 +67,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,
+        project::open_paths,
         project::close,
         project::get_open_project,
         pages::get_shown_page,
@@ -75,6 +78,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         scene::redo,
         scene::go_to,
         pages::get_page_thumbnail,
+        pages::get_page_image,
         processing::run_pipeline,
         processing::stop_pipeline,
         processing::unload,
@@ -84,6 +88,8 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         agent::reset_agent,
         preferences::get_preferences,
         preferences::save_preferences,
+        preferences::get_default_prompts,
+        preferences::check_model_capabilities,
         preferences::list_models,
         preferences::list_vendors,
         preferences::set_api_key,
@@ -112,6 +118,8 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         canvas::set_colors,
         canvas::set_story,
         canvas::set_original,
+        canvas::set_scroll_pages,
+        canvas::scroll,
         canvas::set_rulers,
         canvas::set_grid,
         canvas::style_typing,
@@ -125,6 +133,16 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         processing::fill,
         canvas::deselect,
         canvas::capture,
+        updates::get_build_info,
+        updates::check_updates,
+        updates::install_update,
+        updates::download_release_asset,
+        updates::get_update_changelog,
+        updates::get_commit_detail,
+        updates::load_more_releases,
+        updates::load_more_commits,
+        updates::sync_local_repo,
+        resources::get_system_resources,
         #[cfg(debug_assertions)]
         debug::debug_pointer,
     ];
@@ -158,6 +176,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,
+        project::open_paths,
         project::close,
         project::get_open_project,
         pages::get_shown_page,
@@ -168,6 +187,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         scene::redo,
         scene::go_to,
         pages::get_page_thumbnail,
+        pages::get_page_image,
         processing::run_pipeline,
         processing::stop_pipeline,
         processing::unload,
@@ -177,6 +197,8 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         agent::reset_agent,
         preferences::get_preferences,
         preferences::save_preferences,
+        preferences::get_default_prompts,
+        preferences::check_model_capabilities,
         preferences::list_models,
         preferences::list_vendors,
         preferences::set_api_key,
@@ -205,6 +227,8 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         canvas::set_colors,
         canvas::set_story,
         canvas::set_original,
+        canvas::set_scroll_pages,
+        canvas::scroll,
         canvas::set_rulers,
         canvas::set_grid,
         canvas::style_typing,
@@ -217,5 +241,15 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         canvas::nudge,
         processing::fill,
         canvas::deselect,
+        updates::get_build_info,
+        updates::check_updates,
+        updates::install_update,
+        updates::download_release_asset,
+        updates::get_update_changelog,
+        updates::get_commit_detail,
+        updates::load_more_releases,
+        updates::load_more_commits,
+        updates::sync_local_repo,
+        resources::get_system_resources,
     ](types)
 }

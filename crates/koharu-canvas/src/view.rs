@@ -264,6 +264,15 @@ impl View {
         )
     }
 
+    /// Vertical translation bounds where the page's bottom (`min_y`) and top
+    /// (`max_y`) align with the viewport's bottom and top in physical pixels.
+    /// When the scaled page fits vertically inside the viewport, `min_y >= max_y`.
+    pub fn vertical_bounds(&self) -> (f64, f64) {
+        let area = self.area();
+        let scaled_height = self.page.height * self.camera.scale;
+        (area.y1 - scaled_height, area.y0)
+    }
+
     /// The camera zoomed by `factor` about `at` in the viewport, which
     /// stays where it is, within the zoom's range.
     pub fn zoomed(&self, at: Point, factor: f64) -> TranslateScale {

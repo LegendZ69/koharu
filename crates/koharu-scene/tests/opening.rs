@@ -346,12 +346,103 @@ fn files_go_at_reopening_when_nothing_names_them() {
     );
 
     drop(session);
+    let mut session = Session::open(dir.path().join("test.khr"), Meta::default()).expect("it opens");
+    // While `ha` is still referenced by persisted undo history, it stays available so undo works!
+    assert_eq!(session.file(&ha).expect("undo still needs ha"), b"a");
+    assert_eq!(session.file(&hb).expect("the image's file"), b"b");
+    assert!(session.file(&hscan).is_ok(), "a background names its file");
+    assert_eq!(session.history().current, 4);
+    assert_eq!(session.history().steps.len(), 5);
+
+    // Once more than 20 subsequent edits evict the step that named `ha`, reopening sweeps it.
+    for _ in 0..21 {
+        apply(
+            &mut session,
+            vec![json!({"op": "add_layer", "page": page, "index": 0, "layer": {"kind": "raster"}})],
+        )
+        .expect("evicting edit");
+    }
+    drop(session);
     let session = Session::open(dir.path().join("test.khr"), Meta::default()).expect("it opens");
     assert!(
         matches!(session.file(&ha), Err(Error::NotFound(_))),
-        "nothing names it any more"
+        "evicted history no longer names ha"
     );
     assert_eq!(session.file(&hb).expect("the image's file"), b"b");
     assert!(session.file(&hscan).is_ok(), "a background names its file");
-    assert_eq!(session.history(), History::default());
+    assert_eq!(session.history().steps.len(), 20);
+}
+
+#[test]
+fn history_persists_undo_redo_pixels_and_duplicate() {
+    let (dir, mut session, page) = session();
+    let raster = add(&mut session, page, None, json!({"kind": "raster"}));
+    let mut red = vec![0u8; 4 * 4 * 4];
+    for px in red.chunks_exact_mut(4) {
+        px.copy_from_slice(&[255, 0, 0, 255]);
+    }
+    let rect = koharu_scene::Rect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    session
+        .apply(koharu_scene::Edit {
+            label: "paint".to_owned(),
+            ops: vec![Op::WritePixels {
+                layer: raster.into(),
+                rect,
+                pixels: red.clone(),
+            }],
+        })
+        .expect("paint");
+    let text = add(
+        &mut session,
+        page,
+        None,
+        json!({"kind": "text", "content": "hi", "language": "en"}),
+    );
+    // Step back once so both undo and redo are non-empty across exit.
+    session.undo().expect("undo").expect("step");
+    let mid_history = session.history();
+    assert_eq!(mid_history.current, 3);
+    assert_eq!(mid_history.steps.len(), 4);
+    assert!(session.project().layer(text).is_err());
+    drop(session);
+
+    let path = dir.path().join("test.khr");
+    let copy_path = dir.path().join("copy.khr");
+    Session::duplicate(&path, &copy_path).expect("duplicate");
+
+    for open_path in [&path, &copy_path] {
+        let mut reopened = Session::open(open_path, Meta::default()).expect("reopen");
+        assert_eq!(reopened.history(), mid_history);
+        assert_eq!(reopened.pixels(raster, rect).expect("pixels"), red);
+        // Redo restores the text layer created before exit.
+        reopened.redo().expect("redo").expect("step");
+        assert!(reopened.project().layer(text).is_ok());
+        // Undo twice reverts text and paint back to transparent pixels.
+        reopened.undo().expect("undo 1").expect("step");
+        reopened.undo().expect("undo 2").expect("step");
+        assert!(reopened.pixels(raster, rect).expect("pixels").iter().all(|&b| b == 0));
+    }
+}
+
+#[test]
+fn upstream_edit_without_history_gracefully_resets_stale_history() {
+    let (dir, mut session, page) = session();
+    let _ = add(&mut session, page, None, json!({"kind": "raster"}));
+    assert_eq!(session.history().steps.len(), 2);
+    drop(session);
+
+    let path = dir.path().join("test.khr");
+    // Simulate another build editing `pages` without touching `history_meta`.
+    let conn = rusqlite::Connection::open(&path).expect("sqlite");
+    conn.execute("UPDATE project SET pages = '[]'", [])
+        .expect("simulate upstream edit");
+    drop(conn);
+
+    let reopened = Session::open(&path, Meta::default()).expect("still opens cleanly");
+    assert_eq!(reopened.history(), History::default());
 }

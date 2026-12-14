@@ -36,10 +36,14 @@ export const pageKey = ['page'] as const
 export const pagesKey = ['pages'] as const
 /** Each page's thumbnails, by its id and what they show. */
 export const thumbnailKey = ['thumbnail'] as const
+/** Each page's reader image for continuous scroll, by id, revision, original, and width bucket. */
+export const readerImageKey = ['reader-image'] as const
 export const projectsKey = ['projects'] as const
 export const fontsKey = ['fonts'] as const
 export const preferencesKey = ['preferences'] as const
 export const modelsKey = ['models'] as const
+export const vendorsKey = ['vendors'] as const
+export const defaultPromptsKey = ['default-prompts'] as const
 
 /** The open project as the editor lists it: its name, the page the canvas shows, its pages, and
  * its history, read through the scene's own queries. */
@@ -221,10 +225,13 @@ export function useSavePreferences() {
       queryClient.setQueryData(preferencesKey, preferences)
     },
     onSettled: (saved, _, preferences) => {
+      const providersChanged =
+        saved !== undefined && JSON.stringify(stored?.providers) !== JSON.stringify(saved.providers)
       stored = saved ?? stored
       if (queryClient.getQueryData(preferencesKey) === preferences) {
         queryClient.setQueryData(preferencesKey, stored)
       }
+      if (providersChanged) void refresh(modelsKey)
     },
   })
 }
@@ -245,6 +252,16 @@ export function useEditPreferences() {
 /** The models the translator and the agent can use. */
 export function useModels() {
   return useQuery({ queryKey: modelsKey, queryFn: () => commands.listModels() })
+}
+
+/** The configured language-model providers and their connection state. */
+export function useVendors() {
+  return useQuery({ queryKey: vendorsKey, queryFn: () => commands.listVendors() })
+}
+
+/** Built-in prompt templates for translation, inpainting, and the agent. */
+export function useDefaultPrompts() {
+  return useQuery({ queryKey: defaultPromptsKey, queryFn: () => commands.getDefaultPrompts() })
 }
 
 /** The projects the start view lists, read again each time it shows. */

@@ -10,7 +10,12 @@ import { useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AboutDialog } from '@/components/app/AboutDialog'
-import { checkForUpdates } from '@/components/app/Updater'
+import {
+  checkForUpdates,
+  hasPendingUpdateOrCommits,
+  openVersionHistory,
+  useUpdateOverview,
+} from '@/components/app/Updater'
 import { useMacOS, WindowControls } from '@/components/app/WindowChrome'
 import { Choice } from '@/components/controls/Choice'
 import { zoomStep } from '@/components/editor/CanvasWorkspace'
@@ -27,8 +32,14 @@ import {
 } from '@/lib/queries'
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
 import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
-import { useKoharuStore } from '@/lib/store'
-import { commands, type ImageFormat, type PageId } from '@koharu/ipc/protocol'
+import { pipelineStages, untranslatedPageIds, useKoharuStore } from '@/lib/store'
+import {
+  commands,
+  type ImageFormat,
+  type Layer,
+  type PageId,
+  type Stage,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Dialog,
@@ -89,13 +100,34 @@ export function TitleBar() {
   const settingsOpen = useKoharuStore((state) => state.settingsOpen)
   const reading = useKoharuStore((state) => state.reading)
   const setReading = useKoharuStore((state) => state.setReading)
+  const jobs = useKoharuStore((state) => state.jobs)
+  const dismissJob = useKoharuStore((state) => state.dismissJob)
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
+  const activeRuns = Object.values(jobs).filter((job) => job.state === 'running')
+  const pageIds = new Set(pages.map((p) => p.id))
+  const failedJobs = Object.values(jobs).filter(
+    (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
+  )
+  const failedPages = [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
+    pageIds.has(id),
+  )
+  const untranslatedPages = untranslatedPageIds(pages, pipelineStages)
+  const selectedBlocks = (page?.layers ?? [])
+    .flatMap(function flatten(layer: Layer): Layer[] {
+      return [layer, ...(layer.children ?? []).flatMap(flatten)]
+    })
+    .filter((layer) => layer.kind === 'block' && selectedLayers.includes(layer.id))
+    .map((layer) => layer.id)
+  const editScrollPages = useKoharuStore((state) => state.editScrollPages)
+  const setEditScrollPages = useKoharuStore((state) => state.setEditScrollPages)
   // Undo, Redo, Select All Layers and Delete act on the editor's page, Paste shows the page it
   // adds there, and the View menu changes how the editor shows it, so, as their shortcuts, only
   // while it shows. The reader draws its pages on the same canvas, fit and as they are.
   const editing = !settingsOpen && !reading
   const { importPages, importing } = useImportPages()
   const paste = usePaste()
+  const updateOverview = useUpdateOverview()
+  const hasUpdateIndicator = hasPendingUpdateOrCommits(updateOverview)
   const updateCheck = useMutation({ mutationFn: () => checkForUpdates(true) })
   const exportable = pages.map(({ id }) => id).filter((id) => selectedPages.includes(id))
   const stepPage = (delta: -1 | 1) => {
@@ -305,6 +337,76 @@ export function TitleBar() {
           </MenubarMenu>
 
           <MenubarMenu>
+            <MenubarTrigger>{t('menu.process')}</MenubarTrigger>
+            <MenubarContent className='w-max'>
+              <MenubarItem
+                disabled={!project || pages.length === 0}
+                onClick={() => send(commands.runPipeline, 'project', [...pipelineStages])}
+              >
+                {t('menu.processProject')}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project || selectedPages.length === 0}
+                onClick={() =>
+                  send(commands.runPipeline, { pages: selectedPages }, [...pipelineStages])
+                }
+              >
+                {t('menu.processPages')}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project || untranslatedPages.length === 0}
+                onClick={() =>
+                  send(commands.runPipeline, { pages: untranslatedPages }, [...pipelineStages])
+                }
+              >
+                {t('menu.processUntranslated', { count: untranslatedPages.length })}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project || selectedBlocks.length === 0}
+                onClick={() =>
+                  send(commands.runPipeline, { blocks: selectedBlocks }, ['recognize', 'translate'])
+                }
+              >
+                {t('menu.processLayers')}
+              </MenubarItem>
+              <MenubarSeparator />
+              {pipelineStages.map((stage: Stage) => (
+                <MenubarItem
+                  key={stage}
+                  disabled={!project || pages.length === 0}
+                  onClick={() => send(commands.runPipeline, 'project', [stage])}
+                >
+                  {t('menu.runPhase', { phase: t(`phase.${stage}`) })}
+                </MenubarItem>
+              ))}
+              <MenubarSeparator />
+              <MenubarItem
+                disabled={failedPages.length === 0}
+                onClick={() => {
+                  const stages = pipelineStages.filter((stage) =>
+                    failedJobs.some((job) => job.failedStages.includes(stage)),
+                  )
+                  for (const job of failedJobs) dismissJob(String(job.id))
+                  send(
+                    commands.runPipeline,
+                    { pages: failedPages },
+                    stages.length > 0 ? stages : [...pipelineStages],
+                  )
+                }}
+              >
+                {t('menu.retryFailed', { count: failedPages.length })}
+              </MenubarItem>
+              <MenubarItem
+                disabled={activeRuns.length === 0}
+                variant='destructive'
+                onClick={() => send(commands.stopPipeline, null)}
+              >
+                {t('menu.stopAllRuns')}
+              </MenubarItem>
+            </MenubarContent>
+          </MenubarMenu>
+
+          <MenubarMenu>
             <MenubarTrigger>{t('menu.view')}</MenubarTrigger>
             {/* As wide as its longest item, so a long label and its shortcut keep one line. */}
             <MenubarContent className='w-max'>
@@ -340,6 +442,14 @@ export function TitleBar() {
               >
                 {t('menu.fitWidth')}
                 <KeyShortcut shortcut='fitWidth' />
+              </MenubarCheckboxItem>
+              <MenubarCheckboxItem
+                disabled={!editing || !page}
+                checked={editScrollPages}
+                onCheckedChange={setEditScrollPages}
+                closeOnClick
+              >
+                {t('menu.continuousPageScroll')}
               </MenubarCheckboxItem>
               <MenubarItem disabled={!editing || !page} onClick={() => send(commands.setZoom, 1)}>
                 {t('menu.actualSize')}
@@ -396,7 +506,12 @@ export function TitleBar() {
           </MenubarMenu>
 
           <MenubarMenu>
-            <MenubarTrigger>{t('menu.help')}</MenubarTrigger>
+            <MenubarTrigger className='gap-1.5'>
+              {t('menu.help')}
+              {hasUpdateIndicator && (
+                <span className='size-1.5 rounded-full bg-primary' aria-hidden='true' />
+              )}
+            </MenubarTrigger>
             <MenubarContent>
               <MenubarItem
                 onClick={() =>
@@ -423,7 +538,13 @@ export function TitleBar() {
               </MenubarItem>
               <MenubarSeparator />
               <MenubarItem disabled={updateCheck.isPending} onClick={() => updateCheck.mutate()}>
-                {t('menu.checkForUpdates')}
+                <span className='flex-1'>{t('menu.checkForUpdates')}</span>
+                {hasUpdateIndicator && (
+                  <span className='size-1.5 rounded-full bg-primary' aria-hidden='true' />
+                )}
+              </MenubarItem>
+              <MenubarItem onClick={() => openVersionHistory()}>
+                {t('menu.versionHistory')}
               </MenubarItem>
               <MenubarItem onClick={() => setAboutOpen(true)}>{t('menu.about')}</MenubarItem>
             </MenubarContent>

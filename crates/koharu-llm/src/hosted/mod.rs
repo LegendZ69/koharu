@@ -3,10 +3,13 @@
 
 mod chatgpt;
 mod copilot;
+mod gemini;
+mod google_auth;
 mod grok;
 mod http;
 mod lm_studio;
 pub(crate) mod openai_compatible;
+pub(crate) mod vertex;
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
@@ -21,8 +24,7 @@ use rig_core::{
     providers::{
         anthropic,
         auth::TokenStore,
-        cohere, deepseek, doubleword, gemini, groq, huggingface, minimax, mistral, moonshot,
-        ollama,
+        cohere, deepseek, doubleword, groq, huggingface, minimax, mistral, moonshot, ollama,
         openai::{self, wire::OpenAiWire},
         openrouter,
         registry::{ProviderConfig, ProviderId},
@@ -41,6 +43,7 @@ pub const VENDORS: &[&str] = &[
     openai::PROVIDER_NAME,
     anthropic::PROVIDER_NAME,
     gemini::PROVIDER_NAME,
+    vertex::PROVIDER_NAME,
     xai::PROVIDER_NAME,
     deepseek::PROVIDER_NAME,
     minimax::PROVIDER_NAME,
@@ -87,6 +90,7 @@ pub async fn sign_in(
         chatgpt::PROVIDER_NAME => chatgpt::sign_in(prompt).await,
         copilot::PROVIDER_NAME => copilot::sign_in(prompt).await,
         grok::PROVIDER_NAME => grok::sign_in(prompt).await,
+        gemini::PROVIDER_NAME | vertex::PROVIDER_NAME => google_auth::sign_in(vendor, prompt).await,
         _ => bail!("{vendor} takes an API key, not a sign-in"),
     }
 }
@@ -98,6 +102,7 @@ pub async fn sign_out(vendor: &str) -> Result<()> {
         chatgpt::PROVIDER_NAME => chatgpt::sign_out().await,
         copilot::PROVIDER_NAME => copilot::sign_out().await,
         grok::PROVIDER_NAME => grok::sign_out().await,
+        gemini::PROVIDER_NAME | vertex::PROVIDER_NAME => google_auth::sign_out(vendor).await,
         _ => bail!("{vendor} takes an API key, not a sign-in"),
     }
 }
@@ -154,6 +159,28 @@ pub struct Endpoint {
     /// cuts it off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<NonZeroU32>,
+    /// The Google Cloud project ID for Vertex AI (optional when included in the
+    /// service account JSON or when using Vertex AI Express Mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The Google Cloud location for Vertex AI, such as `global` or `us-central1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+}
+
+/// The `[providers]` entry for `vendor`, if set.
+fn endpoint(vendor: &str) -> Result<Option<Endpoint>> {
+    let providers: Providers = koharu_config::get()?;
+    Ok(providers.0.get(vendor).cloned())
+}
+
+/// Validates a raw API key or credential string before saving it for `vendor`.
+pub fn validate_api_key(vendor: &str, key: &str) -> Result<()> {
+    match vendor {
+        gemini::PROVIDER_NAME | vertex::PROVIDER_NAME => google_auth::validate_credential(key),
+        google_auth::OAUTH_CLIENT_SECRET => google_auth::validate_oauth_client(key),
+        _ => Ok(()),
+    }
 }
 
 /// The base URL `[providers]` sets for `vendor`, if it sets one.
@@ -213,11 +240,15 @@ async fn access(vendor: &str, filed: ProviderId) -> Result<Option<(String, Http,
 
 pub(crate) async fn connect(vendor: &str, id: &str) -> Result<DynModel<Completion>> {
     match vendor {
+        gemini::PROVIDER_NAME => return gemini::connect(id, endpoint(vendor)?.as_ref()).await,
         grok::PROVIDER_NAME => return grok::connect(id, base_url(vendor)?).await,
         lm_studio::PROVIDER_NAME => return lm_studio::connect(id, base_url(vendor)?).await,
         openai_compatible::PROVIDER_NAME => {
             return openai_compatible::connect(id, base_url(vendor)?, context_window(vendor)?)
                 .await;
+        }
+        vertex::PROVIDER_NAME => {
+            return vertex::connect(id, endpoint(vendor)?.as_ref()).await;
         }
         _ => {}
     }
@@ -311,10 +342,14 @@ fn unlisted(vendor: ProviderId, id: &str) -> ModelSpec {
 pub(crate) async fn models(vendor: &str) -> Result<Vec<ModelSpec>> {
     match vendor {
         chatgpt::PROVIDER_NAME => return chatgpt::models(&reqwest()?).await,
+        gemini::PROVIDER_NAME => return gemini::models(endpoint(vendor)?.as_ref()).await,
         grok::PROVIDER_NAME => return grok::models(base_url(vendor)?).await,
         lm_studio::PROVIDER_NAME => return lm_studio::models(base_url(vendor)?).await,
         openai_compatible::PROVIDER_NAME => {
             return openai_compatible::models(base_url(vendor)?, context_window(vendor)?).await;
+        }
+        vertex::PROVIDER_NAME => {
+            return vertex::models(endpoint(vendor)?.as_ref()).await;
         }
         _ => {}
     }
@@ -364,6 +399,7 @@ mod tests {
                 grok::PROVIDER_NAME,
                 lm_studio::PROVIDER_NAME,
                 openai_compatible::PROVIDER_NAME,
+                vertex::PROVIDER_NAME,
             ]
             .contains(vendor)
         }) {

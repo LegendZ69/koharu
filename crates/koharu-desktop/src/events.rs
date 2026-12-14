@@ -12,7 +12,7 @@ use specta::{Type, Types, datatype::DataType};
 use tauri::{AppHandle, Emitter as _};
 use tauri_runtime_cef::CefRuntime;
 
-use crate::gallery::Loading;
+use crate::{gallery::Loading, resources::SystemResources};
 
 /// An event's name, typed by what it carries, so a send and the bindings
 /// agree.
@@ -84,6 +84,11 @@ pub const PIPELINE: Event<PipelineEvent> = Event::new("pipeline");
 pub const DOWNLOAD: Event<Transfer> = Event::new("download");
 /// An extension's chapter loading into the open project, as it goes.
 pub const CHAPTER: Event<Loading> = Event::new("chapter");
+/// Continuous edge scroll in Edit mode asked to step to the next (`1`) or
+/// previous (`-1`) page.
+pub const STEP_PAGE: Event<i8> = Event::new("step_page");
+/// Live CPU, RAM, GPU/VRAM, and loaded ML model snapshot.
+pub const RESOURCES: Event<SystemResources> = Event::new("resources");
 
 /// Every event's name and payload, for the bindings.
 pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
@@ -104,5 +109,7 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
         PIPELINE.binding(types),
         DOWNLOAD.binding(types),
         CHAPTER.binding(types),
+        STEP_PAGE.binding(types),
+        RESOURCES.binding(types),
     ]
 }

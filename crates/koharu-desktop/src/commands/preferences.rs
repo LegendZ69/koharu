@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use futures::future::{AbortHandle, Abortable};
-use koharu_agent::AgentConfig;
+use koharu_agent::{AgentConfig, DEFAULT_PROMPT as DEFAULT_AGENT_PROMPT};
 use koharu_config::secrets::SecretString;
 use koharu_llm::{Model, Providers, SignInPrompt, VENDORS};
-use koharu_pipeline::PipelineConfig;
+use koharu_pipeline::{
+    DEFAULT_BATCH_SYSTEM_PROMPT, DEFAULT_INPAINT_PROMPT, DEFAULT_SYSTEM_PROMPT, PipelineConfig,
+};
 use koharu_renderer::RendererConfig;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,42 @@ pub async fn save_preferences(
     .await??)
 }
 
+/// Built-in default prompt templates shown in Settings so users can inspect,
+/// customize, or reset any prompt without guessing internal wording.
+#[derive(Clone, Debug, Serialize, Type)]
+pub struct DefaultPrompts {
+    pub translate_system: String,
+    pub translate_batch_system: String,
+    pub inpaint: String,
+    pub agent_system: String,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn get_default_prompts() -> DefaultPrompts {
+    DefaultPrompts {
+        translate_system: DEFAULT_SYSTEM_PROMPT.to_owned(),
+        translate_batch_system: DEFAULT_BATCH_SYSTEM_PROMPT.to_owned(),
+        inpaint: DEFAULT_INPAINT_PROMPT.to_owned(),
+        agent_system: DEFAULT_AGENT_PROMPT.to_owned(),
+    }
+}
+
+/// Checks catalog metadata (context/output limits and supported reasoning
+/// levels) for a `vendor/model` reference, combining the live vendor list with
+/// the built-in models.dev catalog.
+#[tauri::command]
+#[specta::specta]
+pub async fn check_model_capabilities(reference: String) -> Option<Model> {
+    if let Some(catalog) = koharu_llm::catalog_model(&reference) {
+        return Some(catalog);
+    }
+    koharu_llm::models()
+        .await
+        .into_iter()
+        .find(|model| model.reference == reference)
+}
+
 /// Koharu's own models, and each vendor's that has a key or a sign-in.
 #[tauri::command]
 #[specta::specta]
@@ -105,7 +143,10 @@ pub async fn list_vendors() -> Result<Vec<Vendor>> {
 #[specta::specta]
 pub async fn set_api_key(vendor: String, key: Option<String>) -> Result<()> {
     match key {
-        Some(key) => koharu_config::secrets::set(&vendor, SecretString::from(key)).await?,
+        Some(key) => {
+            koharu_llm::validate_api_key(&vendor, &key)?;
+            koharu_config::secrets::set(&vendor, SecretString::from(key)).await?;
+        }
         None => koharu_config::secrets::delete(&vendor).await?,
     }
     Ok(())

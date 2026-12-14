@@ -43,6 +43,9 @@ pub enum Effect {
     /// Paste while typing: the host gives its clipboard's text to
     /// `Canvas::insert`.
     Paste,
+    /// Step to the next (`1`) or previous (`-1`) page when continuous page
+    /// scrolling passes the bottom or top edge of the current page.
+    StepPage(i8),
 }
 
 /// Why a gesture did nothing, for the app to say in the user's language.

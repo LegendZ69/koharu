@@ -758,10 +758,10 @@ mod tests {
             .call(&mut tools.tool_context(), WaitArgs { run })
             .await
             .expect("the run's events");
-        assert_eq!(
-            events.last().map(|event| json!(event)),
-            Some(json!({"kind": "ended", "run": run, "outcome": {"kind": "done"}}))
-        );
+        let last = events.last().map(|event| json!(event)).expect("ended event");
+        assert_eq!(last["kind"], "ended");
+        assert_eq!(last["run"], json!(run));
+        assert_eq!(last["outcome"], json!({"kind": "done"}));
     }
 
     async fn view(tools: &Tools, args: Value) -> Result<DynamicImage, ToolExecutionError> {

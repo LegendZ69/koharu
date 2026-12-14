@@ -5,10 +5,13 @@ mod app;
 mod commands;
 mod events;
 mod gallery;
+mod legacy;
 mod library;
 mod profile;
+mod resources;
 mod screen;
 mod strip;
+mod updates;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -21,8 +24,34 @@ use tauri_plugin_log::{Target, TargetKind, log::LevelFilter};
 use tauri_plugin_window_state::StateFlags;
 use tauri_runtime_cef::{Cef, CefRuntime};
 
-use crate::{app::App, library::Library};
+use crate::{app::App, library::Library, resources::ResourceMonitor, updates::UpdateManager};
 pub use crate::{commands::bindings, events::bindings as event_bindings};
+
+/// Migrates any legacy `.khrproj` folders inside `projects_root` to `.khr` files
+/// (archiving converted folders into a sibling `legacy-khrproj/` backup folder).
+pub fn migrate_legacy_projects(projects_root: impl Into<PathBuf>) -> Result<usize> {
+    let root = projects_root.into();
+    fs_err::create_dir_all(&root)?;
+    let config: koharu_renderer::RendererConfig = koharu_config::get().unwrap_or_default();
+    let mut meta = koharu_scene::Meta::default();
+    for (kernel, faces) in config.styles {
+        meta.styles.insert(kernel, faces.into_iter().collect());
+    }
+    Ok(legacy::migrate_directory(&root, &meta))
+}
+
+/// Converts a single legacy `.khrproj` folder into a `.khr` file at `dest_khr`.
+pub fn convert_legacy_project(
+    legacy_dir: &std::path::Path,
+    dest_khr: &std::path::Path,
+) -> Result<()> {
+    let config: koharu_renderer::RendererConfig = koharu_config::get().unwrap_or_default();
+    let mut meta = koharu_scene::Meta::default();
+    for (kernel, faces) in config.styles {
+        meta.styles.insert(kernel, faces.into_iter().collect());
+    }
+    legacy::convert_legacy_project(legacy_dir, dest_khr, meta)
+}
 
 /// Runs the app, which opens `files` as a double-click or Open With asked.
 pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<()> {
@@ -68,8 +97,12 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
         },
     );
 
-    let pipeline = Pipeline::new(koharu_config::get::<PipelineConfig>()?);
-    let app = Arc::new(App::new(library, renderer, pipeline));
+    let resources = Arc::new(ResourceMonitor::new());
+    let pipeline = Pipeline::with_sampler(
+        koharu_config::get::<PipelineConfig>()?,
+        resources.sampler(),
+    );
+    let app = Arc::new(App::new(library, renderer, pipeline, resources));
     app.set_graphics(Arc::clone(&gpu), shared);
     koharu_sentry::set_screenshot({
         let app = Arc::clone(&app);
@@ -149,6 +182,7 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
         .plugin(koharu_sentry::plugin())
         .on_web_content_process_terminate(koharu_sentry::web_content_process_terminated)
         .manage(app)
+        .manage(Arc::new(UpdateManager::new()))
         .invoke_handler(commands::handler())
         .setup(move |tauri| {
             tauri.manage(gallery::client(tauri.handle().clone())?);

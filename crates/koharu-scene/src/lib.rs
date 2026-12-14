@@ -5,6 +5,7 @@ mod change;
 mod color;
 mod edit;
 mod error;
+mod history;
 mod ids;
 mod kinds;
 mod layer;

@@ -3,7 +3,13 @@
     "author": "Автор",
     "description": "Инструменты перевода манги",
     "unavailable": "Недоступно",
-    "version": "Версия"
+    "version": "Версия",
+    "branch": "Ветка",
+    "checkForUpdates": "Проверить обновления",
+    "commit": "Коммит",
+    "dirty": "изменено",
+    "upstreamBase": "База upstream",
+    "versionHistory": "История версий"
   },
   "activity": {
     "dismiss": "Закрыть",
@@ -20,7 +26,30 @@
     "timeLeft": "осталось около {{time}}",
     "title": "Активность",
     "waitingForConnection": "Ожидание соединения…",
-    "retry": "Повторить"
+    "retry": "Повторить",
+    "completed": "Завершено",
+    "processingParallel": "Обработка ({{count}} этапа)",
+    "stopped": "Остановлено",
+    "telemetry": {
+      "avgPerPage": "{{time}}/стр.",
+      "batchState": {
+        "done": "Готово",
+        "running": "Выполняется",
+        "split": "Разделён"
+      },
+      "batches": "Пакеты",
+      "cached": "{{count}} из кэша",
+      "details": "Подробнее",
+      "elapsed": "Прошло {{time}}",
+      "eta": "Осталось {{time}}",
+      "etaCalculating": "Расчёт времени…",
+      "noBatches": "Пакетов пока нет.",
+      "pages": "Страницы",
+      "queueWait": "Ожидание {{time}}",
+      "stages": "Этапы",
+      "tokensShort": "{{in}} вх. / {{out}} вых.",
+      "vram": "Пик VRAM"
+    }
   },
   "agent": {
     "cancel": "Отмена",
@@ -41,7 +70,11 @@
     "toolFailed": "Ошибка {{tool}}",
     "used": "Использовал {{tool}}",
     "using": "Использует {{tool}}",
-    "working": "Работа…"
+    "working": "Работа…",
+    "allProviders": "Все провайдеры…",
+    "connect": "Подключить",
+    "connectProviders": "Подключить провайдеров",
+    "connectTitle": "Подключить провайдера"
   },
   "canvas": {
     "empty": "Выберите страницу, чтобы начать.",
@@ -65,7 +98,8 @@
     "clearSearch": "Очистить поиск",
     "copied": "Скопировано",
     "copy": "Копировать",
-    "loading": "Загрузка…"
+    "loading": "Загрузка…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "Не удалось выполнить действие",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} непереведённых стр.",
     "untranslatedPages": "Непереведённые страницы",
     "untranslatedCount_one": "{{count}} непереведённых стр.",
-    "untranslatedCount_other": "{{count}} непереведённых стр."
+    "untranslatedCount_other": "{{count}} непереведённых стр.",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "Выровнять по нижнему краю",
@@ -344,7 +381,17 @@
     "zoomIn": "Увеличить",
     "zoomOut": "Уменьшить",
     "fitWidth": "По ширине",
-    "newWindow": "Новое окно"
+    "newWindow": "Новое окно",
+    "versionHistory": "История версий",
+    "continuousPageScroll": "Непрерывная прокрутка страниц",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "Базовый URL",
@@ -357,7 +404,31 @@
     "noResults": "Нет моделей, соответствующих поиску.",
     "search": "Искать модели",
     "title": "Выбрать модель",
-    "useModel": "Использовать {{model}} от {{provider}}"
+    "useModel": "Использовать {{model}} от {{provider}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "Действия для {{page}}",
@@ -387,7 +458,28 @@
     "selectAll": "Выбрать все страницы",
     "selectFailed": "Выбрать с ошибками ({{count}})",
     "selectMenu": "Действия с выбором страниц",
-    "selectUntranslated": "Выбрать непереведённые ({{count}})"
+    "selectUntranslated": "Выбрать непереведённые ({{count}})",
+    "clearFilter": "Очистить фильтр",
+    "filter": {
+      "all": "Все",
+      "failed": "С ошибкой",
+      "noText": "Без текста",
+      "partial": "Частично",
+      "translated": "Переведённые",
+      "untranslated": "Непереведённые"
+    },
+    "filterAndSort": "Фильтр и сортировка",
+    "filterByStatus": "Статус",
+    "filterPages": "Фильтр страниц…",
+    "noMatchingPages": "Нет страниц, соответствующих фильтрам.",
+    "resetFilters": "Сбросить",
+    "sort": {
+      "fewestTexts": "Меньше текстовых блоков",
+      "mostTexts": "Больше текстовых блоков",
+      "order": "Порядок страниц",
+      "untranslated": "Сначала непереведённые"
+    },
+    "sortBy": "Сортировка"
   },
   "outputPicker": {
     "noResults": "Нет языков, соответствующих запросу.",
@@ -425,7 +517,8 @@
     "rtl": "Справа налево",
     "jumpToPage": "Перейти к странице",
     "singlePage": "Одна страница",
-    "spread": "Разворот"
+    "spread": "Разворот",
+    "continuous": "Непрерывная прокрутка"
   },
   "reasoning": {
     "high": "Высокий",
@@ -471,7 +564,17 @@
       "spacing": "Шаг",
       "spacingDescription": "Где проходят линии, от левого верхнего угла страницы.",
       "subdivisions": "Деления",
-      "title": "Холст"
+      "title": "Холст",
+      "navigation": "Навигация",
+      "navigationDescription": "Дополнительные настройки прокрутки и масштаба в режиме редактирования.",
+      "editFitWidth": "По ширине по умолчанию",
+      "editFitWidthDescription": "Открывать и переключать страницы по ширине холста в режиме редактирования.",
+      "editScrollPages": "Непрерывная прокрутка страниц",
+      "editScrollPagesDescription": "Прокрутка за верхний или нижний край страницы переходит к предыдущей или следующей странице.",
+      "reader": "Чтение",
+      "readerDescription": "Расположение и масштаб по умолчанию в режиме чтения.",
+      "readerLayout": "Расположение",
+      "readerFit": "Масштаб"
     },
     "gallery": {
       "accounts": "Учётные записи",
@@ -560,7 +663,8 @@
         },
         "batchPages": "Страниц в запросе",
         "batching": "Пакетный перевод",
-        "batchingDescription": "Объединяет несколько страниц в один запрос перевода. Для каждой страницы сохраняется отдельный шаг отмены."
+        "batchingDescription": "Объединяет несколько страниц в один запрос перевода. Для каждой страницы сохраняется отдельный шаг отмены.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "Выйти из {{provider}}",
       "signingIn": "Ожидание входа…",
       "subscription": "Подписка",
-      "title": "Провайдеры"
+      "title": "Провайдеры",
+      "location": "Регион",
+      "optional": "Необязательно",
+      "projectId": "ID проекта",
+      "vertexCredentialPlaceholder": "Ключ API, сервисный аккаунт или JSON OAuth / ADC",
+      "vertexHint": "Войдите через Google (JSON клиента OAuth или gcloud ADC), используйте сервисный аккаунт для Gemini, Claude и DeepSeek или ключ Express Mode для Gemini.",
+      "googleCredentialPlaceholder": "Ключ API или JSON Google OAuth / ADC",
+      "googleHint": "Используйте ключ Gemini API, загрузите JSON клиента OAuth или ADC Google либо войдите через Google.",
+      "loadGoogleJson": "Загрузить JSON Google (сервисный аккаунт, ADC или клиент OAuth)",
+      "signInWithGoogle": "Войти через Google"
     },
     "tabs": {
       "appearance": "Оформление",
@@ -592,7 +705,8 @@
       "keyboard": "Клавиатура",
       "pipeline": "Конвейер",
       "providers": "Провайдеры",
-      "typesetting": "Рендерер"
+      "typesetting": "Рендерер",
+      "translation": "Translation"
     },
     "title": "Настройки",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "Стили",
       "stylesDescription": "Перевод перенимает стиль шрифта оригинала. Стиль, оставленный по умолчанию, берёт шрифт антика в той же письменности.",
       "title": "Рендерер"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "Открыть в новом окне",
     "renameAction": "Переименовать",
     "renameTitle": "Переименовать проект",
-    "revealAction": "Показать в проводнике"
+    "revealAction": "Показать в проводнике",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "Загрузка локальных сред выполнения ИИ и подготовка рабочего пространства. Первый запуск может занять некоторое время.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "Примечания к выпуску отсутствуют.",
     "retry": "Повторить",
-    "update": "Обновить"
+    "update": "Обновить",
+    "checkError": {
+      "description": "Не удалось проверить обновления",
+      "title": "Ошибка проверки обновлений"
+    },
+    "checking": {
+      "description": "Проверка релизов и последних коммитов в форке и upstream…",
+      "title": "Проверка обновлений…"
+    },
+    "compare": "Сравнить",
+    "confirm": {
+      "action": "Установить",
+      "description": "Текущая сборка будет заменена на {{name}} из {{repo}}.",
+      "downgrade": "Вы собираетесь установить более старую или другую версию ({{version}}) поверх {{current}}.",
+      "title": "Установить {{version}}?",
+      "upstreamWarning": "Этот релиз из upstream (koharu-rs/koharu) заменит сборку форка better-koharu."
+    },
+    "devNotice": "Автоматическая замена доступна только в собранных пакетах. Вы всё равно можете скачать установщик или синхронизировать локальный репозиторий прямо в приложении.",
+    "installing": "Установка обновления…",
+    "noReleases": "Релизы не опубликованы",
+    "openRelease": "Открыть релиз",
+    "repo": {
+      "fork": "Форк",
+      "upstream": "Upstream"
+    },
+    "status": {
+      "ahead": "Впереди на {{count}}",
+      "ahead_one": "Впереди на {{count}}",
+      "ahead_other": "Впереди на {{count}}",
+      "behind": "{{count}} новый коммит",
+      "behind_one": "{{count}} новый коммит",
+      "behind_other": "Новых коммитов: {{count}}",
+      "diverged": "Разошлись (позади на {{behind}}, впереди на {{ahead}})",
+      "unknown": "Локальная сборка",
+      "upToDate": "Актуально"
+    },
+    "versionHistory": "История версий",
+    "downloadInApp": "Скачать в приложении",
+    "downloaded": {
+      "title": "Установщик загружен",
+      "description": "Koharu {{version}} загружен и проверен."
+    },
+    "fullChangelog": "Полный список изменений",
+    "localSync": {
+      "action": "Синхронизировать репозиторий",
+      "syncingTitle": "Синхронизация локального репозитория…",
+      "syncingDescription": "Получение и обновление {{repo}} в локальной копии…",
+      "doneTitle": "Локальный репозиторий синхронизирован",
+      "rebuildHint": "Пересоберите приложение, чтобы запустить новые коммиты."
+    }
   },
   "window": {
     "close": "Закрыть",
     "maximize": "Развернуть",
     "minimize": "Свернуть",
     "restore": "Восстановить"
+  },
+  "versionHistory": {
+    "commits": "Коммиты",
+    "current": "Текущая",
+    "currentBuild": "Текущая сборка",
+    "description": "Просмотр релизов, примечаний к выпускам и недавних коммитов в форке и upstream.",
+    "download": "Скачать",
+    "emptyCommits": "Не удалось загрузить коммиты.",
+    "emptyReleases": "В этом репозитории пока нет опубликованных релизов.",
+    "install": "Установить",
+    "installedBase": "База",
+    "latest": "Последняя",
+    "openOnGitHub": "GitHub",
+    "prerelease": "Пререлиз",
+    "refresh": "Обновить",
+    "reinstall": "Переустановить",
+    "releaseNotes": "Примечания",
+    "releases": "Релизы",
+    "title": "История версий",
+    "viewCommits": "Посмотреть коммиты",
+    "backToHistory": "Назад",
+    "changelog": "Изменения",
+    "changelogUnavailable": "Не удалось загрузить подробности списка изменений.",
+    "commitsCount": "{{count}} коммитов",
+    "diffTruncated": "Вывод различий сокращён для отображения.",
+    "diffUnavailable": "Текстовый diff для этого файла недоступен.",
+    "files": "Файлы",
+    "filesChanged": "Изменено файлов: {{count}}",
+    "loadMore": "Загрузить ещё",
+    "loadingChangelog": "Загрузка полного списка изменений…",
+    "noFileChanges": "В этом диапазоне нет изменений файлов.",
+    "viewDiff": "Diff"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

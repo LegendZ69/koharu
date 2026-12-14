@@ -6,9 +6,17 @@ import remarkGfm from 'remark-gfm'
 
 import { cn } from '@koharu/ui/lib/utils'
 
-/** Markdown, as release notes and the agent's replies come, in the editor's small type; a web
- * link opens in the browser. */
-export function Markdown({ children, className }: { children: string; className?: string }) {
+/** Markdown, as release notes and the agent's replies come, in the editor's small type; links
+ * call `onLinkClick` first when provided, falling back to opening web URLs in the browser. */
+export function Markdown({
+  children,
+  className,
+  onLinkClick,
+}: {
+  children: string
+  className?: string
+  onLinkClick?: (href: string) => boolean | void
+}) {
   return (
     <div
       className={cn(
@@ -26,6 +34,7 @@ export function Markdown({ children, className }: { children: string; className?
                 onClick={(event) => {
                   if (!href || !/^https?:\/\//i.test(href)) return
                   event.preventDefault()
+                  if (onLinkClick?.(href) === true) return
                   void openUrl(href).catch(() => undefined)
                 }}
               >

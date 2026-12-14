@@ -11,7 +11,9 @@ import {
   pagesKey,
   projectKey,
   queryClient,
+  readerImageKey,
   refresh,
+  send,
   showError,
   thumbnailKey,
   type ProjectView,
@@ -22,6 +24,7 @@ import {
   receiveDownload,
   receivePickedColor,
   receivePipeline,
+  receiveResources,
   receiveRuns,
   useKoharuStore,
 } from './store'
@@ -62,11 +65,32 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.pipeline, receivePipeline),
     listen(events.download, receiveDownload),
     listen(events.chapter, receiveChapter),
+    listen(events.stepPage, receiveStepPage),
+    listen(events.resources, receiveResources),
   ])
-    .then(() => commands.getPipelineEvents())
-    .then((runs) => {
-      if (active()) receiveRuns(runs)
+    .then(() =>
+      Promise.all([commands.getPipelineEvents(), commands.getSystemResources().catch(() => null)]),
+    )
+    .then(([runs, resources]) => {
+      if (!active()) return
+      receiveRuns(runs)
+      if (resources) receiveResources(resources)
     })
+}
+
+/** Continuous edge scroll in Edit mode asked to step to the next (`1`) or previous (`-1`) page. */
+function receiveStepPage(delta: number): void {
+  const store = useKoharuStore.getState()
+  if (store.reading || store.settingsOpen || !store.editScrollPages) return
+  const project = queryClient.getQueryData<ProjectView | null>(projectKey)
+  const pages = project?.pages ?? []
+  if (pages.length === 0 || !project?.page) return
+  const index = pages.findIndex((candidate) => candidate.id === project.page)
+  const next = pages[index + delta]
+  if (!next || next.id === project.page) return
+  store.selectPages([next.id])
+  store.selectLayers([])
+  send(commands.show, next.id, null)
 }
 
 /** An extension's chapter loading into the open project went further, or failed. */
@@ -89,12 +113,13 @@ function receiveProject(name: string | null): void {
     // A chapter loads only into the project that's open.
     useKoharuStore.setState({ loading: null })
     queryClient.removeQueries({ queryKey: thumbnailKey })
+    queryClient.removeQueries({ queryKey: readerImageKey })
   }
   if (name === null) {
     queryClient.setQueryData(projectKey, null)
     queryClient.setQueryData(pageKey, null)
   } else {
-    void refresh(projectKey, pageKey, pagesKey, thumbnailKey).catch(() => undefined)
+    void refresh(projectKey, pageKey, pagesKey, thumbnailKey, readerImageKey).catch(() => undefined)
   }
 }
 
@@ -134,6 +159,11 @@ function receiveChange(change: Change): void {
   // as it is when the read gets there, which can be after a later change.
   queryClient.removeQueries({
     queryKey: thumbnailKey,
+    type: 'inactive',
+    predicate: ({ queryKey }) => named.includes(queryKey[1] as PageId),
+  })
+  queryClient.removeQueries({
+    queryKey: readerImageKey,
     type: 'inactive',
     predicate: ({ queryKey }) => named.includes(queryKey[1] as PageId),
   })

@@ -49,6 +49,10 @@ pub struct InpainterConfig {
     pub prompt: String,
 }
 
+pub const DEFAULT_INPAINT_PROMPT: &str = indoc! {"
+    Remove all the text, including dialogue, sound effects, and handwritten notes.
+    Leave speech bubbles empty and keep everything else exactly the same."};
+
 impl Default for InpainterConfig {
     fn default() -> Self {
         Self {
@@ -60,10 +64,7 @@ impl Default for InpainterConfig {
             // edits removed as much lettering with it as with a caption of the
             // result on seven page windows, and one sound effect less of seven
             // over busy art.
-            prompt: indoc! {"
-                Remove all the text, including dialogue, sound effects, and handwritten notes.
-                Leave speech bubbles empty and keep everything else exactly the same."}
-            .to_owned(),
+            prompt: DEFAULT_INPAINT_PROMPT.to_owned(),
         }
     }
 }
@@ -145,12 +146,12 @@ pub(crate) async fn inpaint(
     let prompt = own.unwrap_or_else(|| config.inpainter.prompt.clone());
     let asked = prompt.clone();
     let (cancel, runtime) = (member.cancel.clone(), Handle::current());
-    let work = task
-        .inference(&[member], move |models| {
-            // What the fill tiers rebuilt all of needs no model.
-            if work.regions.is_empty() {
-                return Ok(work);
-            }
+    let work = if work.regions.is_empty() {
+        // What the fill tiers rebuilt all of needs no GPU queue turn.
+        task.started(&[member]);
+        work
+    } else {
+        task.inference(&[member], move |models| {
             let inpainter = models.get(&key, |device| model::load(model, device))?;
             // Stop ends the redraw under way as well as the windows after it.
             let _stop = inpainter.canceller().map(|canceller| {
@@ -162,7 +163,8 @@ pub(crate) async fn inpaint(
             });
             redraw::windows(work, inpainter.as_ref(), &asked, beneath, &cancel)
         })
-        .await?;
+        .await?
+    };
     let page = member.page;
     let parameters = (!prompt.trim().is_empty()).then(|| serde_json::json!({"prompt": prompt}));
     let made = action("c2pa.created", &model.to_string(), parameters);

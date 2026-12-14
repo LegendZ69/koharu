@@ -12,7 +12,11 @@ mod model;
 mod placement;
 mod turn;
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::atomic::Ordering,
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result, ensure};
 use base64::Engine as _;
@@ -23,10 +27,13 @@ use icu_experimental::displaynames::{
 use icu_locale::LocaleExpander;
 use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
 use indoc::formatdoc;
-use koharu_llm::rig::{
-    completion::{Message, Reasoning},
-    driver::DynModel,
-    operation::Completion,
+use koharu_llm::{
+    GenerationSettings, SafetyFilter,
+    rig::{
+        completion::{Message, Reasoning},
+        driver::DynModel,
+        operation::Completion,
+    },
 };
 use koharu_scene::{Block, LayerId, Op, PageId, Project};
 use petgraph::stable_graph::NodeIndex;
@@ -39,7 +46,7 @@ use tracing::{Instrument as _, info_span};
 pub(crate) use self::conversation::{Conversation, Conversations};
 use self::{conversation::Exchange, turn::Turn};
 use super::{Failed, Member, PartialFailed, Stopped, Task, action, key, writable};
-use crate::{PipelineConfig, RunId, Stage};
+use crate::{PipelineConfig, RunId, Stage, TokenUsage};
 
 /// How pages are grouped into LLM translation requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -58,12 +65,27 @@ pub enum Batching {
     Custom { pages: u32 },
 }
 
+/// Pages packed per rolling chunk when streaming `Batching::Auto` while
+/// earlier pages are still being detected / OCR'd.
+pub(crate) const AUTO_STREAM_PAGES: usize = 6;
+
 impl Batching {
     pub(crate) fn limit(self) -> usize {
         match self {
             Self::Single => 1,
             Self::Custom { pages } => pages.max(1) as usize,
             Self::Auto | Self::Halving | Self::All => usize::MAX,
+        }
+    }
+
+    /// How many consecutive ready pages to accumulate before launching a
+    /// translation batch while `Detect`/`Recognize` are still running.
+    pub(crate) fn stream_target(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Auto => AUTO_STREAM_PAGES,
+            Self::Custom { pages } => pages.max(1) as usize,
+            Self::Halving | Self::All => usize::MAX,
         }
     }
 
@@ -75,7 +97,13 @@ impl Batching {
 /// Conservative image token cost per page at `SIGHT` px when packing `Auto` batches.
 const AUTO_IMAGE_TOKENS: u64 = 1200;
 /// Cap on text entries packed into a single `Auto` request to avoid output truncation.
-const AUTO_MAX_TEXTS: usize = 200;
+pub(crate) const AUTO_MAX_TEXTS: usize = 200;
+
+/// Default system prompt for translating a single page (`{target}` is replaced with the language name).
+pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
+
+/// Default system prompt for translating a multi-page batch (`{target}` is replaced with the language name).
+pub const DEFAULT_BATCH_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,9 +115,12 @@ pub struct TranslatorConfig {
     #[serde(deserialize_with = "target")]
     #[specta(type = String)]
     pub target: LanguageIdentifier,
+    /// Optional replacement for [`DEFAULT_SYSTEM_PROMPT`] (`{target}` is interpolated).
+    pub system_prompt: Option<String>,
+    /// Optional replacement for [`DEFAULT_BATCH_SYSTEM_PROMPT`] (`{target}` is interpolated).
+    pub batch_system_prompt: Option<String>,
     /// The user's own instructions to the model, in any language and form,
-    /// such as a name's spelling or the tone; they follow Koharu's own system
-    /// prompt as written, and can't replace it.
+    /// such as a name's spelling or the tone; they follow the system prompt.
     pub instructions: String,
     /// Whether each page's turn shows the model the page itself beside its
     /// texts, as an image goes with a chat message to OpenAI's and Gemini's
@@ -102,6 +133,10 @@ pub struct TranslatorConfig {
     #[serde(with = "koharu_llm::reasoning")]
     #[specta(type = Option<String>)]
     pub reasoning: Option<Reasoning>,
+    /// Optional sampling / token-limit overrides.
+    pub generation: GenerationSettings,
+    /// Adjustable provider safety filter level (for Gemini and Vertex AI).
+    pub safety_filter: SafetyFilter,
     /// How ready pages are grouped into translation requests.
     pub batching: Batching,
 }
@@ -114,32 +149,43 @@ impl Default for TranslatorConfig {
             // about twice the decoding time.
             model: "koharu/index-translate-9b".to_owned(),
             target: langid!("en"),
+            system_prompt: None,
+            batch_system_prompt: None,
             instructions: String::new(),
             vision: false,
             reasoning: None,
+            generation: GenerationSettings::default(),
+            safety_filter: SafetyFilter::Default,
             batching: Batching::Single,
         }
     }
 }
 
-/// The system prompt: Index-Translate's structured-data template in English,
-/// as bilibili/Index-Translate's `docs/prompts.md` gives it
-/// (93ac63774d1c6939aec05e6f0f191bf90f225365, Apache-2.0), for the JSON the
-/// answer is parsed by; then the user's instructions as they wrote them,
-/// whatever their form.
+fn render_prompt(custom: Option<&str>, fallback: &str, target: &str) -> String {
+    let base = custom
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(fallback);
+    base.replace("{target}", target)
+}
+
+/// The system prompt: Index-Translate's structured-data template (or the user's
+/// custom override) with `{target}` interpolated, followed by user instructions.
 fn system(config: &TranslatorConfig) -> Result<String> {
-    let template = formatdoc! {"
-        Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.",
-        target = name(&config.target)?,
-    };
+    let template = render_prompt(
+        config.system_prompt.as_deref(),
+        DEFAULT_SYSTEM_PROMPT,
+        &name(&config.target)?,
+    );
     Ok(append_instructions(template, &config.instructions))
 }
 
 fn batch_system(config: &TranslatorConfig) -> Result<String> {
-    let template = formatdoc! {"
-        Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.",
-        target = name(&config.target)?,
-    };
+    let template = render_prompt(
+        config.batch_system_prompt.as_deref(),
+        DEFAULT_BATCH_SYSTEM_PROMPT,
+        &name(&config.target)?,
+    );
     Ok(append_instructions(template, &config.instructions))
 }
 
@@ -199,40 +245,74 @@ pub(crate) async fn translate(
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
-        // its engine runs on a thread of its own, so the turn waits off the
-        // GPU thread, and the other stages go on.
+        // its engine runs on a thread of its own, so release the local GPU
+        // admission permit right away so Detect/Recognize/Inpaint can overlap.
         Some(key) => {
             let (reference, images) = (translator.model.clone(), translator.vision);
-            task.inference(&refs, move |models| {
-                let model = models.get(&key, |_| model::load(&reference, images))?;
-                Ok(DynModel::clone(model))
-            })
-            .await?
+            let loaded_model = task
+                .inference(&refs, move |models| {
+                    let model = models.get(&key, |_| model::load(&reference, images))?;
+                    Ok(DynModel::clone(model))
+                })
+                .await?;
+            task.release_permit();
+            loaded_model
         }
         None => {
             task.started(&refs);
             conversation.hosted(&translator).await?
         }
     };
+    let to_tokens = |usage: koharu_llm::rig::completion::Usage| -> Option<TokenUsage> {
+        let out = TokenUsage {
+            input: usage.input_tokens.unwrap_or(0),
+            output: usage.output_tokens.unwrap_or(0),
+            cached: usage.cached_input_tokens.unwrap_or(0),
+        };
+        (!out.is_empty()).then_some(out)
+    };
     let single_sys = system(&translator)?;
-    let lang = target_lang(&translator.target);
     if loaded.len() == 1 {
         let (member, page) = loaded.into_iter().next().expect("one page");
+        let batch_id = Task::next_batch_id();
+        let batch_refs = [&member];
+        let batch_started = Instant::now();
+        task.emit_batch_started(batch_id, &batch_refs, &translator.model);
         let turn = Turn::new(
             single_sys,
-            lang,
+            translator.target.clone(),
             &page.texts,
             page.image.as_deref(),
             translator.reasoning,
+            translator.generation.clone(),
+            translator.safety_filter,
         );
+        let inf_started = Instant::now();
         let answer = turn
             .take(conversation, &page.history, &model)
             .instrument(info_span!("llm", texts = page.texts.len()));
-        let translations = tokio::select! {
+        let (translations, usage) = tokio::select! {
             answer = answer => answer?,
             () = member.cancel.cancelled() => return Err(Stopped.into()),
         };
-        return commit_page(&member, &page.blocks, translations, &translator).await;
+        member
+            .metrics
+            .add_inference_ms(inf_started.elapsed().as_millis() as u64);
+        let tokens = to_tokens(usage);
+        if let Some(t) = tokens {
+            member.metrics.set_tokens(t);
+        }
+        commit_page(&member, &page.blocks, translations, &translator).await?;
+        let queue_wait_ms = member.metrics.queue_wait_ms.load(Ordering::Relaxed);
+        task.emit_batch_finished(
+            batch_id,
+            &batch_refs,
+            batch_started.elapsed().as_millis() as u64,
+            queue_wait_ms,
+            tokens,
+            false,
+        );
+        return Ok(());
     }
 
     let batch_sys = batch_system(&translator)?;
@@ -255,15 +335,23 @@ pub(crate) async fn translate(
         })
         .await?;
 
+        let chunk_members: Vec<&Member> = chunk.iter().map(|&idx| &loaded[idx].0).collect();
+        let batch_id = Task::next_batch_id();
+        let batch_started = Instant::now();
+        task.emit_batch_started(batch_id, &chunk_members, &translator.model);
+
         if chunk.len() == 1 {
             let (member, page) = &loaded[chunk[0]];
             let turn = Turn::new(
                 single_sys.clone(),
-                lang.clone(),
+                translator.target.clone(),
                 &page.texts,
                 page.image.as_deref(),
                 translator.reasoning,
+                translator.generation.clone(),
+                translator.safety_filter,
             );
+            let inf_started = Instant::now();
             let answer = turn
                 .take(conversation, &history, &model)
                 .instrument(info_span!("llm", texts = page.texts.len()));
@@ -271,11 +359,33 @@ pub(crate) async fn translate(
                 answer = answer => answer,
                 () = member.cancel.cancelled() => return Err(Stopped.into()),
             };
+            let inf_ms = inf_started.elapsed().as_millis() as u64;
+            member.metrics.add_inference_ms(inf_ms);
             match result {
-                Ok(translations) => {
+                Ok((translations, usage)) => {
+                    let tokens = to_tokens(usage);
+                    if let Some(t) = tokens {
+                        member.metrics.set_tokens(t);
+                    }
                     commit_page(member, &page.blocks, translations, &translator).await?;
+                    task.emit_batch_finished(
+                        batch_id,
+                        &chunk_members,
+                        batch_started.elapsed().as_millis() as u64,
+                        member.metrics.queue_wait_ms.load(Ordering::Relaxed),
+                        tokens,
+                        false,
+                    );
                 }
                 Err(error) if error.is::<Failed>() => {
+                    task.emit_batch_finished(
+                        batch_id,
+                        &chunk_members,
+                        batch_started.elapsed().as_millis() as u64,
+                        member.metrics.queue_wait_ms.load(Ordering::Relaxed),
+                        None,
+                        false,
+                    );
                     failures.insert(
                         (member.run, member.job),
                         format!("{} failed: {error:#}", Stage::Translate),
@@ -296,10 +406,13 @@ pub(crate) async fn translate(
         let total_texts: usize = batch_inputs.iter().map(|(texts, _)| texts.len()).sum();
         let turn = Turn::new_batch(
             batch_sys.clone(),
-            lang.clone(),
+            translator.target.clone(),
             &batch_inputs,
             translator.reasoning,
+            translator.generation.clone(),
+            translator.safety_filter,
         );
+        let inf_started = Instant::now();
         let answer = turn
             .take(conversation, &history, &model)
             .instrument(info_span!("llm", pages = chunk.len(), texts = total_texts));
@@ -307,16 +420,51 @@ pub(crate) async fn translate(
             answer = answer => answer,
             () = cancel.cancelled() => return Err(Stopped.into()),
         };
+        let inf_ms = inf_started.elapsed().as_millis() as u64;
+        for &idx in &chunk {
+            loaded[idx].0.metrics.add_inference_ms(inf_ms);
+        }
+        let queue_wait_ms = loaded[chunk[0]]
+            .0
+            .metrics
+            .queue_wait_ms
+            .load(Ordering::Relaxed);
         match result {
-            Ok(all_translations) => {
+            Ok((all_translations, usage)) => {
+                let tokens = to_tokens(usage);
                 let mut iter = all_translations.into_iter();
+                let denom = total_texts.max(1) as u64;
                 for &idx in &chunk {
                     let (member, page) = &loaded[idx];
+                    if let Some(t) = tokens {
+                        let weight = page.texts.len() as u64;
+                        member.metrics.set_tokens(TokenUsage {
+                            input: (t.input * weight) / denom,
+                            output: (t.output * weight) / denom,
+                            cached: (t.cached * weight) / denom,
+                        });
+                    }
                     let translations: Vec<String> = iter.by_ref().take(page.texts.len()).collect();
                     commit_page(member, &page.blocks, translations, &translator).await?;
                 }
+                task.emit_batch_finished(
+                    batch_id,
+                    &chunk_members,
+                    batch_started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    tokens,
+                    false,
+                );
             }
             Err(error) if error.is::<Failed>() && translator.batching.halves() => {
+                task.emit_batch_finished(
+                    batch_id,
+                    &chunk_members,
+                    batch_started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    None,
+                    true,
+                );
                 let mid = chunk.len() / 2;
                 let right = chunk.split_off(mid);
                 tracing::info!(
@@ -328,6 +476,14 @@ pub(crate) async fn translate(
                 queue.push_front(chunk);
             }
             Err(error) if error.is::<Failed>() => {
+                task.emit_batch_finished(
+                    batch_id,
+                    &chunk_members,
+                    batch_started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    None,
+                    false,
+                );
                 let reason = format!("{} failed: {error:#}", Stage::Translate);
                 for &idx in &chunk {
                     let member = &loaded[idx].0;
@@ -585,7 +741,7 @@ fn named(target: &LanguageIdentifier) -> LanguageIdentifier {
 
 /// The target as PLaMo 3 Translate's chat template reads `target_lang`: the
 /// language and the script it's [`named`] by, in lower case, such as `zh-hans`.
-fn target_lang(target: &LanguageIdentifier) -> String {
+pub(super) fn target_lang(target: &LanguageIdentifier) -> String {
     let mut target = named(target);
     target.region = None;
     target.to_string().to_ascii_lowercase()

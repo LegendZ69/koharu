@@ -20,6 +20,7 @@ use serde_with::{json::JsonString, serde_as};
 
 use crate::{
     Content, Error, Hash, LayerId, Meta, Page, PageId, Project, ProjectId, Result, Uuid,
+    history::{ProjectDigest, StepDiff},
     project::{TileMap, depth_first, ids},
     tiles,
 };
@@ -60,6 +61,37 @@ const SCHEMA: &str = indoc! {"
     CREATE TABLE blobs(hash TEXT PRIMARY KEY, bytes BLOB NOT NULL) STRICT;
 "};
 
+/// Auxiliary tables for persistent undo/redo history. Kept compatible with
+/// format 1.6.0 so upstream builds can still open the project file; a
+/// fingerprint detects if another build modified the project without updating
+/// history.
+const HISTORY_SCHEMA: &str = indoc! {"
+    CREATE TABLE IF NOT EXISTS history_meta(
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      current_seq INTEGER NOT NULL,
+      fingerprint TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS history_steps(
+      seq INTEGER PRIMARY KEY,
+      label TEXT NOT NULL,
+      diff BLOB NOT NULL
+    ) STRICT;
+"};
+
+/// One reconstructed history entry loaded from disk.
+pub(crate) struct LoadedStep {
+    pub seq: i64,
+    pub label: String,
+    pub project: Project,
+}
+
+/// The project, its incremental digest, and its restored undo/redo stacks.
+pub(crate) struct Opened {
+    pub project: Project,
+    pub digest: ProjectDigest,
+    pub undo: Vec<LoadedStep>,
+    pub redo: Vec<LoadedStep>,
+}
 /// The project row, as any version this build reads holds it: a column a
 /// version before it added is missing.
 #[serde_as]
@@ -204,7 +236,8 @@ impl Store {
              PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA journal_mode=WAL;
              PRAGMA application_id={APPLICATION_ID};
-             {SCHEMA}"
+             {SCHEMA}
+             {HISTORY_SCHEMA}"
         ))?;
         let mut project = Project::new(ProjectId(Uuid::now_v7()));
         project.meta = meta;
@@ -228,7 +261,7 @@ impl Store {
     /// Opens a project and takes its lock, `meta` standing for what a file
     /// from before projects held it lacks. Nothing is written until the file
     /// has shown it is a valid project this build reads.
-    pub(crate) fn open(path: &Path, meta: Meta) -> Result<(Self, Project)> {
+    pub(crate) fn open(path: &Path, meta: Meta) -> Result<(Self, Opened)> {
         let conn = Connection::open_with_flags(path, flags())?;
         let opening = |error: rusqlite::Error| match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
@@ -245,12 +278,20 @@ impl Store {
             return Err(Error::corrupt("this is not a Koharu project"));
         }
         let project = load(&conn, meta)?;
-        sweep(&conn, &project)?;
+        let digest = ProjectDigest::of(&project);
+        let stored = stored_blobs(&conn)?;
+        let (undo, redo, history_action) = load_history(&conn, &project, &digest, &stored)?;
+        sweep(&conn, &project, &undo, &redo, &stored, history_action)?;
         Ok((
             Self {
                 conn: Mutex::new(conn),
             },
-            project,
+            Opened {
+                project,
+                digest,
+                undo,
+                redo,
+            },
         ))
     }
 
@@ -295,6 +336,18 @@ impl Store {
         }
         Ok(Tx { tx, upgraded })
     }
+
+    /// Clears persisted undo/redo history tables without changing the project.
+    pub(crate) fn clear_history(&mut self) -> Result<()> {
+        let conn = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if has_history_tables(conn)? {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM history_steps", [])?;
+            tx.execute("DELETE FROM history_meta", [])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
 }
 
 /// Every blob the project names: its tiles, its images' files, and its pages'
@@ -319,33 +372,217 @@ fn named(project: &Project) -> HashSet<Hash> {
     tiles.chain(files).chain(backgrounds).collect()
 }
 
-/// Fails if a blob the project names is missing, then removes the ones it
-/// doesn't name. Undo steps name blobs too, but none survive closing, so this
-/// only runs on open, when no step can need them.
-fn sweep(conn: &Connection, project: &Project) -> Result<()> {
-    let named = named(project);
+enum HistoryCleanup {
+    None,
+    ClearAll,
+    Prune {
+        min_undo_seq: Option<i64>,
+        max_redo_seq: Option<i64>,
+        current_seq: i64,
+    },
+}
+
+fn stored_blobs(conn: &Connection) -> Result<HashSet<Hash>> {
     let mut stored = HashSet::new();
     let mut statement = conn.prepare("SELECT hash FROM blobs")?;
     for hash in from_rows::<(Hash,)>(statement.query([])?) {
         stored.insert(hash?.0);
     }
-    if let Some(missing) = named.iter().find(|hash| !stored.contains(hash)) {
+    Ok(stored)
+}
+
+fn has_history_tables(conn: &Connection) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('history_meta', 'history_steps')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count == 2)
+}
+
+/// Loads persisted undo/redo stacks if the auxiliary history tables exist and
+/// match `digest`. If an older or upstream build modified the project or swept
+/// older blobs, history is gracefully pruned or discarded without failing open.
+fn load_history(
+    conn: &Connection,
+    project: &Project,
+    digest: &ProjectDigest,
+    stored: &HashSet<Hash>,
+) -> Result<(Vec<LoadedStep>, Vec<LoadedStep>, HistoryCleanup)> {
+    if !has_history_tables(conn)? {
+        return Ok((Vec::new(), Vec::new(), HistoryCleanup::None));
+    }
+    let meta: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT current_seq, fingerprint FROM history_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((current_seq, fingerprint)) = meta else {
+        let has_orphan_steps: bool = conn
+            .query_row("SELECT 1 FROM history_steps LIMIT 1", [], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        let cleanup = if has_orphan_steps {
+            HistoryCleanup::ClearAll
+        } else {
+            HistoryCleanup::None
+        };
+        return Ok((Vec::new(), Vec::new(), cleanup));
+    };
+    if fingerprint != digest.hash().to_string() {
+        return Ok((Vec::new(), Vec::new(), HistoryCleanup::ClearAll));
+    }
+
+    let mut stmt = conn.prepare("SELECT seq, label, diff FROM history_steps ORDER BY seq ASC")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut applied = Vec::new();
+    let mut undone = Vec::new();
+    for (seq, label, bytes) in rows {
+        let Ok(diff) = StepDiff::decode(&bytes) else {
+            return Ok((Vec::new(), Vec::new(), HistoryCleanup::ClearAll));
+        };
+        if seq <= current_seq {
+            applied.push((seq, label, diff));
+        } else {
+            undone.push((seq, label, diff));
+        }
+    }
+
+    let mut pruned = false;
+    let mut undo_rev = Vec::with_capacity(applied.len());
+    let mut cursor = project.clone();
+    for (seq, label, diff) in applied.into_iter().rev() {
+        match diff.apply_backward(&cursor) {
+            Ok(before) if named(&before).iter().all(|h| stored.contains(h)) => {
+                cursor = before.clone();
+                undo_rev.push(LoadedStep {
+                    seq,
+                    label,
+                    project: before,
+                });
+            }
+            _ => {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    undo_rev.reverse();
+
+    let mut redo_fwd = Vec::with_capacity(undone.len());
+    let mut cursor = project.clone();
+    for (seq, label, diff) in undone {
+        match diff.apply_forward(&cursor) {
+            Ok(after) if named(&after).iter().all(|h| stored.contains(h)) => {
+                cursor = after.clone();
+                redo_fwd.push(LoadedStep {
+                    seq,
+                    label,
+                    project: after,
+                });
+            }
+            _ => {
+                pruned = true;
+                break;
+            }
+        }
+    }
+    // Redo stack is LIFO (next redo is at the end).
+    redo_fwd.reverse();
+
+    let cleanup = if pruned {
+        HistoryCleanup::Prune {
+            min_undo_seq: undo_rev.first().map(|s| s.seq),
+            max_redo_seq: redo_fwd.first().map(|s| s.seq),
+            current_seq,
+        }
+    } else {
+        HistoryCleanup::None
+    };
+
+    Ok((undo_rev, redo_fwd, cleanup))
+}
+
+/// Fails if a blob the current project names is missing, then removes blobs
+/// not named by either the current project or any retained history step.
+fn sweep(
+    conn: &Connection,
+    project: &Project,
+    undo: &[LoadedStep],
+    redo: &[LoadedStep],
+    stored: &HashSet<Hash>,
+    history_cleanup: HistoryCleanup,
+) -> Result<()> {
+    let current_named = named(project);
+    if let Some(missing) = current_named.iter().find(|hash| !stored.contains(hash)) {
         return Err(Error::corrupt(format!("blob {missing} is missing")));
     }
-    let unnamed: Vec<&Hash> = stored.iter().filter(|hash| !named.contains(hash)).collect();
-    if unnamed.is_empty() {
+    let mut live = current_named;
+    for step in undo.iter().chain(redo.iter()) {
+        live.extend(named(&step.project));
+    }
+    let unnamed: Vec<&Hash> = stored.iter().filter(|hash| !live.contains(hash)).collect();
+    if unnamed.is_empty() && matches!(history_cleanup, HistoryCleanup::None) {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
-    for hash in unnamed {
+    match history_cleanup {
+        HistoryCleanup::None => {}
+        HistoryCleanup::ClearAll => {
+            tx.execute("DELETE FROM history_steps", [])?;
+            tx.execute("DELETE FROM history_meta", [])?;
+        }
+        HistoryCleanup::Prune {
+            min_undo_seq,
+            max_redo_seq,
+            current_seq,
+        } => {
+            match min_undo_seq {
+                Some(min_seq) => {
+                    tx.execute("DELETE FROM history_steps WHERE seq < ?1", [min_seq])?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM history_steps WHERE seq <= ?1",
+                        [current_seq],
+                    )?;
+                }
+            }
+            match max_redo_seq {
+                Some(max_seq) => {
+                    tx.execute("DELETE FROM history_steps WHERE seq > ?1", [max_seq])?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM history_steps WHERE seq > ?1",
+                        [current_seq],
+                    )?;
+                }
+            }
+        }
+    }
+    for hash in &unnamed {
         tx.prepare_cached("DELETE FROM blobs WHERE hash = ?1")?
             .execute([hash.to_string()])?;
     }
     tx.commit()?;
-    // Each row returned is a freed page, and it stops if nothing steps it.
-    let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
-    let mut steps = vacuum.query([])?;
-    while steps.next()?.is_some() {}
+    if !unnamed.is_empty() {
+        // Each row returned is a freed page, and it stops if nothing steps it.
+        let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut steps = vacuum.query([])?;
+        while steps.next()?.is_some() {}
+    }
     Ok(())
 }
 
@@ -508,6 +745,55 @@ impl Tx<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn ensure_history_tables(&self) -> Result<()> {
+        self.tx.execute_batch(HISTORY_SCHEMA)?;
+        Ok(())
+    }
+
+    /// Persists a new history step, truncating any redo branch above
+    /// `current_seq`, evicting steps at or below `evict_seq`, and updating the
+    /// project fingerprint — all atomically inside the edit transaction.
+    pub(crate) fn push_history_step(
+        &self,
+        current_seq: i64,
+        next_seq: i64,
+        label: &str,
+        diff: &StepDiff,
+        evict_seq: Option<i64>,
+        fingerprint: &Hash,
+    ) -> Result<()> {
+        self.ensure_history_tables()?;
+        let encoded = diff.encode()?;
+        self.tx
+            .prepare_cached("DELETE FROM history_steps WHERE seq > ?1")?
+            .execute([current_seq])?;
+        self.tx
+            .prepare_cached("INSERT INTO history_steps(seq, label, diff) VALUES (?1, ?2, ?3)")?
+            .execute(params![next_seq, label, encoded])?;
+        if let Some(evict) = evict_seq {
+            self.tx
+                .prepare_cached("DELETE FROM history_steps WHERE seq <= ?1")?
+                .execute([evict])?;
+        }
+        self.tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO history_meta(id, current_seq, fingerprint) VALUES (1, ?1, ?2)",
+            )?
+            .execute(params![next_seq, fingerprint.to_string()])?;
+        Ok(())
+    }
+
+    /// Updates the persisted history cursor on undo / redo / go_to.
+    pub(crate) fn set_history_cursor(&self, target_seq: i64, fingerprint: &Hash) -> Result<()> {
+        self.ensure_history_tables()?;
+        self.tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO history_meta(id, current_seq, fingerprint) VALUES (1, ?1, ?2)",
+            )?
+            .execute(params![target_seq, fingerprint.to_string()])?;
         Ok(())
     }
 }

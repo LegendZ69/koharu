@@ -12,7 +12,7 @@ pub(crate) mod translate;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -26,16 +26,66 @@ use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
 use serde_json::{Value, json};
 use strum::VariantArray;
-use tokio::sync::{OwnedMutexGuard, oneshot};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::info_span;
 
 use crate::{
-    Event, PipelineConfig, RunId, Stage,
-    event::Events,
+    Event, PipelineConfig, ResourceSample, RunId, Stage, TokenUsage,
+    event::{Events, now_ms},
     gpu::{Gpu, Key, Models, Turn},
     scheduler::Priority,
 };
+
+static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-member timing and token telemetry accumulated while a stage runs.
+#[derive(Default)]
+pub(crate) struct MemberMetrics {
+    pub(crate) started_at: Mutex<Option<Instant>>,
+    pub(crate) queue_wait_ms: AtomicU64,
+    pub(crate) inference_ms: AtomicU64,
+    pub(crate) batch_id: AtomicU64,
+    pub(crate) tokens: Mutex<Option<TokenUsage>>,
+}
+
+impl MemberMetrics {
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.started_at
+            .lock()
+            .map_or(0, |instant| instant.elapsed().as_millis() as u64)
+    }
+
+    pub(crate) fn batch_id(&self) -> Option<u64> {
+        match self.batch_id.load(Ordering::Relaxed) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    pub(crate) fn set_batch_id(&self, id: u64) {
+        self.batch_id.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_started(&self) {
+        let mut started = self.started_at.lock();
+        if started.is_none() {
+            *started = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn add_queue_wait_ms(&self, ms: u64) {
+        self.queue_wait_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_inference_ms(&self, ms: u64) {
+        self.inference_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_tokens(&self, usage: TokenUsage) {
+        *self.tokens.lock() = Some(usage);
+    }
+}
 
 /// A page of a run that a task works on.
 #[derive(Clone)]
@@ -53,6 +103,7 @@ pub(crate) struct Member {
     /// Whether the app was told the stage started on the page, which it's
     /// told once, however many turns the stage takes.
     pub(crate) started: Arc<AtomicBool>,
+    pub(crate) metrics: Arc<MemberMetrics>,
 }
 
 impl Member {
@@ -144,6 +195,8 @@ pub(crate) struct Task {
     pub(crate) priority: Priority,
     pub(crate) gpu: Gpu,
     pub(crate) events: Events,
+    /// Optional local-stage permit that can be released early once off the GPU thread.
+    pub(crate) permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 /// A stage's failure on one page alone, which its run goes past.
@@ -162,6 +215,63 @@ pub(crate) struct PartialFailed(pub(crate) std::collections::HashMap<(RunId, Nod
 pub(crate) struct Stopped;
 
 impl Task {
+    /// Drops this task's local-GPU admission permit early (e.g. after a local
+    /// LLM has cloned its engine handle and moved off the GPU thread).
+    pub(crate) fn release_permit(&self) {
+        self.permit.lock().take();
+    }
+
+    pub(crate) fn next_batch_id() -> u64 {
+        NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn sample_resources(&self) -> ResourceSample {
+        self.events.sample_resources()
+    }
+
+    pub(crate) fn emit_batch_started(&self, batch_id: u64, members: &[&Member], model: &str) {
+        let Some(first) = members.first() else {
+            return;
+        };
+        for member in members {
+            member.metrics.set_batch_id(batch_id);
+        }
+        self.events.send(Event::BatchStarted {
+            run: first.run,
+            batch_id,
+            stage: self.stage,
+            pages: members.iter().map(|m| m.page).collect(),
+            model: model.to_owned(),
+            started_at_ms: now_ms(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_batch_finished(
+        &self,
+        batch_id: u64,
+        members: &[&Member],
+        elapsed_ms: u64,
+        queue_wait_ms: u64,
+        tokens: Option<TokenUsage>,
+        split: bool,
+    ) {
+        let Some(first) = members.first() else {
+            return;
+        };
+        self.events.send(Event::BatchFinished {
+            run: first.run,
+            batch_id,
+            stage: self.stage,
+            pages: members.iter().map(|m| m.page).collect(),
+            elapsed_ms,
+            queue_wait_ms,
+            tokens,
+            resources: self.sample_resources(),
+            split,
+        });
+    }
+
     /// `work` on the GPU thread at the task's place in line, with `members`
     /// started then, on their first turn. A stopped run's work is dropped
     /// unrun, and a panicking model fails its run rather than the thread every
@@ -173,6 +283,7 @@ impl Task {
     ) -> anyhow::Result<T> {
         let stage = self.stage;
         let cancels: Vec<CancellationToken> = members.iter().map(|m| m.cancel.clone()).collect();
+        let metrics: Vec<Arc<MemberMetrics>> = members.iter().map(|m| Arc::clone(&m.metrics)).collect();
         let started = self.started_events(members);
         let pages: Vec<usize> = members.iter().map(|member| member.index + 1).collect();
         let events = self.events.clone();
@@ -182,11 +293,17 @@ impl Task {
             if cancels.iter().all(CancellationToken::is_cancelled) {
                 return;
             }
-            let _span =
-                info_span!("inference", %stage, ?pages, waited = ?queued.elapsed()).entered();
+            let waited = queued.elapsed();
+            let wait_ms = waited.as_millis() as u64;
+            for metric in &metrics {
+                metric.mark_started();
+                metric.add_queue_wait_ms(wait_ms);
+            }
+            let _span = info_span!("inference", %stage, ?pages, waited = ?waited).entered();
             for event in started {
                 events.send(event);
             }
+            let inf_start = Instant::now();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(models)))
                 .unwrap_or_else(|panic| {
                     let message = panic
@@ -196,6 +313,10 @@ impl Task {
                         .unwrap_or_default();
                     Err(anyhow!("the model panicked: {message}"))
                 });
+            let inf_ms = inf_start.elapsed().as_millis() as u64;
+            for metric in &metrics {
+                metric.add_inference_ms(inf_ms);
+            }
             let _ = sender.send(result);
         });
         receiver.await.map_err(|_| Stopped)?
@@ -204,6 +325,9 @@ impl Task {
     /// Tells the app `members` started, for a stage that doesn't wait for the
     /// GPU.
     pub(crate) fn started(&self, members: &[&Member]) {
+        for member in members {
+            member.metrics.mark_started();
+        }
         for event in self.started_events(members) {
             self.events.send(event);
         }
@@ -211,6 +335,7 @@ impl Task {
 
     /// The Started events of `members` not yet started, which are then.
     fn started_events(&self, members: &[&Member]) -> Vec<Event> {
+        let ts = now_ms();
         members
             .iter()
             .filter(|member| !member.started.swap(true, Ordering::Relaxed))
@@ -218,6 +343,8 @@ impl Task {
                 run: member.run,
                 page: member.page,
                 stage: self.stage,
+                batch_id: member.metrics.batch_id(),
+                started_at_ms: ts,
             })
             .collect()
     }

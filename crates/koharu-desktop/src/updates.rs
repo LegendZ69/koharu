@@ -1,0 +1,2870 @@
+//! Build metadata, GitHub commit/release history checks, and in-app updates
+//! for both the fork (`LegendZ69/koharu`, `better-koharu`) and upstream
+//! (`koharu-rs/koharu`, `main`).
+
+use std::{
+    collections::HashMap,
+    io::Write as _,
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use flate2::read::GzDecoder;
+use futures::StreamExt as _;
+use reqwest::StatusCode;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use specta::Type;
+use tar::Archive;
+use tauri::{AppHandle, Runtime, ipc::Channel};
+use tauri_plugin_updater::UpdaterExt as _;
+use tokio::sync::Mutex;
+use url::Url;
+
+const USER_AGENT: &str = concat!("Koharu/", env!("CARGO_PKG_VERSION"));
+const FORK_OWNER: &str = "LegendZ69";
+const FORK_REPO: &str = "koharu";
+const FORK_BRANCH: &str = "better-koharu";
+const UPSTREAM_OWNER: &str = "koharu-rs";
+const UPSTREAM_REPO: &str = "koharu";
+const UPSTREAM_BRANCH: &str = "main";
+const UPSTREAM_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ1QjAxQjRENzYxOTE1MDYKUldRR0ZSbDJUUnV3MWFXN09pNjhoRmNMSTV2Ylh3Wm9CZHhiRE01RVZtYXFLWVd4Vi9SbkE4QnUK";
+const CACHE_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoKind {
+    Fork,
+    Upstream,
+}
+
+impl RepoKind {
+    const fn owner_repo(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Fork => (FORK_OWNER, FORK_REPO, FORK_BRANCH),
+            Self::Upstream => (UPSTREAM_OWNER, UPSTREAM_REPO, UPSTREAM_BRANCH),
+        }
+    }
+
+    fn slug(self) -> String {
+        let (owner, repo, _) = self.owner_repo();
+        format!("{owner}/{repo}")
+    }
+
+    fn html_url(self) -> String {
+        let (owner, repo, branch) = self.owner_repo();
+        format!("https://github.com/{owner}/{repo}/tree/{branch}")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildInfo {
+    pub version: String,
+    pub commit: Option<String>,
+    pub short_commit: Option<String>,
+    pub branch: Option<String>,
+    pub commit_date: Option<String>,
+    pub commit_message: Option<String>,
+    pub upstream_base_commit: Option<String>,
+    pub dirty: bool,
+    pub target: Option<String>,
+    pub bundle_type: Option<String>,
+    pub can_install_in_app: bool,
+    pub is_dev: bool,
+    /// Local git checkout directory if this binary was built from source and still exists.
+    pub workspace_dir: Option<String>,
+    /// Whether local git fetch/pull/changelog operations are available.
+    pub has_local_git: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub changes: u32,
+    pub patch: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDetail {
+    pub commit: CommitInfo,
+    pub additions: u32,
+    pub deletions: u32,
+    pub total_changes: u32,
+    pub files: Vec<DiffFile>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogDetails {
+    pub repo: RepoKind,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub status: CommitComparisonStatus,
+    pub ahead_by: u32,
+    pub behind_by: u32,
+    pub total_commits: u32,
+    pub commits: Vec<CommitInfo>,
+    pub releases: Vec<ReleaseEntry>,
+    pub files: Vec<DiffFile>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalUpdateResult {
+    pub updated: bool,
+    pub summary: String,
+    pub previous_commit: Option<String>,
+    pub new_commit: Option<String>,
+    pub needs_rebuild: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitInfo {
+    pub sha: String,
+    pub short_sha: String,
+    pub message: String,
+    pub body: Option<String>,
+    pub author: String,
+    pub date: String,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum CommitComparisonStatus {
+    UpToDate,
+    Behind,
+    Ahead,
+    Diverged,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitCheck {
+    pub latest: CommitInfo,
+    pub status: CommitComparisonStatus,
+    pub behind_by: Option<u32>,
+    pub ahead_by: Option<u32>,
+    pub compare_url: Option<String>,
+    pub recent_commits: Vec<CommitInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallMethod {
+    TauriUpdater,
+    DirectAsset,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+    pub digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseEntry {
+    pub repo: RepoKind,
+    pub tag_name: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub target_commitish: Option<String>,
+    pub body: Option<String>,
+    pub prerelease: bool,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub is_newer_semver: bool,
+    pub is_current: bool,
+    pub is_update_candidate: bool,
+    pub manifest_url: Option<String>,
+    pub asset: Option<ReleaseAsset>,
+    pub install_method: Option<InstallMethod>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoUpdateInfo {
+    pub repo: RepoKind,
+    pub slug: String,
+    pub branch: String,
+    pub html_url: String,
+    pub commit_check: Option<CommitCheck>,
+    pub latest_release: Option<ReleaseEntry>,
+    pub releases: Vec<ReleaseEntry>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOverview {
+    pub build: BuildInfo,
+    pub fork: RepoUpdateInfo,
+    pub upstream: RepoUpdateInfo,
+    pub checked_at_ms: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum UpdateDownloadEvent {
+    Started {
+        #[serde(rename = "contentLength")]
+        content_length: Option<u64>,
+    },
+    Progress {
+        #[serde(rename = "chunkLength")]
+        chunk_length: usize,
+    },
+    Installing,
+    Finished,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BundleKind {
+    App,
+    Nsis,
+    Msi,
+    AppImage,
+    Deb,
+    Rpm,
+}
+
+impl BundleKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Nsis => "nsis",
+            Self::Msi => "msi",
+            Self::AppImage => "appimage",
+            Self::Deb => "deb",
+            Self::Rpm => "rpm",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetFormat {
+    MacAppTarGz,
+    MacDmg,
+    MacZip,
+    WindowsNsis,
+    WindowsMsi,
+    WindowsZip,
+    LinuxAppImageTarGz,
+    LinuxAppImage,
+    LinuxDeb,
+    LinuxRpm,
+}
+
+#[derive(Default)]
+pub struct UpdateManager {
+    cache: Mutex<Option<CachedOverview>>,
+    assets: Mutex<HashMap<(RepoKind, String), CachedRelease>>,
+}
+
+struct CachedOverview {
+    fetched_at: std::time::Instant,
+    overview: UpdateOverview,
+}
+
+#[derive(Clone)]
+struct CachedRelease {
+    manifest_url: Option<String>,
+    asset: Option<(ReleaseAsset, AssetFormat)>,
+    install_method: Option<InstallMethod>,
+}
+
+impl UpdateManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn overview<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        force: bool,
+    ) -> Result<UpdateOverview> {
+        if !force {
+            let cached = self.cache.lock().await;
+            if let Some(entry) = cached.as_ref()
+                && entry.fetched_at.elapsed() < CACHE_TTL
+            {
+                return Ok(entry.overview.clone());
+            }
+        }
+
+        let build = current_build_info(handle);
+        let client = github_client()?;
+        let fork_pubkey = fork_updater_pubkey(handle);
+        let upstream_pubkey = upstream_updater_pubkey(handle);
+
+        let (fork, upstream) = tokio::join!(
+            fetch_repo_info(
+                &client,
+                RepoKind::Fork,
+                &build,
+                fork_pubkey.as_deref(),
+                build.commit.as_deref()
+            ),
+            fetch_upstream_info(&client, &build, Some(upstream_pubkey.as_str()))
+        );
+
+        let mut asset_map = HashMap::new();
+        for repo_info in [&fork, &upstream] {
+            for release in &repo_info.releases {
+                let format = release
+                    .asset
+                    .as_ref()
+                    .and_then(|asset| classify_asset(&asset.name, std::env::consts::OS));
+                let asset = release.asset.clone().zip(format);
+                asset_map.insert(
+                    (repo_info.repo, release.tag_name.clone()),
+                    CachedRelease {
+                        manifest_url: release.manifest_url.clone(),
+                        asset,
+                        install_method: release.install_method,
+                    },
+                );
+            }
+        }
+        *self.assets.lock().await = asset_map;
+
+        let checked_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as f64;
+        let overview = UpdateOverview {
+            build,
+            fork,
+            upstream,
+            checked_at_ms,
+        };
+        *self.cache.lock().await = Some(CachedOverview {
+            fetched_at: std::time::Instant::now(),
+            overview: overview.clone(),
+        });
+        Ok(overview)
+    }
+
+    pub async fn install<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+        tag_name: String,
+        on_event: Channel<UpdateDownloadEvent>,
+    ) -> Result<bool> {
+        let build = current_build_info(handle);
+        ensure!(
+            build.can_install_in_app,
+            "in-app installation is only supported in packaged builds"
+        );
+
+        let cached = {
+            let guard = self.assets.lock().await;
+            guard.get(&(repo, tag_name.clone())).cloned()
+        };
+
+        let cached = match cached {
+            Some(entry) => entry,
+            None => fetch_single_release(handle, repo, &tag_name, &build).await?,
+        };
+
+        let pubkey = match repo {
+            RepoKind::Fork => fork_updater_pubkey(handle),
+            RepoKind::Upstream => Some(upstream_updater_pubkey(handle)),
+        };
+
+        if cached.install_method == Some(InstallMethod::TauriUpdater)
+            && let (Some(manifest_url), Some(pubkey)) = (cached.manifest_url.as_ref(), pubkey)
+        {
+            match install_via_tauri_updater(handle, manifest_url, &pubkey, &on_event).await {
+                Ok(true) => return Ok(!cfg!(windows)),
+                Ok(false) => {
+                    // Manifest had no target for this bundle; fall back to direct asset only if no
+                    // signature failure occurred.
+                }
+                Err(error) => {
+                    if is_missing_target_error(&error) && cached.asset.is_some() {
+                        tracing::warn!(
+                            "Tauri updater manifest missing target for {repo:?} {tag_name}, falling back to direct release asset: {error:#}"
+                        );
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        let (asset, format) = cached
+            .asset
+            .context("no compatible installer asset was found for this platform")?;
+        install_direct_asset(handle, &asset, format, &tag_name, &on_event).await
+    }
+
+    /// Downloads a compatible release asset in-app (for unpackaged/local builds
+    /// or saving an installer) with streamed progress and SHA-256 verification.
+    /// Returns the saved local path.
+    pub async fn download_release_asset<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+        tag_name: String,
+        on_event: Channel<UpdateDownloadEvent>,
+    ) -> Result<String> {
+        let build = current_build_info(handle);
+        let cached = {
+            let guard = self.assets.lock().await;
+            guard.get(&(repo, tag_name.clone())).cloned()
+        };
+        let cached = match cached {
+            Some(entry) => entry,
+            None => fetch_single_release(handle, repo, &tag_name, &build).await?,
+        };
+        let (asset, _format) = cached
+            .asset
+            .context("no compatible release asset was found for this platform")?;
+
+        let dest_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let safe_name = Path::new(&asset.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("koharu-update.bin");
+        let dest_path = dest_dir.join(safe_name);
+
+        let tmp = download_asset_to_temp(&asset, &on_event).await?;
+        let _ = on_event.send(UpdateDownloadEvent::Installing);
+        fs_err::copy(tmp.path(), &dest_path)
+            .with_context(|| format!("failed to save {}", dest_path.display()))?;
+        let _ = on_event.send(UpdateDownloadEvent::Finished);
+        Ok(dest_path.to_string_lossy().into_owned())
+    }
+
+    /// Fetches the full in-app changelog between `base_ref` and `head_ref` for `repo`:
+    /// intermediate release notes, every commit, and changed files with unified diffs.
+    pub async fn changelog<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+        base_ref: Option<String>,
+        head_ref: Option<String>,
+    ) -> Result<ChangelogDetails> {
+        let build = current_build_info(handle);
+        let (owner, name, branch) = repo.owner_repo();
+        let head = head_ref
+            .as_deref()
+            .and_then(non_empty)
+            .unwrap_or_else(|| branch.to_owned());
+        let base = base_ref
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| match repo {
+                RepoKind::Fork => build.commit.clone(),
+                RepoKind::Upstream => build.upstream_base_commit.clone(),
+            })
+            .unwrap_or_else(|| format!("v{}", build.version));
+
+        let client = github_client()?;
+        let pubkey = match repo {
+            RepoKind::Fork => fork_updater_pubkey(handle),
+            RepoKind::Upstream => Some(upstream_updater_pubkey(handle)),
+        };
+
+        let compare_url = format!(
+            "https://api.github.com/repos/{owner}/{name}/compare/{base}...{head}"
+        );
+        let releases_url = format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=50");
+
+        let (compare_res, releases_res) = tokio::join!(
+            github_get_json::<GitHubCompareFull>(&client, &compare_url),
+            github_get_json::<Vec<GitHubRelease>>(&client, &releases_url),
+        );
+
+        let bundle = detect_bundle_kind();
+        let current_ver = Version::parse(&build.version).ok();
+        let has_pubkey = pubkey.is_some();
+
+        let all_releases: Vec<ReleaseEntry> = match releases_res {
+            Ok(raw) => raw
+                .into_iter()
+                .filter(|r| !r.draft)
+                .map(|release| {
+                    build_release_entry(
+                        repo,
+                        release,
+                        &build,
+                        current_ver.as_ref(),
+                        None,
+                        has_pubkey,
+                        std::env::consts::OS,
+                        std::env::consts::ARCH,
+                        bundle,
+                    )
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+        let filtered_releases: Vec<ReleaseEntry> = all_releases
+            .into_iter()
+            .filter(|r| r.is_newer_semver || r.is_update_candidate)
+            .collect();
+
+        match compare_res {
+            Ok(cmp) => {
+                let status = parse_compare_status(&cmp.status);
+                let commits: Vec<CommitInfo> = cmp
+                    .commits
+                    .into_iter()
+                    .rev()
+                    .map(CommitInfo::from)
+                    .collect();
+                let (files, files_truncated) = cap_diff_files(cmp.files);
+                let truncated = files_truncated || (cmp.total_commits as usize) > commits.len();
+                Ok(ChangelogDetails {
+                    repo,
+                    base_ref: base,
+                    head_ref: head,
+                    status,
+                    ahead_by: cmp.ahead_by,
+                    behind_by: cmp.behind_by,
+                    total_commits: cmp.total_commits,
+                    commits,
+                    releases: filtered_releases,
+                    files,
+                    truncated,
+                })
+            }
+            Err((_, github_err)) => {
+                if let Some(dir) = build.workspace_dir.as_deref()
+                    && let Ok(local) = local_git_changelog(Path::new(dir), repo, &base, &head, filtered_releases)
+                {
+                    return Ok(local);
+                }
+                Err(github_err)
+            }
+        }
+    }
+
+    /// Fetches a single commit's full message, stats, and per-file unified diffs in-app.
+    pub async fn commit_detail<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+        sha: String,
+    ) -> Result<CommitDetail> {
+        let sha = sha.trim().to_owned();
+        ensure!(is_commit_sha(&sha), "invalid commit SHA");
+        let build = current_build_info(handle);
+        let client = github_client()?;
+        let (owner, name, _) = repo.owner_repo();
+        let url = format!("https://api.github.com/repos/{owner}/{name}/commits/{sha}");
+        match github_get_json::<GitHubCommitDetail>(&client, &url).await {
+            Ok(detail) => {
+                let commit = CommitInfo::from(GitHubCommitItem {
+                    sha: detail.sha,
+                    html_url: detail.html_url,
+                    commit: detail.commit,
+                    author: detail.author,
+                });
+                let (files, truncated) = cap_diff_files(detail.files);
+                Ok(CommitDetail {
+                    commit,
+                    additions: detail.stats.additions,
+                    deletions: detail.stats.deletions,
+                    total_changes: detail.stats.total,
+                    files,
+                    truncated,
+                })
+            }
+            Err((_, github_err)) => {
+                if let Some(dir) = build.workspace_dir.as_deref()
+                    && let Ok(local) = local_git_commit_detail(Path::new(dir), repo, &sha)
+                {
+                    return Ok(local);
+                }
+                Err(github_err)
+            }
+        }
+    }
+
+    /// Loads additional paginated releases from GitHub without leaving the app.
+    pub async fn load_more_releases<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+        page: u32,
+    ) -> Result<Vec<ReleaseEntry>> {
+        let build = current_build_info(handle);
+        let client = github_client()?;
+        let (owner, name, _) = repo.owner_repo();
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/releases?per_page=15&page={}",
+            page.max(1)
+        );
+        let raw = github_get_json::<Vec<GitHubRelease>>(&client, &url)
+            .await
+            .map_err(|(_, err)| err)?;
+        let bundle = detect_bundle_kind();
+        let current_ver = Version::parse(&build.version).ok();
+        let has_pubkey = match repo {
+            RepoKind::Fork => fork_updater_pubkey(handle).is_some(),
+            RepoKind::Upstream => true,
+        };
+        let entries: Vec<ReleaseEntry> = raw
+            .into_iter()
+            .filter(|r| !r.draft)
+            .map(|release| {
+                build_release_entry(
+                    repo,
+                    release,
+                    &build,
+                    current_ver.as_ref(),
+                    None,
+                    has_pubkey,
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    bundle,
+                )
+            })
+            .collect();
+        let mut assets = self.assets.lock().await;
+        for release in &entries {
+            let format = release
+                .asset
+                .as_ref()
+                .and_then(|asset| classify_asset(&asset.name, std::env::consts::OS));
+            assets.insert(
+                (repo, release.tag_name.clone()),
+                CachedRelease {
+                    manifest_url: release.manifest_url.clone(),
+                    asset: release.asset.clone().zip(format),
+                    install_method: release.install_method,
+                },
+            );
+        }
+        Ok(entries)
+    }
+
+    /// Loads additional paginated commits from GitHub without leaving the app.
+    pub async fn load_more_commits(&self, repo: RepoKind, page: u32) -> Result<Vec<CommitInfo>> {
+        let client = github_client()?;
+        let (owner, name, branch) = repo.owner_repo();
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/commits?sha={branch}&per_page=25&page={}",
+            page.max(1)
+        );
+        let raw = github_get_json::<Vec<GitHubCommitItem>>(&client, &url)
+            .await
+            .map_err(|(_, err)| err)?;
+        Ok(raw.into_iter().map(CommitInfo::from).collect())
+    }
+
+    /// Fetches `origin` or `upstream` in a local source checkout and fast-forwards
+    /// when the working tree is clean and fast-forwardable.
+    pub async fn sync_local_repo<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: RepoKind,
+    ) -> Result<LocalUpdateResult> {
+        let build = current_build_info(handle);
+        let dir = build
+            .workspace_dir
+            .context("this build is not running from a local git checkout")?;
+        let remote = match repo {
+            RepoKind::Fork => "origin",
+            RepoKind::Upstream => "upstream",
+        };
+        let (_, _, branch) = repo.owner_repo();
+        let result = tokio::task::spawn_blocking(move || -> Result<LocalUpdateResult> {
+            let root = Path::new(&dir);
+            let prev = run_git(root, &["rev-parse", "--short=7", "HEAD"]).ok();
+            run_git(root, &["fetch", remote, branch])
+                .with_context(|| format!("git fetch {remote} {branch} failed"))?;
+            let dirty = !run_git(root, &["status", "--porcelain", "--untracked-files=no"])
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+            if dirty {
+                return Ok(LocalUpdateResult {
+                    updated: false,
+                    summary: format!(
+                        "Fetched {remote}/{branch}. Working tree has uncommitted changes, so fast-forward pull was skipped."
+                    ),
+                    previous_commit: prev.clone(),
+                    new_commit: prev,
+                    needs_rebuild: false,
+                });
+            }
+            let target = format!("{remote}/{branch}");
+            let ff = run_git(root, &["merge", "--ff-only", &target]);
+            let after = run_git(root, &["rev-parse", "--short=7", "HEAD"]).ok();
+            match ff {
+                Ok(_) if prev != after => Ok(LocalUpdateResult {
+                    updated: true,
+                    summary: format!(
+                        "Fast-forwarded to {} ({target}). Rebuild the app to run the updated code.",
+                        after.as_deref().unwrap_or(&target)
+                    ),
+                    previous_commit: prev,
+                    new_commit: after,
+                    needs_rebuild: true,
+                }),
+                Ok(_) => Ok(LocalUpdateResult {
+                    updated: false,
+                    summary: format!("Already up to date with {target}."),
+                    previous_commit: prev,
+                    new_commit: after,
+                    needs_rebuild: false,
+                }),
+                Err(_) => Ok(LocalUpdateResult {
+                    updated: false,
+                    summary: format!(
+                        "Fetched {target}. Branch has diverged from {target} and cannot be fast-forwarded automatically."
+                    ),
+                    previous_commit: prev,
+                    new_commit: after,
+                    needs_rebuild: false,
+                }),
+            }
+        })
+        .await??;
+        *self.cache.lock().await = None;
+        Ok(result)
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn detect_bundle_kind() -> Option<BundleKind> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let is_bundle = exe.ancestors().any(|ancestor| {
+            ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        });
+        is_bundle.then_some(BundleKind::App)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::utils::platform::{BundleType, bundle_type};
+        match bundle_type()? {
+            BundleType::Nsis => Some(BundleKind::Nsis),
+            BundleType::Msi => Some(BundleKind::Msi),
+            BundleType::AppImage => Some(BundleKind::AppImage),
+            BundleType::Deb => Some(BundleKind::Deb),
+            BundleType::Rpm => Some(BundleKind::Rpm),
+            BundleType::App => Some(BundleKind::App),
+            _ => None,
+        }
+    }
+}
+
+pub fn current_build_info<R: Runtime>(handle: &AppHandle<R>) -> BuildInfo {
+    let version = handle.package_info().version.to_string();
+    let commit = non_empty(env!("KOHARU_GIT_COMMIT"));
+    let short_commit = non_empty(env!("KOHARU_GIT_SHORT_COMMIT"))
+        .or_else(|| commit.as_deref().map(|sha| sha.chars().take(7).collect()));
+    let bundle = detect_bundle_kind();
+    let target = tauri_plugin_updater::target().map(|base| match bundle {
+        Some(kind) => format!("{base}-{}", kind.as_str()),
+        None => base,
+    });
+
+    let workspace_dir = non_empty(env!("KOHARU_WORKSPACE_DIR")).filter(|dir| {
+        let p = Path::new(dir);
+        p.is_dir() && p.join(".git").exists()
+    });
+    let has_local_git = workspace_dir.is_some();
+
+    BuildInfo {
+        version,
+        commit,
+        short_commit,
+        branch: non_empty(env!("KOHARU_GIT_BRANCH")),
+        commit_date: non_empty(env!("KOHARU_GIT_COMMIT_DATE")),
+        commit_message: non_empty(env!("KOHARU_GIT_COMMIT_MESSAGE")),
+        upstream_base_commit: non_empty(env!("KOHARU_UPSTREAM_BASE_COMMIT")),
+        dirty: env!("KOHARU_GIT_DIRTY") == "true",
+        target,
+        bundle_type: bundle.map(|kind| kind.as_str().to_owned()),
+        can_install_in_app: bundle.is_some(),
+        is_dev: cfg!(debug_assertions),
+        workspace_dir,
+        has_local_git,
+    }
+}
+
+fn updater_plugin_config<R: Runtime>(handle: &AppHandle<R>) -> Option<(Vec<String>, String)> {
+    let raw = handle.config().plugins.0.get("updater")?;
+    let endpoints = raw
+        .get("endpoints")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect::<Vec<_>>();
+    let pubkey = raw.get("pubkey")?.as_str()?.to_owned();
+    Some((endpoints, pubkey))
+}
+
+fn fork_updater_pubkey<R: Runtime>(handle: &AppHandle<R>) -> Option<String> {
+    if let Some(key) = option_env!("KOHARU_FORK_UPDATER_PUBKEY").and_then(non_empty) {
+        return Some(key);
+    }
+    let (endpoints, pubkey) = updater_plugin_config(handle)?;
+    let configured_for_fork = endpoints
+        .iter()
+        .any(|url| url.contains(&format!("{FORK_OWNER}/{FORK_REPO}")));
+    configured_for_fork.then_some(pubkey)
+}
+
+fn upstream_updater_pubkey<R: Runtime>(handle: &AppHandle<R>) -> String {
+    if let Some((endpoints, pubkey)) = updater_plugin_config(handle)
+        && endpoints
+            .iter()
+            .any(|url| url.contains(&format!("{UPSTREAM_OWNER}/{UPSTREAM_REPO}")))
+    {
+        return pubkey;
+    }
+    UPSTREAM_PUBKEY.to_owned()
+}
+
+fn github_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(20))
+        .build()?)
+}
+
+fn download_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(20))
+        .build()?)
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitItem {
+    sha: String,
+    html_url: String,
+    commit: GitHubCommitInner,
+    author: Option<GitHubUser>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitInner {
+    message: String,
+    #[serde(default)]
+    author: Option<GitHubCommitAuthor>,
+    #[serde(default)]
+    committer: Option<GitHubCommitAuthor>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitAuthor {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubUser {
+    #[serde(default)]
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCompare {
+    status: String,
+    ahead_by: u32,
+    behind_by: u32,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubDiffFile {
+    filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    additions: u32,
+    #[serde(default)]
+    deletions: u32,
+    #[serde(default)]
+    changes: u32,
+    #[serde(default)]
+    patch: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubCompareFull {
+    status: String,
+    ahead_by: u32,
+    behind_by: u32,
+    #[serde(default)]
+    total_commits: u32,
+    #[serde(default)]
+    commits: Vec<GitHubCommitItem>,
+    #[serde(default)]
+    files: Vec<GitHubDiffFile>,
+}
+
+#[derive(Default, Deserialize)]
+struct GitHubCommitStats {
+    #[serde(default)]
+    additions: u32,
+    #[serde(default)]
+    deletions: u32,
+    #[serde(default)]
+    total: u32,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitDetail {
+    sha: String,
+    html_url: String,
+    commit: GitHubCommitInner,
+    #[serde(default)]
+    author: Option<GitHubUser>,
+    #[serde(default)]
+    stats: GitHubCommitStats,
+    #[serde(default)]
+    files: Vec<GitHubDiffFile>,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    target_commitish: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Clone, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+impl From<GitHubCommitItem> for CommitInfo {
+    fn from(item: GitHubCommitItem) -> Self {
+        let mut lines = item.commit.message.lines();
+        let message = lines.next().unwrap_or("").trim().to_owned();
+        let rest = lines
+            .filter(|line| {
+                let lower = line.trim_start().to_ascii_lowercase();
+                !lower.starts_with("signed-off-by:")
+                    && !lower.starts_with("co-authored-by:")
+                    && !lower.starts_with("reviewed-by:")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = non_empty(&rest);
+        let author = item
+            .commit
+            .author
+            .as_ref()
+            .and_then(|a| a.name.as_deref())
+            .and_then(non_empty)
+            .or_else(|| item.author.and_then(|u| u.login))
+            .unwrap_or_default();
+        let date = item
+            .commit
+            .committer
+            .as_ref()
+            .and_then(|c| c.date.as_deref())
+            .or_else(|| item.commit.author.as_ref().and_then(|a| a.date.as_deref()))
+            .unwrap_or_default()
+            .to_owned();
+        let short_sha = item.sha.chars().take(7).collect();
+        Self {
+            sha: item.sha,
+            short_sha,
+            message,
+            body,
+            author,
+            date,
+            url: item.html_url,
+        }
+    }
+}
+
+/// Per-URL ETag + cached raw JSON body so conditional 304 responses cost zero GitHub rate limit.
+static ETAG_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, (String, Vec<u8>)>>> =
+    LazyLock::new(Default::default);
+
+async fn github_get_json<T: for<'de> Deserialize<'de>>(
+    client: &reqwest::Client,
+    url: &str,
+) -> std::result::Result<T, (Option<StatusCode>, anyhow::Error)> {
+    let cached_etag = ETAG_CACHE
+        .lock()
+        .get(url)
+        .map(|(etag, _)| etag.clone());
+    let mut req = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(etag) = cached_etag.as_deref() {
+        req = req.header("If-None-Match", etag);
+    }
+    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
+        && !token.trim().is_empty()
+    {
+        req = req.bearer_auth(token.trim());
+    }
+    let response = req.send().await.map_err(|e| (None, e.into()))?;
+    let status = response.status();
+    if status == StatusCode::NOT_MODIFIED {
+        let cached_bytes = ETAG_CACHE
+            .lock()
+            .get(url)
+            .map(|(_, bytes)| bytes.clone());
+        if let Some(bytes) = cached_bytes {
+            return serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()));
+        }
+    }
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+            .unwrap_or(text);
+        return Err((
+            Some(status),
+            anyhow!("GitHub API error ({status}): {detail}"),
+        ));
+    }
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| (Some(status), e.into()))?;
+    if let Some(etag) = etag {
+        let mut cache = ETAG_CACHE.lock();
+        if cache.len() > 128 {
+            cache.clear();
+        }
+        cache.insert(url.to_owned(), (etag, bytes.to_vec()));
+    }
+    serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()))
+}
+
+async fn fetch_upstream_info(
+    client: &reqwest::Client,
+    build: &BuildInfo,
+    pubkey: Option<&str>,
+) -> RepoUpdateInfo {
+    let mut info = fetch_repo_info(
+        client,
+        RepoKind::Upstream,
+        build,
+        pubkey,
+        build.upstream_base_commit.as_deref(),
+    )
+    .await;
+
+    if build.upstream_base_commit.is_none()
+        && let Some(commit_check) = info.commit_check.as_mut()
+        && commit_check.status == CommitComparisonStatus::Unknown
+        && let Some(base_sha) = info
+            .releases
+            .iter()
+            .find(|r| r.version.as_deref() == Some(build.version.as_str()))
+            .and_then(|r| r.target_commitish.as_deref())
+            .filter(|sha| is_commit_sha(sha))
+            .map(ToOwned::to_owned)
+        && let Ok(updated) = compare_commits(
+            client,
+            RepoKind::Upstream,
+            &base_sha,
+            &commit_check.recent_commits,
+        )
+        .await
+    {
+        *commit_check = updated;
+    }
+
+    info
+}
+
+async fn fetch_repo_info(
+    client: &reqwest::Client,
+    repo: RepoKind,
+    build: &BuildInfo,
+    pubkey: Option<&str>,
+    reference_sha: Option<&str>,
+) -> RepoUpdateInfo {
+    let (owner, name, branch) = repo.owner_repo();
+    let commits_url =
+        format!("https://api.github.com/repos/{owner}/{name}/commits?sha={branch}&per_page=20");
+    let releases_url = format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=15");
+
+    let (commits_res, releases_res) = tokio::join!(
+        github_get_json::<Vec<GitHubCommitItem>>(client, &commits_url),
+        github_get_json::<Vec<GitHubRelease>>(client, &releases_url),
+    );
+
+    let mut errors = Vec::new();
+    let commits = match commits_res {
+        Ok(items) => items.into_iter().map(CommitInfo::from).collect::<Vec<_>>(),
+        Err((_, err)) => {
+            errors.push(err.to_string());
+            Vec::new()
+        }
+    };
+
+    let commit_check = if !commits.is_empty() {
+        match reference_sha {
+            Some(sha) => match compare_commits(client, repo, sha, &commits).await {
+                Ok(check) => Some(check),
+                Err(err) => {
+                    errors.push(err.to_string());
+                    commits.first().cloned().map(|latest| CommitCheck {
+                        latest,
+                        status: CommitComparisonStatus::Unknown,
+                        behind_by: None,
+                        ahead_by: None,
+                        compare_url: None,
+                        recent_commits: commits.clone(),
+                    })
+                }
+            },
+            None => commits.first().cloned().map(|latest| CommitCheck {
+                latest,
+                status: CommitComparisonStatus::Unknown,
+                behind_by: None,
+                ahead_by: None,
+                compare_url: None,
+                recent_commits: commits.clone(),
+            }),
+        }
+    } else {
+        None
+    };
+
+    let raw_releases = match releases_res {
+        Ok(items) => items,
+        Err((_, err)) => {
+            errors.push(err.to_string());
+            Vec::new()
+        }
+    };
+
+    let current_semver = Version::parse(build.version.trim_start_matches('v')).ok();
+    let bundle = detect_bundle_kind();
+    let releases = raw_releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .map(|release| {
+            build_release_entry(
+                repo,
+                release,
+                build,
+                current_semver.as_ref(),
+                commit_check.as_ref(),
+                pubkey.is_some(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                bundle,
+            )
+        })
+        .collect::<Vec<_>>();
+    let latest_release = select_latest_release(&releases);
+
+    RepoUpdateInfo {
+        repo,
+        slug: repo.slug(),
+        branch: branch.to_owned(),
+        html_url: repo.html_url(),
+        commit_check,
+        latest_release,
+        releases,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+    }
+}
+
+async fn compare_commits(
+    client: &reqwest::Client,
+    repo: RepoKind,
+    reference_sha: &str,
+    recent_commits: &[CommitInfo],
+) -> Result<CommitCheck> {
+    let latest = recent_commits
+        .first()
+        .cloned()
+        .context("remote branch returned no commits")?;
+    let (owner, name, branch) = repo.owner_repo();
+
+    if sha_matches(reference_sha, &latest.sha) {
+        return Ok(CommitCheck {
+            latest,
+            status: CommitComparisonStatus::UpToDate,
+            behind_by: Some(0),
+            ahead_by: Some(0),
+            compare_url: None,
+            recent_commits: recent_commits.to_vec(),
+        });
+    }
+
+    if let Some(pos) = recent_commits
+        .iter()
+        .position(|commit| sha_matches(reference_sha, &commit.sha))
+    {
+        return Ok(CommitCheck {
+            latest,
+            status: CommitComparisonStatus::Behind,
+            behind_by: Some(pos as u32),
+            ahead_by: Some(0),
+            compare_url: Some(format!(
+                "https://github.com/{owner}/{name}/compare/{reference_sha}...{branch}"
+            )),
+            recent_commits: recent_commits.to_vec(),
+        });
+    }
+
+    let compare_url =
+        format!("https://api.github.com/repos/{owner}/{name}/compare/{reference_sha}...{branch}");
+    match github_get_json::<GitHubCompare>(client, &compare_url).await {
+        Ok(compare) => {
+            let (status, behind_by, ahead_by) = match compare.status.as_str() {
+                "identical" => (CommitComparisonStatus::UpToDate, Some(0), Some(0)),
+                "ahead" => (
+                    CommitComparisonStatus::Behind,
+                    Some(compare.ahead_by),
+                    Some(compare.behind_by),
+                ),
+                "behind" => (
+                    CommitComparisonStatus::Ahead,
+                    Some(compare.ahead_by),
+                    Some(compare.behind_by),
+                ),
+                "diverged" => (
+                    CommitComparisonStatus::Diverged,
+                    Some(compare.ahead_by),
+                    Some(compare.behind_by),
+                ),
+                _ => (CommitComparisonStatus::Unknown, None, None),
+            };
+            Ok(CommitCheck {
+                latest,
+                status,
+                behind_by,
+                ahead_by,
+                compare_url: Some(compare.html_url),
+                recent_commits: recent_commits.to_vec(),
+            })
+        }
+        Err((Some(StatusCode::NOT_FOUND), _)) => Ok(CommitCheck {
+            latest,
+            status: CommitComparisonStatus::Unknown,
+            behind_by: None,
+            ahead_by: None,
+            compare_url: None,
+            recent_commits: recent_commits.to_vec(),
+        }),
+        Err((_, err)) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_release_entry(
+    repo: RepoKind,
+    release: GitHubRelease,
+    build: &BuildInfo,
+    current_semver: Option<&Version>,
+    commit_check: Option<&CommitCheck>,
+    has_pubkey: bool,
+    os: &str,
+    arch: &str,
+    bundle: Option<BundleKind>,
+) -> ReleaseEntry {
+    let parsed_version = parse_release_version(&release.tag_name);
+    let is_newer_semver = match (&parsed_version, current_semver) {
+        (Some(remote), Some(current)) => remote > current,
+        _ => false,
+    };
+
+    let target_matches_commit = build.commit.as_deref().is_some_and(|commit| {
+        release
+            .target_commitish
+            .as_deref()
+            .is_some_and(|target| is_commit_sha(target) && sha_matches(commit, target))
+    });
+    let target_matches_upstream_base = build.upstream_base_commit.as_deref().is_some_and(|base| {
+        release
+            .target_commitish
+            .as_deref()
+            .is_some_and(|target| is_commit_sha(target) && sha_matches(base, target))
+    });
+    let version_matches = parsed_version
+        .as_ref()
+        .is_some_and(|ver| current_semver == Some(ver));
+
+    let is_current = match repo {
+        RepoKind::Fork => {
+            target_matches_commit
+                || (version_matches
+                    && commit_check.is_some_and(|c| c.status == CommitComparisonStatus::UpToDate))
+        }
+        RepoKind::Upstream => target_matches_upstream_base || version_matches,
+    };
+
+    let is_newer_fork_release = repo == RepoKind::Fork
+        && !is_current
+        && (is_newer_semver
+            || (commit_check.is_some_and(|c| c.status == CommitComparisonStatus::Behind)
+                && is_release_newer_than_build(&release, build, commit_check)));
+    let is_update_candidate = match repo {
+        RepoKind::Fork => is_newer_fork_release,
+        RepoKind::Upstream => !is_current && is_newer_semver,
+    };
+
+    let manifest_url = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "latest.json")
+        .map(|asset| asset.browser_download_url.clone());
+
+    let asset = select_release_asset(&release.assets, os, arch, bundle).map(|(a, _)| a);
+    let install_method = if !build.can_install_in_app {
+        None
+    } else if manifest_url.is_some() && has_pubkey {
+        Some(InstallMethod::TauriUpdater)
+    } else if asset.is_some() {
+        Some(InstallMethod::DirectAsset)
+    } else {
+        None
+    };
+
+    ReleaseEntry {
+        repo,
+        tag_name: release.tag_name.clone(),
+        name: release
+            .name
+            .as_deref()
+            .and_then(non_empty)
+            .unwrap_or(release.tag_name),
+        version: parsed_version.map(|v| v.to_string()),
+        target_commitish: release.target_commitish,
+        body: release.body.as_deref().and_then(non_empty),
+        prerelease: release.prerelease,
+        published_at: release.published_at,
+        html_url: release.html_url,
+        is_newer_semver,
+        is_current,
+        is_update_candidate,
+        manifest_url,
+        asset,
+        install_method,
+    }
+}
+
+fn is_release_newer_than_build(
+    release: &GitHubRelease,
+    build: &BuildInfo,
+    commit_check: Option<&CommitCheck>,
+) -> bool {
+    if let (Some(target), Some(build_commit), Some(check)) = (
+        release
+            .target_commitish
+            .as_deref()
+            .filter(|s| is_commit_sha(s)),
+        build.commit.as_deref(),
+        commit_check,
+    ) {
+        let target_idx = check
+            .recent_commits
+            .iter()
+            .position(|c| sha_matches(&c.sha, target));
+        let build_idx = check
+            .recent_commits
+            .iter()
+            .position(|c| sha_matches(&c.sha, build_commit));
+        if let (Some(t), Some(b)) = (target_idx, build_idx) {
+            return t < b;
+        }
+    }
+    match (
+        release.published_at.as_deref().and_then(parse_rfc3339_utc_secs),
+        build.commit_date.as_deref().and_then(parse_rfc3339_utc_secs),
+    ) {
+        (Some(published), Some(commit_date)) => published > commit_date,
+        _ => false,
+    }
+}
+
+async fn fetch_single_release<R: Runtime>(
+    handle: &AppHandle<R>,
+    repo: RepoKind,
+    tag_name: &str,
+    build: &BuildInfo,
+) -> Result<CachedRelease> {
+    let client = github_client()?;
+    let (owner, name, _) = repo.owner_repo();
+    let url = format!("https://api.github.com/repos/{owner}/{name}/releases/tags/{tag_name}");
+    let release = github_get_json::<GitHubRelease>(&client, &url)
+        .await
+        .map_err(|(_, err)| err)?;
+    let manifest_url = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "latest.json")
+        .map(|asset| asset.browser_download_url.clone());
+    let has_pubkey = match repo {
+        RepoKind::Fork => fork_updater_pubkey(handle).is_some(),
+        RepoKind::Upstream => true,
+    };
+    let bundle = detect_bundle_kind();
+    let asset = select_release_asset(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        bundle,
+    );
+    let install_method = if !build.can_install_in_app {
+        None
+    } else if manifest_url.is_some() && has_pubkey {
+        Some(InstallMethod::TauriUpdater)
+    } else if asset.is_some() {
+        Some(InstallMethod::DirectAsset)
+    } else {
+        None
+    };
+    Ok(CachedRelease {
+        manifest_url,
+        asset,
+        install_method,
+    })
+}
+
+async fn install_via_tauri_updater<R: Runtime>(
+    handle: &AppHandle<R>,
+    manifest_url: &str,
+    pubkey: &str,
+    on_event: &Channel<UpdateDownloadEvent>,
+) -> Result<bool> {
+    let url = Url::parse(manifest_url)?;
+    let updater = handle
+        .updater_builder()
+        .endpoints(vec![url])?
+        .pubkey(pubkey)
+        .version_comparator(|_, _| true)
+        .build()?;
+    let Some(update) = updater.check().await? else {
+        return Ok(false);
+    };
+
+    let mut started = false;
+    let on_chunk_channel = on_event.clone();
+    let on_finish_channel = on_event.clone();
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                if !started {
+                    started = true;
+                    let _ = on_chunk_channel.send(UpdateDownloadEvent::Started { content_length });
+                }
+                let _ = on_chunk_channel.send(UpdateDownloadEvent::Progress { chunk_length });
+            },
+            move || {
+                let _ = on_finish_channel.send(UpdateDownloadEvent::Installing);
+            },
+        )
+        .await?;
+    let _ = on_event.send(UpdateDownloadEvent::Finished);
+    Ok(true)
+}
+
+fn is_missing_target_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tauri_plugin_updater::Error>(),
+            Some(
+                tauri_plugin_updater::Error::TargetNotFound(_)
+                    | tauri_plugin_updater::Error::TargetsNotFound(_)
+            )
+        )
+    })
+}
+
+async fn download_asset_to_temp(
+    asset: &ReleaseAsset,
+    on_event: &Channel<UpdateDownloadEvent>,
+) -> Result<tempfile::NamedTempFile> {
+    let client = download_client()?;
+    let response = client
+        .get(&asset.download_url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download {}", asset.name))?
+        .error_for_status()
+        .with_context(|| format!("download returned an error for {}", asset.name))?;
+
+    let content_length = response.content_length().or(Some(asset.size));
+    let _ = on_event.send(UpdateDownloadEvent::Started { content_length });
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix("koharu_update_")
+        .tempfile()
+        .context("failed to create temporary file for update download")?;
+    let mut hasher = Sha256::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("failed while downloading {}", asset.name))?;
+        hasher.update(&chunk);
+        tmp.write_all(&chunk)
+            .with_context(|| format!("failed writing downloaded chunk for {}", asset.name))?;
+        let _ = on_event.send(UpdateDownloadEvent::Progress {
+            chunk_length: chunk.len(),
+        });
+    }
+    tmp.flush()?;
+
+    if let Some(expected_digest) = asset.digest.as_deref() {
+        verify_sha256(expected_digest, &hasher.finalize())?;
+    }
+    Ok(tmp)
+}
+
+async fn install_direct_asset<R: Runtime>(
+    handle: &AppHandle<R>,
+    asset: &ReleaseAsset,
+    format: AssetFormat,
+    tag_name: &str,
+    on_event: &Channel<UpdateDownloadEvent>,
+) -> Result<bool> {
+    let tmp = download_asset_to_temp(asset, on_event).await?;
+    let _ = on_event.send(UpdateDownloadEvent::Installing);
+    let handle_clone = handle.clone();
+    let tag = tag_name.to_owned();
+    let needs_relaunch = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(tmp.path())?;
+        install_platform_bytes(&handle_clone, format, &bytes, &tag)
+    })
+    .await??;
+
+    let _ = on_event.send(UpdateDownloadEvent::Finished);
+    Ok(needs_relaunch)
+}
+
+fn verify_sha256(expected_digest: &str, actual: &[u8]) -> Result<()> {
+    let expected = expected_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(expected_digest)
+        .trim()
+        .to_ascii_lowercase();
+    let actual_hex = actual
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    ensure!(
+        actual_hex == expected,
+        "downloaded file checksum mismatch (expected {expected}, got {actual_hex})"
+    );
+    Ok(())
+}
+
+fn select_latest_release(releases: &[ReleaseEntry]) -> Option<ReleaseEntry> {
+    let pick_highest = |prerelease: bool| {
+        releases
+            .iter()
+            .enumerate()
+            .filter(|(_, release)| release.prerelease == prerelease)
+            .max_by(|(left_idx, left), (right_idx, right)| {
+                let left_ver = left.version.as_deref().and_then(parse_release_version);
+                let right_ver = right.version.as_deref().and_then(parse_release_version);
+                left_ver
+                    .cmp(&right_ver)
+                    .then_with(|| right_idx.cmp(left_idx))
+            })
+            .map(|(_, release)| release.clone())
+    };
+    pick_highest(false).or_else(|| pick_highest(true))
+}
+
+fn parse_release_version(tag: &str) -> Option<Version> {
+    let trimmed = tag.trim().trim_start_matches(['v', 'V']);
+    Version::parse(trimmed).ok()
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    let len = value.len();
+    (7..=40).contains(&len) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sha_matches(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    !left.is_empty()
+        && !right.is_empty()
+        && (left.eq_ignore_ascii_case(right)
+            || (left.len() >= 7
+                && right.len() >= 7
+                && (left
+                    .to_ascii_lowercase()
+                    .starts_with(&right.to_ascii_lowercase())
+                    || right
+                        .to_ascii_lowercase()
+                        .starts_with(&left.to_ascii_lowercase()))))
+}
+
+fn classify_asset(name: &str, os: &str) -> Option<AssetFormat> {
+    let lower = name.to_ascii_lowercase();
+    if [
+        ".sig",
+        ".sha256",
+        ".sha512",
+        ".asc",
+        ".txt",
+        ".json",
+        ".blockmap",
+        ".yml",
+        ".yaml",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return None;
+    }
+
+    match os {
+        "macos" => {
+            if lower.ends_with(".app.tar.gz") || lower.ends_with(".tar.gz") {
+                Some(AssetFormat::MacAppTarGz)
+            } else if lower.ends_with(".dmg") {
+                Some(AssetFormat::MacDmg)
+            } else if lower.ends_with(".zip") {
+                Some(AssetFormat::MacZip)
+            } else {
+                None
+            }
+        }
+        "windows" => {
+            if lower.ends_with(".msi") {
+                Some(AssetFormat::WindowsMsi)
+            } else if lower.ends_with(".exe") {
+                Some(AssetFormat::WindowsNsis)
+            } else if lower.ends_with(".zip") {
+                Some(AssetFormat::WindowsZip)
+            } else {
+                None
+            }
+        }
+        "linux" => {
+            if lower.ends_with(".appimage.tar.gz") {
+                Some(AssetFormat::LinuxAppImageTarGz)
+            } else if lower.ends_with(".appimage") {
+                Some(AssetFormat::LinuxAppImage)
+            } else if lower.ends_with(".deb") {
+                Some(AssetFormat::LinuxDeb)
+            } else if lower.ends_with(".rpm") {
+                Some(AssetFormat::LinuxRpm)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn matches_arch(name_lower: &str, arch: &str) -> Option<i32> {
+    let has_arm64 = name_lower.contains("aarch64") || name_lower.contains("arm64");
+    let has_x64 = name_lower.contains("x86_64")
+        || name_lower.contains("amd64")
+        || name_lower.contains("x64")
+        || name_lower.contains("win64");
+    let has_universal = name_lower.contains("universal");
+    let has_32bit = name_lower.contains("i686")
+        || name_lower.contains("armv7")
+        || name_lower.contains("win32")
+        || (name_lower.contains("x86") && !name_lower.contains("x86_64"));
+
+    match arch {
+        "aarch64" => {
+            if has_arm64 {
+                Some(20)
+            } else if has_universal {
+                Some(10)
+            } else if has_x64 || has_32bit {
+                None
+            } else {
+                Some(0)
+            }
+        }
+        "x86_64" => {
+            if has_x64 {
+                Some(20)
+            } else if has_universal {
+                Some(10)
+            } else if has_arm64 || has_32bit {
+                None
+            } else {
+                Some(0)
+            }
+        }
+        _ => Some(0),
+    }
+}
+
+fn select_release_asset(
+    assets: &[GitHubAsset],
+    os: &str,
+    arch: &str,
+    bundle: Option<BundleKind>,
+) -> Option<(ReleaseAsset, AssetFormat)> {
+    let mut best: Option<(i32, usize, ReleaseAsset, AssetFormat)> = None;
+
+    for (index, asset) in assets.iter().enumerate() {
+        let lower = asset.name.to_ascii_lowercase();
+        let Some(format) = classify_asset(&asset.name, os) else {
+            continue;
+        };
+        let Some(arch_bonus) = matches_arch(&lower, arch) else {
+            continue;
+        };
+
+        let base_score = match (os, format, bundle) {
+            ("macos", AssetFormat::MacAppTarGz, _) => {
+                if lower.ends_with(".app.tar.gz") {
+                    100
+                } else {
+                    85
+                }
+            }
+            ("macos", AssetFormat::MacDmg, _) => 80,
+            ("macos", AssetFormat::MacZip, _) => {
+                if lower.contains("mac") || lower.contains("darwin") || arch_bonus > 0 {
+                    60
+                } else {
+                    continue;
+                }
+            }
+            ("windows", AssetFormat::WindowsMsi, Some(BundleKind::Msi)) => 100,
+            ("windows", AssetFormat::WindowsZip, Some(BundleKind::Msi)) => {
+                if lower.contains("msi") { 90 } else { 60 }
+            }
+            ("windows", AssetFormat::WindowsNsis, Some(BundleKind::Msi)) => 70,
+            ("windows", AssetFormat::WindowsNsis, _) => {
+                if lower.contains("setup") {
+                    100
+                } else {
+                    95
+                }
+            }
+            ("windows", AssetFormat::WindowsZip, _) => {
+                if lower.contains("nsis") || lower.contains("setup") {
+                    90
+                } else if lower.contains("msi") {
+                    70
+                } else {
+                    continue;
+                }
+            }
+            ("windows", AssetFormat::WindowsMsi, _) => 80,
+            ("linux", AssetFormat::LinuxDeb, Some(BundleKind::Deb)) => 100,
+            ("linux", AssetFormat::LinuxRpm, Some(BundleKind::Rpm)) => 100,
+            ("linux", AssetFormat::LinuxAppImageTarGz, Some(BundleKind::AppImage) | None) => 100,
+            ("linux", AssetFormat::LinuxAppImage, Some(BundleKind::AppImage) | None) => 90,
+            ("linux", AssetFormat::LinuxDeb, None) => 70,
+            ("linux", AssetFormat::LinuxRpm, None) => 60,
+            ("linux", _, Some(_)) => continue,
+            _ => continue,
+        };
+
+        let score = base_score + arch_bonus;
+        let candidate = ReleaseAsset {
+            name: asset.name.clone(),
+            download_url: asset.browser_download_url.clone(),
+            size: asset.size,
+            digest: asset.digest.clone(),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _, _, _)| score > *best_score)
+        {
+            best = Some((score, index, candidate, format));
+        }
+    }
+
+    best.map(|(_, _, asset, format)| (asset, format))
+}
+
+fn install_platform_bytes<R: Runtime>(
+    handle: &AppHandle<R>,
+    format: AssetFormat,
+    bytes: &[u8],
+    tag_name: &str,
+) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (handle, tag_name);
+        install_macos(format, bytes)?;
+        Ok(true)
+    }
+
+    #[cfg(windows)]
+    {
+        install_windows(handle, format, bytes, tag_name)?;
+        Ok(false)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        let _ = (handle, tag_name);
+        install_linux(format, bytes)?;
+        Ok(true)
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        let _ = (handle, format, bytes, tag_name);
+        bail!("in-app installation is not supported on this operating system");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos(format: AssetFormat, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let exe = std::env::current_exe()?;
+    let app_bundle = exe
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .context("cannot locate running .app bundle")?
+        .to_path_buf();
+
+    let app_dev = std::fs::symlink_metadata(&app_bundle)?.dev();
+    let tmp_root = [
+        Some(std::env::temp_dir()),
+        app_bundle.parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|dir| dir.metadata().is_ok_and(|meta| meta.dev() == app_dev))
+    .context("no temporary directory exists on the same volume as the application")?;
+
+    let tmp_backup_dir = tempfile::Builder::new()
+        .prefix("koharu_current_app")
+        .tempdir_in(&tmp_root)?;
+    let tmp_extract_dir = tempfile::Builder::new()
+        .prefix("koharu_updated_app")
+        .tempdir_in(&tmp_root)?;
+
+    match format {
+        AssetFormat::MacAppTarGz => extract_macos_tar_gz(bytes, tmp_extract_dir.path())?,
+        AssetFormat::MacDmg => extract_macos_dmg(bytes, tmp_extract_dir.path())?,
+        AssetFormat::MacZip => extract_macos_zip(bytes, tmp_extract_dir.path())?,
+        _ => bail!("unsupported macOS package format"),
+    }
+
+    ensure!(
+        tmp_extract_dir.path().join("Contents").is_dir(),
+        "extracted macOS update does not contain an app bundle"
+    );
+
+    std::fs::set_permissions(
+        tmp_extract_dir.path(),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+
+    let backup = tmp_backup_dir.path().join("current_app");
+    let moved = match macos_swap_bundle(&app_bundle, tmp_extract_dir.path()) {
+        Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied => {
+            macos_replace_bundle(&app_bundle, tmp_extract_dir.path(), &backup)
+        }
+        other => other,
+    };
+
+    let need_authorization = match moved {
+        Ok(()) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+        Err(err) => {
+            if let Some(kept) = macos_keep_backup_if_not_restored(
+                &app_bundle,
+                tmp_backup_dir,
+                &backup,
+                dirs::home_dir().as_deref(),
+            ) {
+                bail!(
+                    "failed to install update; previous version saved at {}",
+                    kept.display()
+                );
+            }
+            return Err(err.into());
+        }
+    };
+
+    if need_authorization {
+        let script = format!(
+            "do shell script {} with administrator privileges",
+            applescript_string(&privileged_install_command(
+                &app_bundle,
+                tmp_extract_dir.path(),
+                &backup,
+            ))
+        );
+        let status = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status()
+            .context("failed to prompt for administrator privileges")?;
+        if !status.success() {
+            if let Some(kept) = macos_keep_backup_if_not_restored(
+                &app_bundle,
+                tmp_backup_dir,
+                &backup,
+                dirs::home_dir().as_deref(),
+            ) {
+                bail!(
+                    "failed to move the updated app into place; previous version saved at {}",
+                    kept.display()
+                );
+            }
+            bail!("administrator authorization failed while installing update");
+        }
+    }
+
+    let _ = std::process::Command::new("touch")
+        .arg(&app_bundle)
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
+    let decoder = GzDecoder::new(std::io::Cursor::new(bytes));
+    let mut archive = Archive::new(decoder);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let raw_path = entry.path()?.into_owned();
+        let mut components = raw_path.components().peekable();
+        if let Some(Component::Normal(first)) = components.peek()
+            && first.to_string_lossy().ends_with(".app")
+        {
+            components.next();
+        }
+        let rel = safe_relative_path(components)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest.join(rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        entry.unpack(&out_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_dmg(bytes: &[u8], dest: &Path) -> Result<()> {
+    struct MountGuard(PathBuf);
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    let tmp_dmg_dir = tempfile::tempdir()?;
+    let dmg_path = tmp_dmg_dir.path().join("update.dmg");
+    std::fs::write(&dmg_path, bytes)?;
+    let mount_dir = tmp_dmg_dir.path().join("mount");
+    std::fs::create_dir_all(&mount_dir)?;
+
+    let status = std::process::Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(&dmg_path)
+        .status()
+        .context("failed to run hdiutil")?;
+    ensure!(status.success(), "failed to mount update disk image");
+    let _guard = MountGuard(mount_dir.clone());
+
+    let app_entry = std::fs::read_dir(&mount_dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .context("disk image does not contain an .app bundle")?;
+
+    let copy_status = std::process::Command::new("ditto")
+        .arg(&app_entry)
+        .arg(dest)
+        .status()
+        .context("failed to copy updated app bundle")?;
+    ensure!(
+        copy_status.success(),
+        "failed to copy updated app bundle from disk image"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut app_prefix: Option<String> = None;
+    for i in 0..archive.len() {
+        let file = archive.by_index(i)?;
+        if let Some(first) = file.name()?.split('/').next()
+            && first.ends_with(".app")
+        {
+            app_prefix = Some(first.to_owned());
+            break;
+        }
+    }
+
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        let Some(raw) = file.enclosed_name() else {
+            continue;
+        };
+        let mut components = raw.components().peekable();
+        if let Some(prefix) = &app_prefix
+            && let Some(Component::Normal(first)) = components.peek()
+            && first.to_string_lossy() == prefix.as_str()
+        {
+            components.next();
+        }
+        let rel = safe_relative_path(components)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = dest.join(rel);
+        if file.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut file, &mut out)?;
+            if let Some(mode) = file.unix_mode() {
+                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn safe_relative_path<'a>(components: impl Iterator<Item = Component<'a>>) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in components {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("invalid archive path")
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_swap_bundle(target: &Path, staged: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let from = CString::new(staged.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_replace_bundle(target: &Path, staged: &Path, backup: &Path) -> std::io::Result<()> {
+    std::fs::rename(target, backup)?;
+    if let Err(err) = std::fs::rename(staged, target) {
+        let _ = std::fs::rename(backup, target);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keep_backup_if_not_restored(
+    target: &Path,
+    backup_dir: tempfile::TempDir,
+    backup: &Path,
+    fallback_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(target).is_ok() || std::fs::symlink_metadata(backup).is_err() {
+        return None;
+    }
+    let mut name = target.file_stem().unwrap_or_default().to_os_string();
+    name.push(" (previous version)");
+    if let Some(ext) = target.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    let kept = [target.parent(), fallback_dir]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(&name))
+        .filter(|candidate| std::fs::symlink_metadata(candidate).is_err())
+        .find(|candidate| std::fs::rename(backup, candidate).is_ok());
+
+    match kept {
+        Some(kept) => Some(kept),
+        None => {
+            let _ = backup_dir.keep();
+            Some(backup.to_path_buf())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const SWAP_BUNDLE_JXA: &str = r#"function run(argv) {
+  ObjC.import("stdio");
+  return $.renamex_np(argv[0], argv[1], 2) === 0 ? "swapped" : "failed";
+}"#;
+
+#[cfg(target_os = "macos")]
+fn privileged_install_command(target: &Path, staged: &Path, backup: &Path) -> String {
+    let swap = sh_quote(Path::new(SWAP_BUNDLE_JXA));
+    let target = sh_quote(target);
+    let staged = sh_quote(staged);
+    let backup = sh_quote(backup);
+    format!(
+        "case \"$(/usr/bin/osascript -l JavaScript -e {swap} {staged} {target} 2>/dev/null)\" in swapped) rm -rf {staged};; failed) mv -f {target} {backup} && {{ mv -f {staged} {target} || {{ mv -f {backup} {target}; exit 1; }}; }} && rm -rf {backup};; *) exit 1;; esac"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+#[cfg(windows)]
+fn install_windows<R: Runtime>(
+    handle: &AppHandle<R>,
+    format: AssetFormat,
+    bytes: &[u8],
+    tag_name: &str,
+) -> Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix(&format!("koharu-{tag_name}-updater-"))
+        .tempdir()?
+        .keep();
+
+    let installer_path = match format {
+        AssetFormat::WindowsZip => {
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+            archive.extract(&temp_dir)?;
+            std::fs::read_dir(&temp_dir)?
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.path())
+                .find(|p| matches!(p.extension().and_then(OsStr::to_str), Some("exe" | "msi")))
+                .context("update archive does not contain an installer")?
+        }
+        AssetFormat::WindowsNsis => {
+            ensure!(infer::app::is_exe(bytes), "invalid Windows .exe installer");
+            let path = temp_dir.join(format!("koharu-{tag_name}-setup.exe"));
+            std::fs::write(&path, bytes)?;
+            path
+        }
+        AssetFormat::WindowsMsi => {
+            ensure!(
+                infer::archive::is_msi(bytes),
+                "invalid Windows .msi installer"
+            );
+            let path = temp_dir.join(format!("koharu-{tag_name}.msi"));
+            std::fs::write(&path, bytes)?;
+            path
+        }
+        _ => bail!("unsupported Windows installer format"),
+    };
+
+    let is_msi = installer_path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
+
+    let (program, args) = if is_msi {
+        let msiexec = std::env::var("SYSTEMROOT").map_or_else(
+            |_| "msiexec.exe".to_owned(),
+            |root| format!("{root}\\System32\\msiexec.exe"),
+        );
+        (
+            msiexec,
+            format!(
+                "/i \"{}\" /passive /promptrestart AUTOLAUNCHAPP=True",
+                installer_path.display()
+            ),
+        )
+    } else {
+        (
+            installer_path.to_string_lossy().into_owned(),
+            "/P /UPDATE /R".to_owned(),
+        )
+    };
+
+    handle.cleanup_before_exit();
+    let status = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath $env:KOHARU_UPDATER_FILE -ArgumentList $env:KOHARU_UPDATER_ARGS",
+        ])
+        .env("KOHARU_UPDATER_FILE", &program)
+        .env("KOHARU_UPDATER_ARGS", &args)
+        .status()
+        .context("failed to launch Windows installer")?;
+    ensure!(
+        status.success(),
+        "Windows installer launch was cancelled or failed"
+    );
+    std::process::exit(0);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn install_linux(format: AssetFormat, bytes: &[u8]) -> Result<()> {
+    match format {
+        AssetFormat::LinuxAppImage | AssetFormat::LinuxAppImageTarGz => {
+            use std::ffi::OsStr;
+            use std::os::unix::fs::MetadataExt as _;
+
+            let appimage_path = std::env::var_os("APPIMAGE")
+                .map(PathBuf::from)
+                .context("APPIMAGE path is not set")?;
+            let app_dev = appimage_path.metadata()?.dev();
+            let tmp_root = [
+                Some(std::env::temp_dir()),
+                dirs::cache_dir(),
+                appimage_path.parent().map(Path::to_path_buf),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|dir| dir.metadata().is_ok_and(|meta| meta.dev() == app_dev))
+            .context("no temporary directory exists on the same mount point as the AppImage")?;
+
+            let tmp_dir = tempfile::Builder::new()
+                .prefix("koharu_current_app")
+                .tempdir_in(tmp_root)?;
+            let backup = tmp_dir.path().join("current_app.AppImage");
+            let permissions = std::fs::metadata(&appimage_path)?.permissions();
+
+            if format == AssetFormat::LinuxAppImage {
+                ensure!(infer::app::is_elf(bytes), "invalid AppImage binary");
+                std::fs::rename(&appimage_path, &backup)?;
+                if let Err(err) = std::fs::write(&appimage_path, bytes)
+                    .and_then(|_| std::fs::set_permissions(&appimage_path, permissions))
+                {
+                    let _ = std::fs::rename(&backup, &appimage_path);
+                    return Err(err.into());
+                }
+                return Ok(());
+            }
+
+            std::fs::rename(&appimage_path, &backup)?;
+            let decoder = GzDecoder::new(std::io::Cursor::new(bytes));
+            let mut archive = Archive::new(decoder);
+            for mut entry in archive.entries()?.flatten() {
+                if let Ok(path) = entry.path()
+                    && path.extension() == Some(OsStr::new("AppImage"))
+                {
+                    if let Err(err) = entry
+                        .unpack(&appimage_path)
+                        .and_then(|_| std::fs::set_permissions(&appimage_path, permissions))
+                    {
+                        let _ = std::fs::rename(&backup, &appimage_path);
+                        return Err(err.into());
+                    }
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::rename(&backup, &appimage_path);
+            bail!("AppImage archive did not contain an .AppImage binary");
+        }
+        AssetFormat::LinuxDeb => {
+            ensure!(infer::archive::is_deb(bytes), "invalid .deb package");
+            install_linux_package(bytes, "dpkg", "-i", "deb")
+        }
+        AssetFormat::LinuxRpm => {
+            ensure!(infer::archive::is_rpm(bytes), "invalid .rpm package");
+            install_linux_package(bytes, "rpm", "-U", "rpm")
+        }
+        _ => bail!("unsupported Linux package format"),
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn install_linux_package(
+    bytes: &[u8],
+    install_cmd: &str,
+    install_arg: &str,
+    ext: &str,
+) -> Result<()> {
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(&format!("koharu_{ext}_update"))
+        .tempdir()?;
+    let pkg_path = tmp_dir.path().join(format!("package.{ext}"));
+    std::fs::write(&pkg_path, bytes)?;
+
+    if let Ok(status) = std::process::Command::new("pkexec")
+        .args([install_cmd, install_arg])
+        .arg(&pkg_path)
+        .status()
+        && status.success()
+    {
+        return Ok(());
+    }
+    bail!("package installation failed or was cancelled")
+}
+
+fn parse_compare_status(status: &str) -> CommitComparisonStatus {
+    match status {
+        "identical" => CommitComparisonStatus::UpToDate,
+        "ahead" => CommitComparisonStatus::Behind,
+        "behind" => CommitComparisonStatus::Ahead,
+        "diverged" => CommitComparisonStatus::Diverged,
+        _ => CommitComparisonStatus::Unknown,
+    }
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[Z|±HH:MM]`) into UTC Unix seconds.
+fn parse_rfc3339_utc_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    let rest = s.get(19..)?;
+    let tz_start = rest.find(['Z', 'z', '+', '-'])?;
+    let tz = &rest[tz_start..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz.len() >= 6 {
+        let sign = if tz.starts_with('-') { -1 } else { 1 };
+        let oh: i64 = tz.get(1..3)?.parse().ok()?;
+        let om: i64 = tz.get(4..6)?.parse().ok()?;
+        sign * (oh * 3600 + om * 60)
+    } else {
+        0
+    };
+    // Howard Hinnant's civil-from-days formula (UTC).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs)
+}
+
+const MAX_DIFF_PATCH_TOTAL_BYTES: usize = 160 * 1024;
+const MAX_DIFF_PATCH_PER_FILE_BYTES: usize = 16 * 1024;
+
+fn cap_diff_files(raw: Vec<GitHubDiffFile>) -> (Vec<DiffFile>, bool) {
+    let mut total_patch_bytes = 0usize;
+    let mut truncated = false;
+    let files = raw
+        .into_iter()
+        .map(|f| {
+            let patch = f.patch.and_then(|p| {
+                if total_patch_bytes >= MAX_DIFF_PATCH_TOTAL_BYTES {
+                    truncated = true;
+                    return None;
+                }
+                let mut slice = p;
+                if slice.len() > MAX_DIFF_PATCH_PER_FILE_BYTES {
+                    let mut end = MAX_DIFF_PATCH_PER_FILE_BYTES;
+                    while end > 0 && !slice.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    slice.truncate(end);
+                    slice.push_str("\n… (diff truncated)");
+                    truncated = true;
+                }
+                total_patch_bytes += slice.len();
+                Some(slice)
+            });
+            DiffFile {
+                filename: f.filename,
+                previous_filename: f.previous_filename,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                changes: f.changes,
+                patch,
+            }
+        })
+        .collect();
+    (files, truncated)
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .context("failed to run git")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn local_git_changelog(
+    dir: &Path,
+    repo: RepoKind,
+    base: &str,
+    head: &str,
+    releases: Vec<ReleaseEntry>,
+) -> Result<ChangelogDetails> {
+    let remote_head = match repo {
+        RepoKind::Fork => format!("origin/{head}"),
+        RepoKind::Upstream => format!("upstream/{head}"),
+    };
+    let target_ref = if run_git(dir, &["rev-parse", "--verify", &remote_head]).is_ok() {
+        remote_head
+    } else {
+        head.to_owned()
+    };
+    let range = format!("{base}..{target_ref}");
+    let counts = run_git(dir, &["rev-list", "--left-right", "--count", &format!("{base}...{target_ref}")])?;
+    let mut parts = counts.split_whitespace();
+    let behind_by = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ahead_by = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status = match (ahead_by, behind_by) {
+        (0, 0) => CommitComparisonStatus::UpToDate,
+        (a, 0) if a > 0 => CommitComparisonStatus::Behind,
+        (0, b) if b > 0 => CommitComparisonStatus::Ahead,
+        _ => CommitComparisonStatus::Diverged,
+    };
+    let log_out = run_git(
+        dir,
+        &[
+            "log",
+            "-n",
+            "100",
+            "--format=%H%x1f%s%x1f%b%x1f%an%x1f%cI%x1e",
+            &range,
+        ],
+    )?;
+    let (owner, name, _) = repo.owner_repo();
+    let commits: Vec<CommitInfo> = log_out
+        .split('\x1e')
+        .filter_map(|rec| {
+            let rec = rec.trim();
+            if rec.is_empty() {
+                return None;
+            }
+            let fields: Vec<&str> = rec.split('\x1f').collect();
+            if fields.len() < 5 {
+                return None;
+            }
+            let sha = fields[0].trim().to_owned();
+            Some(CommitInfo {
+                short_sha: sha.chars().take(7).collect(),
+                url: format!("https://github.com/{owner}/{name}/commit/{sha}"),
+                sha,
+                message: fields[1].trim().to_owned(),
+                body: non_empty(fields[2]),
+                author: fields[3].trim().to_owned(),
+                date: fields[4].trim().to_owned(),
+            })
+        })
+        .collect();
+
+    let numstat = run_git(dir, &["diff", "--numstat", &format!("{base}...{target_ref}")])
+        .unwrap_or_default();
+    let files: Vec<DiffFile> = numstat
+        .lines()
+        .take(200)
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let adds = cols.next()?.parse::<u32>().unwrap_or(0);
+            let dels = cols.next()?.parse::<u32>().unwrap_or(0);
+            let filename = cols.next()?.to_owned();
+            Some(DiffFile {
+                filename,
+                previous_filename: None,
+                status: "modified".to_owned(),
+                additions: adds,
+                deletions: dels,
+                changes: adds + dels,
+                patch: None,
+            })
+        })
+        .collect();
+
+    let total_commits = ahead_by.max(commits.len() as u32);
+    Ok(ChangelogDetails {
+        repo,
+        base_ref: base.to_owned(),
+        head_ref: head.to_owned(),
+        status,
+        ahead_by,
+        behind_by,
+        total_commits,
+        commits,
+        releases,
+        files,
+        truncated: ahead_by > 100,
+    })
+}
+
+fn local_git_commit_detail(dir: &Path, repo: RepoKind, sha: &str) -> Result<CommitDetail> {
+    let meta = run_git(dir, &["show", "-s", "--format=%H%x1f%s%x1f%b%x1f%an%x1f%cI", sha])?;
+    let fields: Vec<&str> = meta.split('\x1f').collect();
+    ensure!(fields.len() >= 5, "commit not found locally");
+    let full_sha = fields[0].trim().to_owned();
+    let (owner, name, _) = repo.owner_repo();
+    let commit = CommitInfo {
+        short_sha: full_sha.chars().take(7).collect(),
+        url: format!("https://github.com/{owner}/{name}/commit/{full_sha}"),
+        sha: full_sha,
+        message: fields[1].trim().to_owned(),
+        body: non_empty(fields[2]),
+        author: fields[3].trim().to_owned(),
+        date: fields[4].trim().to_owned(),
+    };
+    let numstat = run_git(dir, &["show", "--numstat", "--format=", sha]).unwrap_or_default();
+    let mut additions = 0u32;
+    let mut deletions = 0u32;
+    let mut raw_files = Vec::new();
+    for line in numstat.lines() {
+        let mut cols = line.split('\t');
+        let Some(a) = cols.next() else { continue };
+        let Some(d) = cols.next() else { continue };
+        let Some(filename) = cols.next() else { continue };
+        let adds = a.parse::<u32>().unwrap_or(0);
+        let dels = d.parse::<u32>().unwrap_or(0);
+        additions = additions.saturating_add(adds);
+        deletions = deletions.saturating_add(dels);
+        let patch = run_git(dir, &["show", "--format=", sha, "--", filename]).ok();
+        raw_files.push(GitHubDiffFile {
+            filename: filename.to_owned(),
+            previous_filename: None,
+            status: "modified".to_owned(),
+            additions: adds,
+            deletions: dels,
+            changes: adds + dels,
+            patch,
+        });
+    }
+    let (files, truncated) = cap_diff_files(raw_files);
+    Ok(CommitDetail {
+        commit,
+        additions,
+        deletions,
+        total_changes: additions + deletions,
+        files,
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(name: &str) -> GitHubAsset {
+        GitHubAsset {
+            name: name.to_owned(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: 1234,
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn selects_best_asset_for_each_platform_from_release_matrix() {
+        let assets = vec![
+            asset("Koharu-0.117.0-1.aarch64.rpm"),
+            asset("Koharu-0.117.0-1.aarch64.rpm.sig"),
+            asset("Koharu-0.117.0-1.x86_64.rpm"),
+            asset("Koharu_0.117.0_aarch64.app.tar.gz"),
+            asset("Koharu_0.117.0_aarch64.app.tar.gz.sig"),
+            asset("Koharu_0.117.0_aarch64.AppImage"),
+            asset("Koharu_0.117.0_amd64.AppImage"),
+            asset("Koharu_0.117.0_amd64.deb"),
+            asset("Koharu_0.117.0_arm64.deb"),
+            asset("Koharu_0.117.0_aarch64.dmg"),
+            asset("Koharu_0.117.0_x64-setup.exe"),
+            asset("Koharu_0.117.0_x64_en-US.msi"),
+            asset("latest.json"),
+        ];
+
+        assert_eq!(
+            select_release_asset(&assets, "macos", "aarch64", Some(BundleKind::App))
+                .map(|(a, f)| (a.name, f)),
+            Some((
+                "Koharu_0.117.0_aarch64.app.tar.gz".to_owned(),
+                AssetFormat::MacAppTarGz
+            ))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "windows", "x86_64", Some(BundleKind::Nsis))
+                .map(|(a, f)| (a.name, f)),
+            Some((
+                "Koharu_0.117.0_x64-setup.exe".to_owned(),
+                AssetFormat::WindowsNsis
+            ))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "windows", "x86_64", Some(BundleKind::Msi))
+                .map(|(a, f)| (a.name, f)),
+            Some((
+                "Koharu_0.117.0_x64_en-US.msi".to_owned(),
+                AssetFormat::WindowsMsi
+            ))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "linux", "x86_64", Some(BundleKind::AppImage))
+                .map(|(a, f)| (a.name, f)),
+            Some((
+                "Koharu_0.117.0_amd64.AppImage".to_owned(),
+                AssetFormat::LinuxAppImage
+            ))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "linux", "aarch64", Some(BundleKind::Deb))
+                .map(|(a, f)| (a.name, f)),
+            Some(("Koharu_0.117.0_arm64.deb".to_owned(), AssetFormat::LinuxDeb))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "linux", "aarch64", Some(BundleKind::Rpm))
+                .map(|(a, f)| (a.name, f)),
+            Some((
+                "Koharu-0.117.0-1.aarch64.rpm".to_owned(),
+                AssetFormat::LinuxRpm
+            ))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_dmg_when_app_tar_gz_absent() {
+        let assets = vec![
+            asset("Koharu_0.117.0_aarch64.dmg"),
+            asset("Koharu_0.117.0_x64-setup.exe"),
+        ];
+        assert_eq!(
+            select_release_asset(&assets, "macos", "aarch64", Some(BundleKind::App))
+                .map(|(a, f)| (a.name, f)),
+            Some(("Koharu_0.117.0_aarch64.dmg".to_owned(), AssetFormat::MacDmg))
+        );
+        assert_eq!(
+            select_release_asset(&assets, "macos", "x86_64", Some(BundleKind::App)),
+            None
+        );
+    }
+
+    #[test]
+    fn sha_matches_handles_short_and_full_shas_case_insensitively() {
+        assert!(sha_matches(
+            "c128141",
+            "C128141c8010aed53a5bf419ad262f71328db2bd"
+        ));
+        assert!(!sha_matches(
+            "c12814",
+            "c128141c8010aed53a5bf419ad262f71328db2bd"
+        ));
+        assert!(!sha_matches(
+            "deadbeef",
+            "c128141c8010aed53a5bf419ad262f71328db2bd"
+        ));
+    }
+
+    #[test]
+    fn verifies_sha256_digests_strictly() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"koharu");
+        let digest = hasher.finalize();
+        let hex = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert!(verify_sha256(&format!("sha256:{hex}"), &digest).is_ok());
+        assert!(verify_sha256("sha256:0000", &digest).is_err());
+    }
+
+    #[test]
+    fn parses_github_commit_with_empty_author_object() {
+        let raw = r#"{
+            "sha": "b390c4caf760f5ff6c5353d0d8e02aaba8fb71a1",
+            "html_url": "https://github.com/LegendZ69/koharu/commit/b390c4caf760f5ff6c5353d0d8e02aaba8fb71a1",
+            "commit": {
+                "message": "feat: multiple windows\n\nDetailed body\nSigned-off-by: bot <bot@example.com>\nCo-authored-by: helper <h@example.com>",
+                "author": { "name": "LegendZ69", "date": "2026-11-10T06:27:35Z" },
+                "committer": { "name": "LegendZ69", "date": "2026-11-10T06:27:35Z" }
+            },
+            "author": {}
+        }"#;
+        let item: GitHubCommitItem = serde_json::from_str(raw).unwrap();
+        let commit = CommitInfo::from(item);
+        assert_eq!(commit.short_sha, "b390c4c");
+        assert_eq!(commit.author, "LegendZ69");
+        assert_eq!(commit.message, "feat: multiple windows");
+        assert_eq!(commit.body.as_deref(), Some("Detailed body"));
+    }
+
+    #[test]
+    fn selects_highest_stable_semver_as_latest_release() {
+        let build = BuildInfo {
+            version: "0.117.0".to_owned(),
+            commit: None,
+            short_commit: None,
+            branch: Some("better-koharu".to_owned()),
+            commit_date: None,
+            commit_message: None,
+            upstream_base_commit: None,
+            dirty: false,
+            target: None,
+            bundle_type: Some("app".to_owned()),
+            can_install_in_app: true,
+            is_dev: false,
+            workspace_dir: None,
+            has_local_git: false,
+        };
+        let current = Version::parse("0.117.0").ok();
+        let make = |tag: &str, prerelease: bool| {
+            build_release_entry(
+                RepoKind::Upstream,
+                GitHubRelease {
+                    tag_name: tag.to_owned(),
+                    name: Some(tag.to_owned()),
+                    target_commitish: None,
+                    body: None,
+                    draft: false,
+                    prerelease,
+                    published_at: None,
+                    html_url: format!("https://github.com/koharu-rs/koharu/releases/tag/{tag}"),
+                    assets: vec![],
+                },
+                &build,
+                current.as_ref(),
+                None,
+                true,
+                "macos",
+                "aarch64",
+                Some(BundleKind::App),
+            )
+        };
+        let releases = vec![
+            make("0.123.0-rc.1", true),
+            make("0.121.6", false),
+            make("0.122.1", false),
+        ];
+        let latest = select_latest_release(&releases).unwrap();
+        assert_eq!(latest.tag_name, "0.122.1");
+        assert!(latest.is_newer_semver);
+        assert!(latest.is_update_candidate);
+    }
+}

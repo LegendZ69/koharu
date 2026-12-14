@@ -3,7 +3,13 @@
     "author": "Tác giả",
     "description": "Công cụ dịch truyện tranh",
     "unavailable": "Không có thông tin",
-    "version": "Phiên bản"
+    "version": "Phiên bản",
+    "branch": "Nhánh",
+    "checkForUpdates": "Kiểm tra cập nhật",
+    "commit": "Commit",
+    "dirty": "đã sửa",
+    "upstreamBase": "Nền upstream",
+    "versionHistory": "Lịch sử phiên bản"
   },
   "activity": {
     "dismiss": "Đóng thông báo",
@@ -20,7 +26,30 @@
     "timeLeft": "còn khoảng {{time}}",
     "title": "Hoạt động",
     "waitingForConnection": "Đang chờ kết nối…",
-    "retry": "Thử lại"
+    "retry": "Thử lại",
+    "completed": "Hoàn tất",
+    "processingParallel": "Đang xử lý ({{count}} giai đoạn)",
+    "stopped": "Đã dừng",
+    "telemetry": {
+      "avgPerPage": "{{time}}/trang",
+      "batchState": {
+        "done": "Xong",
+        "running": "Đang chạy",
+        "split": "Đã tách"
+      },
+      "batches": "Lô",
+      "cached": "{{count}} từ bộ nhớ đệm",
+      "details": "Chi tiết",
+      "elapsed": "Đã chạy {{time}}",
+      "eta": "Còn khoảng {{time}}",
+      "etaCalculating": "Đang ước tính…",
+      "noBatches": "Chưa có lô nào.",
+      "pages": "Trang",
+      "queueWait": "Chờ {{time}}",
+      "stages": "Giai đoạn",
+      "tokensShort": "{{in}} vào / {{out}} ra",
+      "vram": "VRAM đỉnh"
+    }
   },
   "agent": {
     "cancel": "Hủy",
@@ -41,7 +70,11 @@
     "toolFailed": "{{tool}} gặp lỗi",
     "used": "Đã dùng {{tool}}",
     "using": "Đang dùng {{tool}}",
-    "working": "Đang thực hiện…"
+    "working": "Đang thực hiện…",
+    "allProviders": "Tất cả nhà cung cấp…",
+    "connect": "Kết nối",
+    "connectProviders": "Kết nối nhà cung cấp",
+    "connectTitle": "Kết nối nhà cung cấp"
   },
   "canvas": {
     "empty": "Chọn một trang để bắt đầu.",
@@ -65,7 +98,8 @@
     "clearSearch": "Xóa nội dung tìm kiếm",
     "copied": "Đã sao chép",
     "copy": "Sao chép",
-    "loading": "Đang tải…"
+    "loading": "Đang tải…",
+    "reset": "Reset"
   },
   "errors": {
     "actionFailed": "Không thể hoàn tất thao tác",
@@ -213,7 +247,10 @@
     "untranslatedCount": "{{count}} trang chưa dịch",
     "untranslatedPages": "Các trang chưa dịch",
     "untranslatedCount_one": "{{count}} trang chưa dịch",
-    "untranslatedCount_other": "{{count}} trang chưa dịch"
+    "untranslatedCount_other": "{{count}} trang chưa dịch",
+    "batching": "Batching",
+    "batchingCustomShort": "{{count}} pages",
+    "retryFailed": "Retry failed ({{count}})"
   },
   "inspector": {
     "alignBottom": "Căn dưới",
@@ -344,7 +381,17 @@
     "zoomIn": "Phóng to",
     "zoomOut": "Thu nhỏ",
     "fitWidth": "Vừa chiều rộng",
-    "newWindow": "Cửa sổ mới"
+    "newWindow": "Cửa sổ mới",
+    "versionHistory": "Lịch sử phiên bản",
+    "continuousPageScroll": "Cuộn liên tục giữa các trang",
+    "process": "Process",
+    "processProject": "Process Entire Project",
+    "processPages": "Process Selected Pages",
+    "processUntranslated": "Process Untranslated ({{count}})",
+    "processLayers": "Process Selected Text Blocks",
+    "runPhase": "Run {{phase}}",
+    "retryFailed": "Retry Failed Pages ({{count}})",
+    "stopAllRuns": "Stop All Runs"
   },
   "model": {
     "baseUrl": "URL cơ sở",
@@ -357,7 +404,31 @@
     "noResults": "Không tìm thấy mô hình phù hợp.",
     "search": "Tìm mô hình",
     "title": "Chọn mô hình",
-    "useModel": "Dùng {{model}} của {{provider}}"
+    "useModel": "Dùng {{model}} của {{provider}}",
+    "filterAndSort": "Filter and sort",
+    "sortBy": "Sort by",
+    "sort": {
+      "provider": "Provider",
+      "nameAsc": "Name (A–Z)",
+      "nameDesc": "Name (Z–A)",
+      "context": "Context length",
+      "localFirst": "Local first"
+    },
+    "hosting": "Hosting",
+    "hostingOptions": {
+      "all": "All",
+      "local": "Local",
+      "cloud": "Cloud"
+    },
+    "capabilities": "Capabilities",
+    "caps": {
+      "vision": "Vision",
+      "reasoning": "Reasoning",
+      "tools": "Tools",
+      "translation": "Translation"
+    },
+    "provider": "Provider",
+    "allProviders": "All providers"
   },
   "navigator": {
     "actionsFor": "Thao tác với {{page}}",
@@ -387,7 +458,28 @@
     "selectAll": "Chọn tất cả trang",
     "selectFailed": "Chọn trang lỗi ({{count}})",
     "selectMenu": "Thao tác chọn trang",
-    "selectUntranslated": "Chọn trang chưa dịch ({{count}})"
+    "selectUntranslated": "Chọn trang chưa dịch ({{count}})",
+    "clearFilter": "Xóa bộ lọc",
+    "filter": {
+      "all": "Tất cả",
+      "failed": "Thất bại",
+      "noText": "Không có chữ",
+      "partial": "Một phần",
+      "translated": "Đã dịch",
+      "untranslated": "Chưa dịch"
+    },
+    "filterAndSort": "Lọc và sắp xếp",
+    "filterByStatus": "Trạng thái",
+    "filterPages": "Lọc trang…",
+    "noMatchingPages": "Không có trang nào khớp với bộ lọc.",
+    "resetFilters": "Đặt lại",
+    "sort": {
+      "fewestTexts": "Ít khối văn bản nhất",
+      "mostTexts": "Nhiều khối văn bản nhất",
+      "order": "Thứ tự trang",
+      "untranslated": "Chưa dịch trước"
+    },
+    "sortBy": "Sắp xếp theo"
   },
   "outputPicker": {
     "noResults": "Không tìm thấy ngôn ngữ phù hợp.",
@@ -425,7 +517,8 @@
     "rtl": "Từ phải sang trái",
     "jumpToPage": "Chuyển đến trang",
     "singlePage": "Một trang",
-    "spread": "Hai trang đôi"
+    "spread": "Hai trang đôi",
+    "continuous": "Cuộn liên tục"
   },
   "reasoning": {
     "high": "Cao",
@@ -471,7 +564,17 @@
       "spacing": "Khoảng cách",
       "spacingDescription": "Vị trí các đường lưới, tính từ góc trên bên trái của trang.",
       "subdivisions": "Số phần chia nhỏ",
-      "title": "Trang vẽ"
+      "title": "Trang vẽ",
+      "navigation": "Điều hướng",
+      "navigationDescription": "Tùy chọn cuộn và khớp khung mặc định khi chỉnh sửa.",
+      "editFitWidth": "Mặc định vừa chiều rộng",
+      "editFitWidthDescription": "Mở và chuyển trang vừa với chiều rộng vùng vẽ trong chế độ Chỉnh sửa.",
+      "editScrollPages": "Cuộn liên tục giữa các trang",
+      "editScrollPagesDescription": "Cuộn quá mép trên hoặc mép dưới của trang để chuyển sang trang trước hoặc trang sau.",
+      "reader": "Trình đọc",
+      "readerDescription": "Bố cục và tỷ lệ mặc định trong chế độ Đọc.",
+      "readerLayout": "Bố cục",
+      "readerFit": "Khớp khung"
     },
     "gallery": {
       "accounts": "Tài khoản",
@@ -560,7 +663,8 @@
         },
         "batchPages": "Số trang mỗi yêu cầu",
         "batching": "Dịch theo lô",
-        "batchingDescription": "Gộp nhiều trang vào một yêu cầu dịch. Mỗi trang vẫn lưu thành một bước hoàn tác riêng."
+        "batchingDescription": "Gộp nhiều trang vào một yêu cầu dịch. Mỗi trang vẫn lưu thành một bước hoàn tác riêng.",
+        "moreSettings": "More translation settings…"
       }
     },
     "providers": {
@@ -583,7 +687,16 @@
       "signOutLabel": "Đăng xuất khỏi {{provider}}",
       "signingIn": "Đang chờ đăng nhập…",
       "subscription": "Gói thuê bao",
-      "title": "Nhà cung cấp"
+      "title": "Nhà cung cấp",
+      "location": "Khu vực",
+      "optional": "Tùy chọn",
+      "projectId": "ID dự án",
+      "vertexCredentialPlaceholder": "Khóa API, tài khoản dịch vụ hoặc JSON OAuth / ADC",
+      "vertexHint": "Đăng nhập bằng Google (JSON máy khách OAuth hoặc gcloud ADC), dùng tài khoản dịch vụ cho Gemini, Claude và DeepSeek, hoặc khóa Express Mode cho Gemini.",
+      "googleCredentialPlaceholder": "Khóa API hoặc JSON Google OAuth / ADC",
+      "googleHint": "Dùng khóa Gemini API, tải JSON máy khách OAuth hoặc ADC của Google, hoặc đăng nhập bằng Google.",
+      "loadGoogleJson": "Tải JSON Google (tài khoản dịch vụ, ADC hoặc máy khách OAuth)",
+      "signInWithGoogle": "Đăng nhập bằng Google"
     },
     "tabs": {
       "appearance": "Giao diện",
@@ -592,7 +705,8 @@
       "keyboard": "Bàn phím",
       "pipeline": "Quy trình xử lý",
       "providers": "Nhà cung cấp",
-      "typesetting": "Phông chữ cho bản dịch"
+      "typesetting": "Phông chữ cho bản dịch",
+      "translation": "Translation"
     },
     "title": "Cài đặt",
     "typesetting": {
@@ -605,6 +719,68 @@
       "styles": "Phông cho từng kiểu chữ",
       "stylesDescription": "Nếu bản gốc dùng chữ viết tay, Koharu sẽ dùng phông ở dòng “Chữ viết tay” cho bản dịch. Kiểu nào chưa chọn phông sẽ dùng phông ở dòng “Kiểu cơ bản (Antique)” của cùng loại chữ viết.",
       "title": "Phông chữ cho bản dịch"
+    },
+    "translation": {
+      "title": "Translation",
+      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "model": "Model",
+      "modelDescription": "Choose the language model used for translation.",
+      "translationModel": "Translation model",
+      "translationModelDescription": "Used whenever the translation stage runs.",
+      "generation": "Generation",
+      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "sampling": "Sampling",
+      "samplingDescription": "Leave empty to use the provider default.",
+      "setByProvider": "Default ({{provider}})",
+      "temperature": "Temperature",
+      "topK": "Top-K",
+      "topP": "Top-P",
+      "maxTokensPerPage": "Max tokens / page",
+      "advancedSampling": "Advanced sampling",
+      "minP": "Min-P",
+      "repeatPenalty": "Repeat penalty",
+      "frequencyPenalty": "Frequency penalty",
+      "presencePenalty": "Presence penalty",
+      "limits": "Model limits",
+      "limitsDescription": "Reported by the model catalog when available.",
+      "contextTokens": "Context: {{count}} tokens",
+      "contextUnknown": "Context length unknown",
+      "outputTokens": "Max output: {{count}} tokens",
+      "outputUnknown": "Max output unknown",
+      "reasoningFromCatalog": "Supported levels: {{levels}}",
+      "checkLevels": "Check supported levels",
+      "safetyFilter": "Safety filter",
+      "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyLevels": {
+        "default": "Provider default",
+        "off": "Off",
+        "block_only_high": "Block only high",
+        "block_medium_and_above": "Block medium and above",
+        "block_low_and_above": "Block low and above"
+      },
+      "batching": "Batching",
+      "batchingDescription": "How pages are grouped into translation requests.",
+      "batchingMode": "Batching mode",
+      "batchingModeDescriptions": {
+        "single": "Translate one page per request.",
+        "auto": "Choose batch size automatically from model context.",
+        "halving": "Start with larger batches and split if a request fails.",
+        "all": "Send all selected pages in a single request.",
+        "custom": "Send a fixed number of pages per request."
+      },
+      "prompts": "Prompts",
+      "promptsDescription": "Customize translation and agent system prompts.",
+      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "systemPrompt": "Single-page system prompt",
+      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "batchSystemPrompt": "Batch system prompt",
+      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "agentSystemPrompt": "Agent system prompt",
+      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
+      "agentInstructions": "Agent instructions",
+      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
+      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
+      "resetPrompt": "Reset to default"
     }
   },
   "start": {
@@ -635,7 +811,13 @@
     "openInNewWindow": "Mở trong cửa sổ mới",
     "renameAction": "Đổi tên",
     "renameTitle": "Đổi tên dự án",
-    "revealAction": "Hiện trong trình quản lý tệp"
+    "revealAction": "Hiện trong trình quản lý tệp",
+    "sort": {
+      "label": "Sort projects",
+      "recent": "Recently modified",
+      "name-asc": "Name (A–Z)",
+      "name-desc": "Name (Z–A)"
+    }
   },
   "startup": {
     "description": "Koharu đang tải các thành phần AI trên máy và mở không gian làm việc. Lần đầu có thể mất một lúc.",
@@ -750,12 +932,119 @@
     },
     "noNotes": "Không có ghi chú phát hành.",
     "retry": "Thử lại",
-    "update": "Cập nhật"
+    "update": "Cập nhật",
+    "checkError": {
+      "description": "Không thể kiểm tra cập nhật",
+      "title": "Kiểm tra cập nhật thất bại"
+    },
+    "checking": {
+      "description": "Đang kiểm tra bản phát hành và commit mới nhất từ fork và upstream…",
+      "title": "Đang kiểm tra cập nhật…"
+    },
+    "compare": "So sánh",
+    "confirm": {
+      "action": "Cài đặt",
+      "description": "Thao tác này sẽ thay thế bản dựng hiện tại bằng {{name}} từ {{repo}}.",
+      "downgrade": "Bạn sắp cài đặt phiên bản cũ hơn hoặc khác ({{version}}) đè lên {{current}}.",
+      "title": "Cài đặt {{version}}?",
+      "upstreamWarning": "Bản phát hành này từ upstream (koharu-rs/koharu) và sẽ thay thế bản dựng fork better-koharu của bạn."
+    },
+    "devNotice": "Tự động thay thế chỉ hỗ trợ bản đóng gói. Bạn vẫn có thể tải bộ cài hoặc đồng bộ kho lưu trữ cục bộ ngay trong ứng dụng.",
+    "installing": "Đang cài đặt cập nhật…",
+    "noReleases": "Chưa có bản phát hành",
+    "openRelease": "Mở bản phát hành",
+    "repo": {
+      "fork": "Fork",
+      "upstream": "Upstream"
+    },
+    "status": {
+      "ahead": "Đi trước {{count}}",
+      "ahead_one": "Đi trước {{count}}",
+      "ahead_other": "Đi trước {{count}}",
+      "behind": "{{count}} commit mới",
+      "behind_one": "{{count}} commit mới",
+      "behind_other": "{{count}} commit mới",
+      "diverged": "Phân nhánh (chậm {{behind}}, trước {{ahead}})",
+      "unknown": "Bản dựng cục bộ",
+      "upToDate": "Mới nhất"
+    },
+    "versionHistory": "Lịch sử phiên bản",
+    "downloadInApp": "Tải trong ứng dụng",
+    "downloaded": {
+      "title": "Đã tải bộ cài",
+      "description": "Đã tải và xác minh Koharu {{version}}."
+    },
+    "fullChangelog": "Nhật ký thay đổi đầy đủ",
+    "localSync": {
+      "action": "Đồng bộ kho cục bộ",
+      "syncingTitle": "Đang đồng bộ kho lưu trữ cục bộ…",
+      "syncingDescription": "Đang tải và cập nhật {{repo}} trong bản sao cục bộ…",
+      "doneTitle": "Đã đồng bộ kho cục bộ",
+      "rebuildHint": "Hãy biên dịch lại ứng dụng để chạy các commit mới tải về."
+    }
   },
   "window": {
     "close": "Đóng",
     "maximize": "Phóng to",
     "minimize": "Thu nhỏ",
     "restore": "Khôi phục kích thước"
+  },
+  "versionHistory": {
+    "commits": "Commit",
+    "current": "Hiện tại",
+    "currentBuild": "Bản dựng hiện tại",
+    "description": "Xem các bản phát hành, ghi chú phát hành và commit gần đây từ cả fork và upstream.",
+    "download": "Tải xuống",
+    "emptyCommits": "Không thể tải danh sách commit.",
+    "emptyReleases": "Kho lưu trữ này chưa có bản phát hành nào.",
+    "install": "Cài đặt",
+    "installedBase": "Nền",
+    "latest": "Mới nhất",
+    "openOnGitHub": "GitHub",
+    "prerelease": "Bản thử nghiệm",
+    "refresh": "Làm mới",
+    "reinstall": "Cài đặt lại",
+    "releaseNotes": "Ghi chú phát hành",
+    "releases": "Bản phát hành",
+    "title": "Lịch sử phiên bản",
+    "viewCommits": "Xem commit",
+    "backToHistory": "Quay lại",
+    "changelog": "Thay đổi",
+    "changelogUnavailable": "Không thể tải chi tiết nhật ký thay đổi.",
+    "commitsCount": "{{count}} commit",
+    "diffTruncated": "Nội dung diff đã được rút gọn để hiển thị.",
+    "diffUnavailable": "Không có diff văn bản cho tệp này.",
+    "files": "Tệp",
+    "filesChanged": "{{count}} tệp đã thay đổi",
+    "loadMore": "Tải thêm",
+    "loadingChangelog": "Đang tải nhật ký thay đổi đầy đủ…",
+    "noFileChanges": "Không có tệp nào thay đổi trong phạm vi này.",
+    "viewDiff": "Diff"
+  },
+  "drop": {
+    "editorTitle": "Drop to import page",
+    "editorTitleMany": "Drop to import {{count}} items",
+    "editorDescription": "Add images, folders, CBZ/CBR archives, or PDF files to this project.",
+    "startTitle": "Drop to open or create project",
+    "startTitleMany": "Drop to create project from {{count}} items",
+    "startDescription": "Open a .khr project or import images, folders, archives, or PDFs into a new project.",
+    "startHint": "Drop images, folders, archives, PDFs, or .khr files anywhere to open or start a project."
+  },
+  "resources": {
+    "title": "System resources",
+    "cores": "{{count}} cores",
+    "cpu": "CPU",
+    "cpuDetail": "System: {{system}}",
+    "cpuDetailHelpers": "System: {{system}} · {{helpers}} helper processes",
+    "ram": "Memory",
+    "ramDetail": "App: {{app}} · System: {{systemUsed}} / {{total}}",
+    "summary": "Memory {{ram}}, CPU {{cpu}}",
+    "tooltip": "Memory {{ramUsed}} / {{ramTotal}} · CPU {{cpu}}",
+    "vramValue": "VRAM: {{value}}",
+    "vramUnavailable": "VRAM unavailable",
+    "appVram": "App: {{value}}",
+    "gpuSubUtil": "Renderer {{renderer}} · Tiler {{tiler}}",
+    "loadedModels": "Loaded models ({{count}})",
+    "noModelsLoaded": "No local models loaded."
   }
 }

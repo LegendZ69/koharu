@@ -1,7 +1,19 @@
 'use client'
 
-import { ArrowLeftRight, BookOpen, Columns2, Eye, File } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import { observeElementRect, useVirtualizer } from '@tanstack/react-virtual'
 import {
+  ArrowLeftRight,
+  BookOpen,
+  Columns2,
+  Eye,
+  File,
+  GalleryVertical,
+  Maximize2,
+  MoveHorizontal,
+} from 'lucide-react'
+import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -14,10 +26,16 @@ import { useTranslation } from 'react-i18next'
 
 import { useCanvasViewport } from '@/components/editor/CanvasWorkspace'
 import { useGallery } from '@/lib/gallery'
-import { send, useProject } from '@/lib/queries'
+import { readerImageKey, send, useProject } from '@/lib/queries'
 import { pressesSpace, useShortcut } from '@/lib/shortcuts'
-import { useKoharuStore } from '@/lib/store'
-import { commands, type FacingPage, type PageId, type PageSide } from '@koharu/ipc/protocol'
+import { useKoharuStore, type CanvasColor, type ReaderFit, type ReaderLayout } from '@/lib/store'
+import {
+  commands,
+  type FacingPage,
+  type PageId,
+  type PageSide,
+  type PageSummary,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Slider } from '@koharu/ui/components/slider'
 import { cn } from '@koharu/ui/lib/utils'
@@ -31,6 +49,13 @@ type Turning = 'rtl' | 'ltr'
 
 /** A spread: the indexes of the pages it shows side by side, in reading order. */
 type Spread = number[]
+
+const canvasBackgrounds: Record<Exclude<CanvasColor, 'default' | 'custom'>, string> = {
+  black: '#000000',
+  darkGray: '#404040',
+  mediumGray: '#808080',
+  lightGray: '#c0c0c0',
+}
 
 /** The chapter's `count` pages as a book's spreads: the first page alone when it stands alone, as a
  * cover does, then two at a time. */
@@ -56,34 +81,31 @@ function storedDirection(): Turning {
   }
 }
 
-/** The reader: the open project's pages fit to the window, optionally two at a time on wide
- * windows, with Original (\) peek and a page scrubber slider. */
+/** The reader: continuous vertical scroll fitted to width by default, with single-page and
+ * two-page spread modes, fit width / fit window toggle, Original (\) peek, and a page scrubber. */
 export function Reader() {
   const { t } = useTranslation()
-  const surface = useRef<HTMLDivElement>(null)
-  useCanvasViewport(surface)
+  const container = useRef<HTMLDivElement>(null)
   const project = useProject().data
   const pages = project?.pages ?? []
+  const revisions = project?.revisions ?? {}
   const index = pages.findIndex((page) => page.id === project?.page)
   const reading = useGallery((state) => (project ? state.readings[project.name] : undefined))
   const [preferred, setPreferred] = useState<Turning>(storedDirection)
-  const readerSpread = useKoharuStore((state) => state.readerSpread)
-  const setReaderSpread = useKoharuStore((state) => state.setReaderSpread)
+  const readerLayout = useKoharuStore((state) => state.readerLayout)
+  const setReaderLayout = useKoharuStore((state) => state.setReaderLayout)
+  const readerFit = useKoharuStore((state) => state.readerFit)
+  const setReaderFit = useKoharuStore((state) => state.setReaderFit)
   const [original, setOriginal] = useState(false)
-  useEffect(() => {
-    send(commands.setOriginal, original)
-    return () => send(commands.setOriginal, false)
-  }, [original])
+  const [shifted, setShifted] = useState(false)
 
   // A chapter's own direction wins; a webtoon's strip turns forward downward and to the right.
   const direction: Turning =
     reading?.direction === 'rtl' ? 'rtl' : reading?.direction ? 'ltr' : preferred
-  // What a click on the left half and on the right half turns by.
-  const [left, right] = direction === 'rtl' ? [1, -1] : [-1, 1]
 
   const [wide, setWide] = useState(false)
   useLayoutEffect(() => {
-    const element = surface.current
+    const element = container.current
     if (!element) return
     const measure = () => {
       const { width, height } = element.getBoundingClientRect()
@@ -94,10 +116,500 @@ export function Reader() {
     observer.observe(element)
     return () => observer.disconnect()
   }, [])
+
+  useShortcut('original', () => setOriginal((current) => !current), { preventDefault: true })
+
   const canSpread = wide && reading?.direction !== 'vertical'
-  const spreading = canSpread && readerSpread
-  const [shifted, setShifted] = useState(false)
+  const effectiveLayout: ReaderLayout =
+    readerLayout === 'spread' && !canSpread ? 'single' : readerLayout
   const firstAlone = standsAlone(reading?.firstPage, direction) !== shifted
+
+  const flip = () => {
+    const next: Turning = preferred === 'rtl' ? 'ltr' : 'rtl'
+    setPreferred(next)
+    try {
+      window.localStorage.setItem(directionKey, next)
+    } catch {
+      // A viewer without storage keeps it for now only.
+    }
+  }
+
+  const [indicating, setIndicating] = useState(false)
+  const [barHovered, setBarHovered] = useState(false)
+  const point = (event: PointerEvent) => {
+    const bottom = event.currentTarget.getBoundingClientRect().bottom
+    setIndicating(bottom - event.clientY < indicatorReach)
+  }
+
+  const barVisible = indicating || barHovered
+
+  return (
+    <div
+      ref={container}
+      className='relative h-full min-h-0 bg-transparent'
+      onPointerMove={point}
+      onPointerLeave={() => {
+        setIndicating(false)
+        setBarHovered(false)
+      }}
+    >
+      {effectiveLayout === 'continuous' ? (
+        <ContinuousReader
+          pages={pages}
+          revisions={revisions}
+          initialIndex={Math.max(0, index)}
+          projectPage={project?.page ?? null}
+          readerFit={readerFit}
+          original={original}
+          direction={direction}
+          canSpread={canSpread}
+          readerLayout={readerLayout}
+          barVisible={barVisible}
+          onBarHoverChange={setBarHovered}
+          onLayoutChange={setReaderLayout}
+          onFitChange={setReaderFit}
+          onOriginalToggle={() => setOriginal((current) => !current)}
+          onFlip={flip}
+          showDirection={false}
+          preferred={preferred}
+        />
+      ) : (
+        <PagedReader
+          pages={pages}
+          index={index}
+          projectPage={project?.page ?? null}
+          direction={direction}
+          canSpread={canSpread}
+          spreading={effectiveLayout === 'spread'}
+          firstAlone={firstAlone}
+          readerLayout={readerLayout}
+          readerFit={readerFit}
+          original={original}
+          barVisible={barVisible}
+          onBarHoverChange={setBarHovered}
+          onLayoutChange={setReaderLayout}
+          onFitChange={setReaderFit}
+          onShiftToggle={() => setShifted((current) => !current)}
+          onOriginalToggle={() => setOriginal((current) => !current)}
+          onFlip={flip}
+          showDirection={!reading?.direction}
+          preferred={preferred}
+        />
+      )}
+      {pages.length === 0 && (
+        <div className='pointer-events-none absolute inset-0 grid place-items-center'>
+          <p className='text-[12px] text-muted-foreground'>{t('reader.noPages')}</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface BarSharedProps {
+  canSpread: boolean
+  readerLayout: ReaderLayout
+  readerFit: ReaderFit
+  original: boolean
+  barVisible: boolean
+  onBarHoverChange: (hovered: boolean) => void
+  onLayoutChange: (layout: ReaderLayout) => void
+  onFitChange: (fit: ReaderFit) => void
+  onOriginalToggle: () => void
+  onFlip: () => void
+  showDirection: boolean
+  preferred: Turning
+}
+
+function ContinuousReader({
+  pages,
+  revisions,
+  initialIndex,
+  projectPage,
+  readerFit,
+  original,
+  direction,
+  canSpread,
+  readerLayout,
+  barVisible,
+  onBarHoverChange,
+  onLayoutChange,
+  onFitChange,
+  onOriginalToggle,
+  onFlip,
+  showDirection,
+  preferred,
+}: BarSharedProps & {
+  pages: PageSummary[]
+  revisions: Record<PageId, string>
+  initialIndex: number
+  projectPage: PageId | null
+  direction: Turning
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const canvasColor = useKoharuStore((state) => state.canvasColor)
+  const customCanvasColor = useKoharuStore((state) => state.customCanvasColor)
+  const background =
+    canvasColor === 'default'
+      ? 'var(--surface-canvas)'
+      : canvasColor === 'custom'
+        ? customCanvasColor
+        : canvasBackgrounds[canvasColor]
+
+  const [viewport, setViewport] = useState({ width: 0, height: 0 })
+  useLayoutEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const measure = () => {
+      const width = element.clientWidth
+      const height = element.clientHeight
+      if (width > 0 && height > 0) {
+        setViewport((prev) =>
+          Math.abs(prev.width - width) < 0.5 && Math.abs(prev.height - height) < 0.5
+            ? prev
+            : { width, height },
+        )
+      }
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  const [currentIndex, setCurrentIndex] = useState(initialIndex)
+  const activeIndexRef = useRef(initialIndex)
+  const syncedPageRef = useRef<PageId | null>(projectPage)
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pagesRef = useRef(pages)
+  pagesRef.current = pages
+
+  const itemDimensions = useCallback(
+    (pageIndex: number) => {
+      const page = pages[pageIndex]
+      const vw = viewport.width || 1024
+      const vh = viewport.height || 768
+      if (!page) return { width: vw, height: vh }
+      const rawW = Math.max(1, page.size.width)
+      const rawH = Math.max(1, page.size.height)
+      if (readerFit === 'width') {
+        return { width: vw, height: Math.max(1, Math.round((vw * rawH) / rawW)) }
+      }
+      const scale = Math.min(vw / rawW, vh / rawH)
+      return {
+        width: Math.max(1, Math.round(rawW * scale)),
+        height: Math.max(1, Math.round(rawH * scale)),
+      }
+    },
+    [pages, viewport.width, viewport.height, readerFit],
+  )
+
+  const gap = readerFit === 'window' ? 12 : 0
+  const virtualizer = useVirtualizer({
+    count: pages.length,
+    getScrollElement: () => scrollRef.current,
+    getItemKey: (i) => pages[i]?.id ?? i,
+    estimateSize: (i) => itemDimensions(i).height,
+    gap,
+    overscan: 2,
+    initialRect: { width: 1024, height: 768 },
+    observeElementRect: (instance, callback) =>
+      observeElementRect(instance, (rect) =>
+        callback({ width: rect.width || 1024, height: rect.height || 768 }),
+      ),
+  })
+
+  // Keep layout measurements in sync when the viewport or fit mode changes, preserving reading position.
+  const prevFitRef = useRef(readerFit)
+  const prevWidthRef = useRef(0)
+  const initializedRef = useRef(false)
+  useLayoutEffect(() => {
+    virtualizer.measure()
+    if (pages.length === 0 || viewport.width === 0) return
+    if (!initializedRef.current) {
+      initializedRef.current = true
+      prevWidthRef.current = viewport.width
+      const start = Math.min(pages.length - 1, Math.max(0, initialIndex))
+      activeIndexRef.current = start
+      setCurrentIndex(start)
+      if (start > 0) virtualizer.scrollToIndex(start, { align: 'start' })
+    } else if (prevFitRef.current !== readerFit) {
+      prevFitRef.current = readerFit
+      prevWidthRef.current = viewport.width
+      const keep = Math.min(pages.length - 1, Math.max(0, activeIndexRef.current))
+      virtualizer.scrollToIndex(keep, { align: 'start' })
+    } else if (prevWidthRef.current > 0 && prevWidthRef.current !== viewport.width) {
+      const ratio = viewport.width / prevWidthRef.current
+      prevWidthRef.current = viewport.width
+      if (readerFit === 'width' && scrollRef.current) {
+        scrollRef.current.scrollTop *= ratio
+      }
+    }
+  }, [virtualizer, pages.length, viewport.width, viewport.height, readerFit, initialIndex])
+
+  const scheduleSync = useCallback((pageId: PageId) => {
+    if (syncTimerRef.current !== null) clearTimeout(syncTimerRef.current)
+    syncTimerRef.current = setTimeout(() => {
+      syncTimerRef.current = null
+      if (syncedPageRef.current !== pageId) {
+        syncedPageRef.current = pageId
+        send(commands.show, pageId, null)
+      }
+    }, 200)
+  }, [])
+
+  // Flush the page the reader scrolled to when leaving continuous mode or returning to Edit.
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current !== null) clearTimeout(syncTimerRef.current)
+      const latest = pagesRef.current[activeIndexRef.current]
+      if (latest && syncedPageRef.current !== latest.id) {
+        syncedPageRef.current = latest.id
+        send(commands.show, latest.id, null)
+      }
+    }
+  }, [])
+
+  const handleScroll = useCallback(() => {
+    const element = scrollRef.current
+    if (!element || pages.length === 0) return
+    const items = virtualizer.getVirtualItems()
+    if (items.length === 0) return
+    let nextIndex = activeIndexRef.current
+    if (element.scrollTop + element.clientHeight >= element.scrollHeight - 2) {
+      nextIndex = pages.length - 1
+    } else {
+      const probe = element.scrollTop + element.clientHeight * 0.35
+      const hit =
+        items.find((item) => item.start <= probe && item.end >= probe) ??
+        items.reduce((best, item) =>
+          Math.abs(item.start - probe) < Math.abs(best.start - probe) ? item : best,
+        )
+      nextIndex = hit.index
+    }
+    if (nextIndex !== activeIndexRef.current) {
+      activeIndexRef.current = nextIndex
+      setCurrentIndex(nextIndex)
+      const page = pages[nextIndex]
+      if (page) scheduleSync(page.id)
+    }
+  }, [pages, virtualizer, scheduleSync])
+
+  const jumpTo = useCallback(
+    (target: number) => {
+      if (pages.length === 0) return
+      const clamped = Math.min(pages.length - 1, Math.max(0, target))
+      activeIndexRef.current = clamped
+      setCurrentIndex(clamped)
+      virtualizer.scrollToIndex(clamped, { align: 'start' })
+      const page = pages[clamped]
+      if (page) scheduleSync(page.id)
+    },
+    [pages, virtualizer, scheduleSync],
+  )
+
+  const scrollStep = useCallback((pixels: number) => {
+    scrollRef.current?.scrollBy({ top: pixels })
+  }, [])
+
+  const forwardKey = direction === 'rtl' ? 'arrowleft' : 'arrowright'
+  const backwardKey = direction === 'rtl' ? 'arrowright' : 'arrowleft'
+  useHotkeys('arrowdown', () => scrollStep(160), { preventDefault: true })
+  useHotkeys('arrowup', () => scrollStep(-160), { preventDefault: true })
+  useHotkeys(
+    'pagedown',
+    () => scrollStep(Math.round((scrollRef.current?.clientHeight ?? 600) * 0.85)),
+    {
+      preventDefault: true,
+    },
+  )
+  useHotkeys(
+    'space',
+    () => scrollStep(Math.round((scrollRef.current?.clientHeight ?? 600) * 0.85)),
+    { preventDefault: true, ignoreEventWhen: pressesSpace },
+  )
+  useHotkeys(
+    'pageup',
+    () => scrollStep(-Math.round((scrollRef.current?.clientHeight ?? 600) * 0.85)),
+    {
+      preventDefault: true,
+    },
+  )
+  useHotkeys(forwardKey, () => jumpTo(activeIndexRef.current + 1), { preventDefault: true })
+  useHotkeys(backwardKey, () => jumpTo(activeIndexRef.current - 1), { preventDefault: true })
+  useHotkeys('home', () => jumpTo(0), { preventDefault: true })
+  useHotkeys('end', () => jumpTo(pages.length - 1), { preventDefault: true })
+
+  return (
+    <>
+      <div
+        ref={scrollRef}
+        data-testid='reader-continuous'
+        onScroll={handleScroll}
+        className='absolute inset-0 overflow-x-hidden overflow-y-auto outline-none'
+        style={{ backgroundColor: background }}
+      >
+        <div className='relative mx-auto w-full' style={{ height: virtualizer.getTotalSize() }}>
+          {virtualizer.getVirtualItems().map((virtualRow) => {
+            const page = pages[virtualRow.index]
+            if (!page) return null
+            const { width, height } = itemDimensions(virtualRow.index)
+            return (
+              <div
+                key={virtualRow.key}
+                data-index={virtualRow.index}
+                className='absolute top-0 left-0 flex w-full justify-center'
+                style={{
+                  height,
+                  transform: `translateY(${virtualRow.start}px)`,
+                }}
+              >
+                <ReaderPageImage
+                  page={page}
+                  index={virtualRow.index}
+                  revision={revisions[page.id]}
+                  original={original}
+                  width={width}
+                  height={height}
+                />
+              </div>
+            )
+          })}
+        </div>
+      </div>
+      <ReaderBar
+        pageLabel={pages.length === 0 ? null : `${currentIndex + 1} / ${pages.length}`}
+        sliderMax={Math.max(0, pages.length - 1)}
+        sliderValue={currentIndex}
+        onSliderChange={jumpTo}
+        canSpread={canSpread}
+        spreading={false}
+        firstAlone={false}
+        readerLayout={readerLayout}
+        readerFit={readerFit}
+        original={original}
+        barVisible={barVisible}
+        onBarHoverChange={onBarHoverChange}
+        onLayoutChange={onLayoutChange}
+        onFitChange={onFitChange}
+        onOriginalToggle={onOriginalToggle}
+        onFlip={onFlip}
+        showDirection={showDirection}
+        preferred={preferred}
+      />
+    </>
+  )
+}
+
+function ReaderPageImage({
+  page,
+  index,
+  revision,
+  original,
+  width,
+  height,
+}: {
+  page: PageSummary
+  index: number
+  revision: string | undefined
+  original: boolean
+  width: number
+  height: number
+}) {
+  const { t } = useTranslation()
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  const maxWidth = Math.min(4096, Math.max(512, Math.ceil((width * dpr) / 256) * 256))
+  const [source, setSource] = useState<string | null>(null)
+  const sourceRef = useRef<string | null>(null)
+
+  const imageBytes = useQuery({
+    queryKey: [...readerImageKey, page.id, revision ?? '', original, maxWidth],
+    queryFn: async () => new Uint8Array(await commands.getPageImage(page.id, original, maxWidth)),
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 60_000,
+    notifyOnChangeProps: ['data'],
+  }).data
+
+  useEffect(() => {
+    if (!imageBytes) return
+    const nextUrl = URL.createObjectURL(new Blob([imageBytes.buffer], { type: 'image/jpeg' }))
+    const previous = sourceRef.current
+    sourceRef.current = nextUrl
+    setSource(nextUrl)
+    if (previous) URL.revokeObjectURL(previous)
+  }, [imageBytes])
+
+  useEffect(() => {
+    return () => {
+      if (sourceRef.current) {
+        URL.revokeObjectURL(sourceRef.current)
+        sourceRef.current = null
+      }
+    }
+  }, [])
+
+  return (
+    <div
+      className='relative flex items-center justify-center overflow-hidden bg-white/[0.03]'
+      style={{ width, height }}
+    >
+      {source ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img
+          src={source}
+          alt={t('navigator.pageNumber', { number: index + 1 })}
+          draggable={false}
+          className='block size-full object-contain select-none'
+        />
+      ) : (
+        <span className='text-[11px] text-muted-foreground tabular-nums'>
+          {t('navigator.pageNumber', { number: index + 1 })}
+        </span>
+      )}
+    </div>
+  )
+}
+
+function PagedReader({
+  pages,
+  index,
+  projectPage,
+  direction,
+  canSpread,
+  spreading,
+  firstAlone,
+  readerLayout,
+  readerFit,
+  original,
+  barVisible,
+  onBarHoverChange,
+  onLayoutChange,
+  onFitChange,
+  onShiftToggle,
+  onOriginalToggle,
+  onFlip,
+  showDirection,
+  preferred,
+}: BarSharedProps & {
+  pages: PageSummary[]
+  index: number
+  projectPage: PageId | null
+  direction: Turning
+  spreading: boolean
+  firstAlone: boolean
+  onShiftToggle: () => void
+}) {
+  const { t } = useTranslation()
+  const surface = useRef<HTMLDivElement>(null)
+  useCanvasViewport(surface)
+
+  useEffect(() => {
+    send(commands.setOriginal, original)
+    return () => send(commands.setOriginal, false)
+  }, [original])
+
+  // What a click on the left half and on the right half turns by.
+  const [left, right] = direction === 'rtl' ? [1, -1] : [-1, 1]
+
   const spreadsShown = spreading
     ? spreads(pages.length, firstAlone)
     : pages.map((_, page) => [page])
@@ -120,10 +632,11 @@ export function Reader() {
   const wanted = spread && facing(spread)
   const wantedKey = wanted ? `${wanted.page}:${wanted.side}` : null
   const first = spread && pages[spread[0]]?.id
+
   useEffect(() => {
-    if (!project?.page || !first) return
-    const shownFacing = sent.current?.page === project.page ? sent.current.facing : null
-    if (first === project.page && wantedKey === shownFacing) return
+    if (!projectPage || !first) return
+    const shownFacing = sent.current?.page === projectPage ? sent.current.facing : null
+    if (first === projectPage && wantedKey === shownFacing) return
     show(spread)
   })
   useEffect(
@@ -134,8 +647,9 @@ export function Reader() {
     [],
   )
   useEffect(() => {
-    if (project?.page) send(commands.fit)
-  }, [project?.page])
+    if (!projectPage) return
+    send(readerFit === 'width' ? commands.fitWidth : commands.fit)
+  }, [projectPage, readerFit, spreading, firstAlone])
 
   const forwardKey = direction === 'rtl' ? 'arrowleft' : 'arrowright'
   const backwardKey = direction === 'rtl' ? 'arrowright' : 'arrowleft'
@@ -144,39 +658,49 @@ export function Reader() {
   useHotkeys([backwardKey, 'arrowup', 'pageup'], () => turn(-1), { preventDefault: true })
   useHotkeys('home', () => show(spreadsShown[0]), { preventDefault: true })
   useHotkeys('end', () => show(spreadsShown.at(-1)), { preventDefault: true })
-  useShortcut('original', () => setOriginal((current) => !current), { preventDefault: true })
 
-  // One turn for each wheel gesture, not each of its events.
+  // In Fit Window, one turn per wheel gesture; in Fit Width, scroll vertically and turn past edges.
   const wheeling = useRef(0)
+  const overscroll = useRef(0)
   const wheel = (event: WheelEvent) => {
+    if (Math.abs(event.deltaY) < 4) return
+    if (readerFit === 'width') {
+      const camera = useKoharuStore.getState().camera
+      const rect = surface.current?.getBoundingClientRect()
+      const currentSpread = spreadsShown[at]
+      const pageHeight = currentSpread
+        ? Math.max(...currentSpread.map((i) => pages[i]?.size.height ?? 0))
+        : 0
+      const scaledHeight = camera ? pageHeight * camera.zoom : 0
+      const vh = rect?.height ?? 0
+      const fitsVertically = scaledHeight <= vh + 1
+      const atBottom = fitsVertically || (camera !== null && camera.y + scaledHeight <= vh + 2)
+      const atTop = fitsVertically || (camera !== null && camera.y >= -2)
+      const movingPastEdge = (event.deltaY > 0 && atBottom) || (event.deltaY < 0 && atTop)
+
+      if (!movingPastEdge) {
+        overscroll.current = 0
+        send(commands.scroll, event.deltaX, event.deltaY)
+        return
+      }
+      const now = performance.now()
+      if (overscroll.current * event.deltaY < 0) overscroll.current = 0
+      overscroll.current += event.deltaY
+      if (now - wheeling.current >= 300 && Math.abs(overscroll.current) >= 100) {
+        wheeling.current = now
+        overscroll.current = 0
+        turn(event.deltaY > 0 ? 1 : -1)
+      }
+      return
+    }
     const now = performance.now()
-    if (now - wheeling.current < 250 || Math.abs(event.deltaY) < 4) return
+    if (now - wheeling.current < 250) return
     wheeling.current = now
     turn(event.deltaY > 0 ? 1 : -1)
   }
 
-  const flip = () => {
-    const next: Turning = preferred === 'rtl' ? 'ltr' : 'rtl'
-    setPreferred(next)
-    try {
-      window.localStorage.setItem(directionKey, next)
-    } catch {
-      // A viewer without storage keeps it for now only.
-    }
-  }
-
-  const [indicating, setIndicating] = useState(false)
-  const point = (event: PointerEvent) => {
-    const bottom = event.currentTarget.getBoundingClientRect().bottom
-    setIndicating(bottom - event.clientY < indicatorReach)
-  }
-
   return (
-    <div
-      className='relative h-full min-h-0 bg-transparent'
-      onPointerMove={point}
-      onPointerLeave={() => setIndicating(false)}
-    >
+    <>
       <div ref={surface} className='absolute inset-0' onWheel={wheel}>
         <button
           type='button'
@@ -191,75 +715,185 @@ export function Reader() {
           onClick={() => turn(right)}
         />
       </div>
+      <ReaderBar
+        pageLabel={
+          pages.length === 0
+            ? null
+            : `${spread && spread.length > 1 ? `${spread[0] + 1}–${spread[1] + 1}` : index + 1} / ${pages.length}`
+        }
+        sliderMax={Math.max(0, spreadsShown.length - 1)}
+        sliderValue={Math.max(0, at)}
+        onSliderChange={(value) => show(spreadsShown[value])}
+        canSpread={canSpread}
+        spreading={spreading}
+        firstAlone={firstAlone}
+        readerLayout={readerLayout}
+        readerFit={readerFit}
+        original={original}
+        barVisible={barVisible}
+        onBarHoverChange={onBarHoverChange}
+        onLayoutChange={onLayoutChange}
+        onFitChange={onFitChange}
+        onShiftToggle={onShiftToggle}
+        onOriginalToggle={onOriginalToggle}
+        onFlip={onFlip}
+        showDirection={showDirection}
+        preferred={preferred}
+      />
+    </>
+  )
+}
+
+function ReaderBar({
+  pageLabel,
+  sliderMax,
+  sliderValue,
+  onSliderChange,
+  canSpread,
+  spreading,
+  firstAlone,
+  readerLayout,
+  readerFit,
+  original,
+  barVisible,
+  onBarHoverChange,
+  onLayoutChange,
+  onFitChange,
+  onShiftToggle,
+  onOriginalToggle,
+  onFlip,
+  showDirection,
+  preferred,
+}: BarSharedProps & {
+  pageLabel: string | null
+  sliderMax: number
+  sliderValue: number
+  onSliderChange: (value: number) => void
+  spreading: boolean
+  firstAlone: boolean
+  onShiftToggle?: () => void
+}) {
+  const { t } = useTranslation()
+  const activeLayout: ReaderLayout =
+    readerLayout === 'spread' && !canSpread ? 'single' : readerLayout
+
+  const buttonClass =
+    'h-6 shrink-0 gap-1 px-2 text-[11px] font-normal text-foreground/80 hover:bg-foreground/[0.08] hover:text-foreground aria-pressed:bg-primary/15 aria-pressed:font-medium aria-pressed:text-primary'
+
+  return (
+    <div
+      className={cn(
+        'pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3 transition-opacity duration-150',
+        barVisible ? 'opacity-100' : 'opacity-0 focus-within:opacity-100',
+      )}
+    >
       <div
+        data-testid='reader-bar'
+        onPointerEnter={() => onBarHoverChange(true)}
+        onPointerLeave={() => onBarHoverChange(false)}
         className={cn(
-          'pointer-events-none absolute inset-x-0 bottom-3 flex justify-center transition-opacity duration-150',
-          indicating ? 'opacity-100' : 'opacity-0 focus-within:opacity-100',
+          'flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
+          barVisible && 'pointer-events-auto',
         )}
       >
-        <div
-          className={cn(
-            'flex items-center gap-2 rounded-full border border-border/60 bg-[var(--surface-panel)]/90 px-3 py-1 text-[10px] text-muted-foreground shadow-sm backdrop-blur',
-            indicating && 'pointer-events-auto',
-          )}
-        >
-          <span className='shrink-0 tabular-nums'>
-            {pages.length === 0
-              ? t('reader.noPages')
-              : `${spread && spread.length > 1 ? `${spread[0] + 1}–${spread[1] + 1}` : index + 1} / ${pages.length}`}
-          </span>
-          {spreadsShown.length > 1 && at >= 0 && (
+        <span className='shrink-0 font-medium text-foreground tabular-nums'>
+          {pageLabel ?? t('reader.noPages')}
+        </span>
+        {sliderMax > 0 && (
+          <div className='w-28 shrink-0 px-1'>
             <Slider
               aria-label={t('reader.jumpToPage')}
               min={0}
-              max={spreadsShown.length - 1}
+              max={sliderMax}
               step={1}
-              value={at}
-              className='w-28 shrink-0 [&_[data-slot=slider-thumb]]:size-2.5'
-              onValueChange={(value) => show(spreadsShown[value])}
+              value={sliderValue}
+              className='[&_[data-slot=slider-thumb]]:size-2.5'
+              onValueChange={onSliderChange}
             />
-          )}
-          {canSpread && (
-            <Button
-              size='sm'
-              variant='ghost'
-              className='h-6 gap-1 px-2 text-[10px] aria-pressed:bg-foreground/[0.07] aria-pressed:text-foreground'
-              aria-pressed={readerSpread}
-              onClick={() => setReaderSpread(!readerSpread)}
-            >
-              {readerSpread ? <Columns2 className='size-3' /> : <File className='size-3' />}
-              {readerSpread ? t('reader.spread') : t('reader.singlePage')}
-            </Button>
-          )}
-          {spreading && (
-            <Button
-              size='sm'
-              variant='ghost'
-              className='h-6 gap-1 px-2 text-[10px] aria-pressed:bg-foreground/[0.07] aria-pressed:text-foreground'
-              aria-pressed={firstAlone}
-              onClick={() => setShifted(!shifted)}
-            >
-              <BookOpen className='size-3' />
-              {t('reader.coverAlone')}
-            </Button>
-          )}
+          </div>
+        )}
+        <span className='mx-0.5 h-3.5 w-px shrink-0 bg-border' aria-hidden='true' />
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className={buttonClass}
+          aria-pressed={activeLayout === 'continuous'}
+          onClick={() => onLayoutChange('continuous')}
+        >
+          <GalleryVertical className='size-3.5' />
+          {t('reader.continuous')}
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className={buttonClass}
+          aria-pressed={activeLayout === 'single'}
+          onClick={() => onLayoutChange('single')}
+        >
+          <File className='size-3.5' />
+          {t('reader.singlePage')}
+        </Button>
+        {canSpread && (
           <Button
+            type='button'
             size='sm'
             variant='ghost'
-            className='h-6 gap-1 px-2 text-[10px] aria-pressed:bg-foreground/[0.07] aria-pressed:text-foreground'
-            aria-pressed={original}
-            onClick={() => setOriginal(!original)}
+            className={buttonClass}
+            aria-pressed={activeLayout === 'spread'}
+            onClick={() => onLayoutChange('spread')}
           >
-            <Eye className='size-3' />
-            {t('menu.original')}
+            <Columns2 className='size-3.5' />
+            {t('reader.spread')}
           </Button>
-          {!reading?.direction && (
-            <Button size='sm' variant='ghost' className='h-6 gap-1 px-2 text-[10px]' onClick={flip}>
-              <ArrowLeftRight className='size-3' />
-              {preferred === 'rtl' ? t('reader.rtl') : t('reader.ltr')}
-            </Button>
+        )}
+        <span className='mx-0.5 h-3.5 w-px shrink-0 bg-border' aria-hidden='true' />
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className={buttonClass}
+          aria-pressed={readerFit === 'width'}
+          onClick={() => onFitChange(readerFit === 'width' ? 'window' : 'width')}
+        >
+          {readerFit === 'width' ? (
+            <MoveHorizontal className='size-3.5' />
+          ) : (
+            <Maximize2 className='size-3.5' />
           )}
-        </div>
+          {readerFit === 'width' ? t('menu.fitWidth') : t('menu.fit')}
+        </Button>
+        {spreading && onShiftToggle && (
+          <Button
+            type='button'
+            size='sm'
+            variant='ghost'
+            className={buttonClass}
+            aria-pressed={firstAlone}
+            onClick={onShiftToggle}
+          >
+            <BookOpen className='size-3.5' />
+            {t('reader.coverAlone')}
+          </Button>
+        )}
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className={buttonClass}
+          aria-pressed={original}
+          onClick={onOriginalToggle}
+        >
+          <Eye className='size-3.5' />
+          {t('menu.original')}
+        </Button>
+        {showDirection && (
+          <Button type='button' size='sm' variant='ghost' className={buttonClass} onClick={onFlip}>
+            <ArrowLeftRight className='size-3.5' />
+            {preferred === 'rtl' ? t('reader.rtl') : t('reader.ltr')}
+          </Button>
+        )}
       </div>
     </div>
   )

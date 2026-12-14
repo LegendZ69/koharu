@@ -2,18 +2,54 @@
 
 import { useMutation } from '@tanstack/react-query'
 import { Channel } from '@tauri-apps/api/core'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronRight, Square, SquarePen, X } from 'lucide-react'
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  KeyRound,
+  Settings,
+  Square,
+  SquarePen,
+  X,
+} from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
 import { Markdown } from '@/components/controls/Markdown'
 import { ModelPicker } from '@/components/controls/ModelPicker'
+import {
+  GoogleFields,
+  KeyField,
+  SignInField,
+  patchProviderEndpoint,
+} from '@/components/preferences/ProviderPreferences'
 import { useConversation, type Part, type Turn } from '@/lib/agent'
 import { modelName, REASONING } from '@/lib/models'
-import { send, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
+import {
+  modelsKey,
+  preferencesKey,
+  queryClient,
+  send,
+  useModels,
+  usePreferences,
+  useSavePreferences,
+  useVendors,
+} from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, type AgentConfig, type AgentEvent, type Event } from '@koharu/ipc/protocol'
+import { vendorName, vendorTraits } from '@/lib/vendors'
+import {
+  commands,
+  type AgentConfig,
+  type AgentEvent,
+  type Endpoint,
+  type Event,
+  type Model,
+  type Preferences,
+  type Vendor,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -27,6 +63,31 @@ import { Textarea } from '@koharu/ui/components/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
 
+const QUICK_PROVIDERS = [
+  { name: 'anthropic', subtitle: 'Claude' },
+  { name: 'gcp.gemini', subtitle: null },
+  { name: 'vertexai', subtitle: 'Gemini · Claude · DeepSeek' },
+  { name: 'deepseek', subtitle: null },
+  { name: 'chatgpt', subtitle: 'Codex' },
+] as const
+
+/** Picks a sensible default tool-capable model from `vendor` after quick-connecting it. */
+function pickDefaultModel(models: Model[], vendor: string): Model | undefined {
+  const candidates = models.filter((candidate) => candidate.tools && candidate.vendor === vendor)
+  if (candidates.length === 0) return undefined
+  const preferred: Record<string, RegExp[]> = {
+    anthropic: [/claude-sonnet-4-6/, /claude-sonnet-5/, /claude-opus-4-6/, /claude-sonnet/],
+    'gcp.gemini': [/gemini-3/, /gemini-2\.5-pro/, /gemini-2\.5-flash/],
+    vertexai: [/gemini-3/, /gemini-2\.5-flash/, /claude-sonnet-4-6/],
+    deepseek: [/deepseek-chat/, /deepseek-v4-flash/, /deepseek-flash/],
+  }
+  for (const pattern of preferred[vendor] ?? []) {
+    const match = candidates.find((candidate) => pattern.test(candidate.reference))
+    if (match) return match
+  }
+  return candidates[0]
+}
+
 /** The in-app agent's conversation about the open project, as Claude Desktop and Codex lay a chat
  * out: the user's messages in bubbles, the agent's replies as plain text with its thinking and
  * tool calls folded beside them, and a composer holding the model, its reasoning, and New chat. */
@@ -34,9 +95,13 @@ export function AgentPanel() {
   const { t } = useTranslation()
   const { turns, prompt, running } = useConversation()
   const shown = useKoharuStore((state) => state.panel === 'agent')
+  const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
   const [choosing, setChoosing] = useState(false)
+  const [showConnect, setShowConnect] = useState(false)
   const busy = turns.some((turn) => turn.role === 'assistant' && turn.state === 'running')
-  const models = (useModels().data ?? []).filter((model) => model.tools)
+  const modelsQuery = useModels()
+  const models = (modelsQuery.data ?? []).filter((model) => model.tools)
+  const vendors = useVendors().data ?? []
   const preferences = usePreferences().data
   const save = useSavePreferences()
   const list = useRef<HTMLDivElement>(null)
@@ -68,6 +133,7 @@ export function AgentPanel() {
   const model = config.model ?? null
   const picker =
     'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
+  const showQuickConnect = !model || showConnect
 
   return (
     <div className='flex min-h-0 flex-1 flex-col'>
@@ -99,14 +165,45 @@ export function AgentPanel() {
             )}
           </div>
         ) : (
-          <div className='grid min-h-72 place-items-center px-6 text-center'>
-            <div>
+          <div className='grid min-h-72 content-center gap-4 px-2 py-4 text-center'>
+            <div className='px-2'>
               <Bot className='mx-auto size-6 text-primary' />
               <h3 className='mt-3 text-sm font-semibold'>{t('agent.emptyTitle')}</h3>
               <p className='mx-auto mt-1.5 max-w-60 text-[11px] leading-4 text-muted-foreground'>
                 {t('agent.emptyDescription')}
               </p>
             </div>
+            {showQuickConnect ? (
+              <QuickConnectCard
+                vendors={vendors}
+                preferences={preferences}
+                closable={Boolean(model)}
+                onClose={() => setShowConnect(false)}
+                onEndpointChange={(vendor, patch) => {
+                  const latest =
+                    queryClient.getQueryData<Preferences>(preferencesKey) ?? preferences
+                  save.mutate({
+                    ...latest,
+                    providers: patchProviderEndpoint(latest.providers, vendor, patch),
+                  })
+                }}
+                onConnected={(vendor) => void handleVendorConnected(vendor)}
+                onOpenAllProviders={() => setSettingsOpen(true, 'providers')}
+              />
+            ) : (
+              <div className='flex justify-center'>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className='h-7 gap-1.5 text-[11px]'
+                  onClick={() => setShowConnect(true)}
+                >
+                  <KeyRound className='size-3' />
+                  {t('agent.connectProviders')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </ScrollArea>
@@ -128,7 +225,13 @@ export function AgentPanel() {
             }}
           />
           <div className='flex min-w-0 items-center gap-0.5 pt-1'>
-            <Popover open={choosing} onOpenChange={setChoosing}>
+            <Popover
+              open={choosing}
+              onOpenChange={(next) => {
+                setChoosing(next)
+                if (next) void modelsQuery.refetch()
+              }}
+            >
               <PopoverTrigger
                 type='button'
                 aria-label={t('agent.model')}
@@ -151,11 +254,28 @@ export function AgentPanel() {
                 <ModelPicker
                   value={model}
                   models={models}
+                  loading={modelsQuery.isFetching}
                   onSelect={(next) => {
                     setChoosing(false)
                     saveConfig({ ...config, model: next })
                   }}
                 />
+                <div className='mt-1 border-t border-border/60 pt-1'>
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='sm'
+                    className='h-7 w-full justify-start gap-2 rounded-md px-2 text-[11px] font-normal text-muted-foreground hover:text-foreground'
+                    onClick={() => {
+                      setChoosing(false)
+                      if (turns.length === 0) setShowConnect(true)
+                      else setSettingsOpen(true, 'providers')
+                    }}
+                  >
+                    <KeyRound className='size-3.5' />
+                    {t('agent.connectProviders')}
+                  </Button>
+                </div>
               </PopoverContent>
             </Popover>
             <Choice
@@ -221,7 +341,22 @@ export function AgentPanel() {
   )
 
   function saveConfig(agent: AgentConfig) {
-    if (preferences) save.mutate({ ...preferences, agent })
+    const latest = queryClient.getQueryData<Preferences>(preferencesKey) ?? preferences
+    if (latest) save.mutate({ ...latest, agent })
+  }
+
+  async function handleVendorConnected(vendor: string) {
+    const fresh = await queryClient.fetchQuery({
+      queryKey: modelsKey,
+      queryFn: () => commands.listModels(),
+    })
+    const latest = queryClient.getQueryData<Preferences>(preferencesKey) ?? preferences
+    if (!latest || latest.agent.model) return
+    const picked = pickDefaultModel(fresh, vendor)
+    if (picked) {
+      save.mutate({ ...latest, agent: { ...latest.agent, model: picked.reference } })
+      setShowConnect(false)
+    }
   }
 
   function cancel() {
@@ -299,6 +434,134 @@ export function AgentPanel() {
       }))
     }
   }
+}
+
+/** Inline provider quick-connect card for the Agent panel: lets the user connect Claude, Gemini,
+ * Vertex AI, DeepSeek, or ChatGPT directly without leaving the editor, or jump to all providers. */
+function QuickConnectCard({
+  vendors,
+  preferences,
+  closable,
+  onClose,
+  onEndpointChange,
+  onConnected,
+  onOpenAllProviders,
+}: {
+  vendors: Vendor[]
+  preferences: Preferences
+  closable: boolean
+  onClose: () => void
+  onEndpointChange: (vendor: string, patch: Endpoint) => void
+  onConnected: (vendor: string) => void
+  onOpenAllProviders: () => void
+}) {
+  const { t } = useTranslation()
+  const [expanded, setExpanded] = useState<string | null>(null)
+  const statusByName = new Map(vendors.map((vendor) => [vendor.name, vendor]))
+
+  return (
+    <div className='min-w-0 rounded-xl border border-border/80 bg-background/70 text-left'>
+      <div className='flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2'>
+        <span className='truncate text-[11px] font-semibold'>{t('agent.connectTitle')}</span>
+        {closable && (
+          <Button
+            type='button'
+            variant='ghost'
+            size='icon-sm'
+            aria-label={t('common.cancel')}
+            className='size-5 shrink-0 text-muted-foreground hover:text-foreground'
+            onClick={onClose}
+          >
+            <X className='size-3' />
+          </Button>
+        )}
+      </div>
+      <div className='divide-y divide-border/60'>
+        {QUICK_PROVIDERS.map(({ name, subtitle }) => {
+          const vendor = statusByName.get(name) ?? { name, connected: false }
+          const traits = vendorTraits[name] ?? {}
+          const open = expanded === name
+          const title = vendorName(name, t)
+          return (
+            <div key={name} className='min-w-0'>
+              <button
+                type='button'
+                aria-expanded={open}
+                className='flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left transition-colors outline-none hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring/40'
+                onClick={() => setExpanded(open ? null : name)}
+              >
+                <div className='min-w-0 flex-1'>
+                  <div className='truncate text-[11px] font-medium text-foreground'>{title}</div>
+                  {subtitle && (
+                    <div className='truncate text-[10px] text-muted-foreground'>{subtitle}</div>
+                  )}
+                </div>
+                {vendor.connected && (
+                  <span className='inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-medium text-emerald-600 dark:text-emerald-400'>
+                    <Check className='size-2.5' />
+                    {t('settings.providers.configured')}
+                  </span>
+                )}
+                <ChevronRight
+                  className={cn(
+                    'size-3.5 shrink-0 text-muted-foreground transition-transform',
+                    open && 'rotate-90',
+                  )}
+                />
+              </button>
+              {open && (
+                <div className='border-t border-border/40 bg-muted/25 px-3 py-2.5'>
+                  {traits.signsIn ? (
+                    <SignInField
+                      vendor={vendor}
+                      compact
+                      onConnected={() => {
+                        setExpanded(null)
+                        onConnected(name)
+                      }}
+                    />
+                  ) : traits.googleAuth ? (
+                    <GoogleFields
+                      vendor={vendor}
+                      endpoint={preferences.providers[name]}
+                      showProjectLocation={Boolean(traits.vertex)}
+                      compact
+                      onEndpointChange={(patch) => onEndpointChange(name, patch)}
+                      onConnected={() => {
+                        setExpanded(null)
+                        onConnected(name)
+                      }}
+                    />
+                  ) : (
+                    <KeyField
+                      vendor={vendor}
+                      compact
+                      onConnected={() => {
+                        setExpanded(null)
+                        onConnected(name)
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className='border-t border-border/60 p-1'>
+        <Button
+          type='button'
+          variant='ghost'
+          size='sm'
+          className='h-7 w-full justify-start gap-2 rounded-lg px-2 text-[11px] font-normal text-muted-foreground hover:text-foreground'
+          onClick={onOpenAllProviders}
+        >
+          <Settings className='size-3.5' />
+          {t('agent.allProviders')}
+        </Button>
+      </div>
+    </div>
+  )
 }
 
 /** `parts` with `event` told: text and reasoning run on in their part, and a tool's end settles

@@ -1,6 +1,6 @@
 'use client'
 
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -13,6 +13,8 @@ import {
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
 import { detectors, inpainters, modelName, REASONING, recognizers, vendorOf } from '@/lib/models'
+import { useDefaultPrompts } from '@/lib/queries'
+import { useKoharuStore } from '@/lib/store'
 import { languageNames } from '@/lib/translation'
 import { vendorName } from '@/lib/vendors'
 import type {
@@ -25,6 +27,7 @@ import type {
   TranslatorConfig,
 } from '@koharu/ipc/protocol'
 import { Badge } from '@koharu/ui/components/badge'
+import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
   CollapsibleContent,
@@ -43,13 +46,19 @@ type StageName = 'detect' | 'recognize' | 'inpaint' | 'translate'
 export function PipelinePreferences({
   value,
   models,
+  modelsLoading = false,
+  onRefreshModels,
   onChange,
 }: {
   value: PipelineConfig
   models: Model[]
+  modelsLoading?: boolean
+  onRefreshModels?: () => void
   onChange: (value: PipelineConfig) => void
 }) {
   const { t } = useTranslation()
+  const defaults = useDefaultPrompts().data
+  const setSettingsTab = useKoharuStore((state) => state.setSettingsTab)
   const detector = value.detector ?? {}
   const inpainter = value.inpainter ?? {}
   const translator = value.translator ?? {}
@@ -174,11 +183,31 @@ export function PipelinePreferences({
           description={t('settings.pipeline.options.promptDescription')}
           align='start'
         >
-          <TextBox
-            label={t('settings.pipeline.options.prompt')}
-            value={inpainter.prompt ?? ''}
-            onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
-          />
+          <div className='space-y-1.5'>
+            <TextBox
+              label={t('settings.pipeline.options.prompt')}
+              value={inpainter.prompt ?? defaults?.inpaint ?? ''}
+              onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
+            />
+            {defaults?.inpaint &&
+              inpainter.prompt != null &&
+              inpainter.prompt.trim() !== defaults.inpaint.trim() && (
+                <div className='flex justify-end'>
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='xs'
+                    className='h-5 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground'
+                    onClick={() =>
+                      onChange({ ...value, inpainter: { ...inpainter, prompt: defaults.inpaint } })
+                    }
+                  >
+                    <RotateCcw className='size-2.5' />
+                    {t('settings.translation.resetPrompt')}
+                  </Button>
+                </div>
+              )}
+          </div>
         </PreferenceRow>
       </Stage>
       <Stage
@@ -187,6 +216,8 @@ export function PipelinePreferences({
           <TranslatorModel
             value={translator.model ?? ''}
             models={models}
+            loading={modelsLoading}
+            onOpen={onRefreshModels}
             label={t('settings.pipeline.modelLabel', {
               stage: t('settings.pipeline.stages.translate.title'),
             })}
@@ -196,6 +227,7 @@ export function PipelinePreferences({
       >
         <TranslatorOptions
           value={translator}
+          onOpenAdvanced={() => setSettingsTab('translation')}
           onChange={(next) => onChange({ ...value, translator: next })}
         />
       </Stage>
@@ -253,18 +285,28 @@ function ModelSelect<Model extends Detector | Recognizer | Inpainter>({
 function TranslatorModel({
   value,
   models,
+  loading = false,
+  onOpen,
   label,
   onChange,
 }: {
   value: string
   models: Model[]
+  loading?: boolean
+  onOpen?: () => void
   label: string
   onChange: (model: string) => void
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (next) onOpen?.()
+      }}
+    >
       <PopoverTrigger
         type='button'
         aria-label={label}
@@ -290,6 +332,7 @@ function TranslatorModel({
         <ModelPicker
           value={value}
           models={models}
+          loading={loading}
           onSelect={(reference) => {
             onChange(reference)
             setOpen(false)
@@ -305,9 +348,11 @@ function TranslatorModel({
  * which Koharu adds to its own fixed system prompt. */
 function TranslatorOptions({
   value,
+  onOpenAdvanced,
   onChange,
 }: {
   value: TranslatorConfig
+  onOpenAdvanced: () => void
   onChange: (value: TranslatorConfig) => void
 }) {
   const { t, i18n } = useTranslation()
@@ -398,11 +443,24 @@ function TranslatorOptions({
         description={t('settings.pipeline.translator.instructionsDescription')}
         align='start'
       >
-        <TextBox
-          label={t('settings.pipeline.translator.instructions')}
-          value={value.instructions ?? ''}
-          onChange={(instructions) => onChange({ ...value, instructions })}
-        />
+        <div className='space-y-2'>
+          <TextBox
+            label={t('settings.pipeline.translator.instructions')}
+            value={value.instructions ?? ''}
+            onChange={(instructions) => onChange({ ...value, instructions })}
+          />
+          <div className='flex justify-end'>
+            <Button
+              type='button'
+              variant='link'
+              size='xs'
+              className='h-auto p-0 text-[11px]'
+              onClick={onOpenAdvanced}
+            >
+              {t('settings.pipeline.translator.moreSettings')}
+            </Button>
+          </div>
+        </div>
       </PreferenceRow>
     </>
   )
