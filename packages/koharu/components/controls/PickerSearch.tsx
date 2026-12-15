@@ -21,10 +21,12 @@ const searchLine =
 export function PickerSearch({
   query,
   label,
+  className,
   onClear,
 }: {
   query: string
   label: string
+  className?: string
   onClear: () => void
 }) {
   return (
@@ -33,7 +35,7 @@ export function PickerSearch({
       showTrigger={false}
       aria-label={label}
       placeholder={label}
-      className={cn(searchLine, '[&_input]:h-7 [&_input]:px-0 [&_input]:text-[11px]')}
+      className={cn(searchLine, '[&_input]:h-7 [&_input]:px-0 [&_input]:text-[11px]', className)}
     >
       <SearchAddons query={query} onClear={onClear} />
     </ComboboxInput>

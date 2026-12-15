@@ -291,9 +291,9 @@ impl App {
                     app.emit(events::RESOURCES, snapshot);
                 }
                 let interval = if busy {
-                    std::time::Duration::from_millis(600)
-                } else {
                     std::time::Duration::from_millis(2000)
+                } else {
+                    std::time::Duration::from_millis(5000)
                 };
                 tokio::time::sleep(interval).await;
             }
@@ -394,6 +394,19 @@ impl App {
         self.find_project_window(name).is_some()
     }
 
+    /// Lightweight stats for managed project `name` if it is currently open in
+    /// any window (whose exclusive SQLite lock prevents read-only disk reads).
+    pub fn open_project_stats(&self, name: &str) -> Option<koharu_scene::ProjectFileStats> {
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces.into_iter().find_map(|ws| {
+            let guard = ws.project.lock();
+            let project = guard.as_ref()?;
+            (project.name == name)
+                .then(|| project.session.lock().stats().ok())
+                .flatten()
+        })
+    }
+
     /// Brings window `label` forward and focuses it.
     pub fn focus_window(&self, label: &str) {
         if let Some(window) = self
@@ -480,53 +493,64 @@ impl App {
     /// Opens `files` from OS double-click / Open With in the active window (or
     /// focuses the window that already holds the `.khr` project).
     pub fn opened(self: &Arc<Self>, files: impl IntoIterator<Item = PathBuf>) {
-        let (projects, pages): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
-            file.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
-                || crate::legacy::is_legacy_project_dir(file)
-        });
+        let files: Vec<PathBuf> = files.into_iter().collect();
+        if files.is_empty() {
+            return;
+        }
         let app = Arc::clone(self);
         tauri::async_runtime::spawn_blocking(move || {
             let _one_at_a_time = app.opening.lock();
-            let stem = |path: &PathBuf| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            let open = || -> Result<()> {
-                let mut target = app.active_label();
-                if let Some(path) = projects.last() {
-                    if crate::legacy::is_legacy_project_dir(path) {
-                        let (name, session) = app.library.import_legacy_dir(path)?;
-                        app.open(&target, name, session)?;
-                    } else if let Some(owner) = app.find_project_path_window(path) {
-                        app.focus_window(&owner);
-                        target = owner;
-                    } else {
-                        app.open(&target, stem(path), app.library.load(path)?)?;
-                    }
-                }
-                if let Some(first) = pages.first() {
-                    let ws = app.workspace(&target);
-                    if ws.project.lock().is_none() {
-                        let name = stem(first);
-                        if let Some(owner) = app.find_project_window(&name) {
-                            app.focus_window(&owner);
-                            target = owner;
-                        } else {
-                            let session = app.library.open_or_create(&name)?;
-                            app.open(&target, name, session)?;
-                        }
-                    }
-                    import::from_paths(&app, &target, pages)?;
-                }
-                Ok(())
-            };
-            if let Err(error) = open() {
+            let target = app.active_label();
+            if let Err(error) = app.open_paths(&target, files) {
                 tracing::warn!("couldn't open what the system asked: {error:#}");
             }
         });
+    }
+
+    /// Opens dropped or system-opened `.khr` / legacy `.khrproj` projects and
+    /// imports any dropped images, archives, PDFs, or folders into window `label`.
+    pub fn open_paths(self: &Arc<Self>, label: &str, paths: Vec<PathBuf>) -> Result<()> {
+        let (projects, pages): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .map(import::resolve_path)
+            .partition(|file| {
+                file.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+                    || crate::legacy::is_legacy_project_dir(file)
+            });
+        let stem = |path: &Path| {
+            path.file_stem()
+                .or_else(|| path.file_name())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut target = label.to_owned();
+        if let Some(path) = projects.last() {
+            if crate::legacy::is_legacy_project_dir(path) {
+                let (name, session) = self.library.import_legacy_dir(path)?;
+                self.open(&target, name, session)?;
+            } else if let Some(owner) = self.find_project_path_window(path) {
+                self.focus_window(&owner);
+                target = owner;
+            } else {
+                self.open(&target, stem(path), self.library.load(path)?)?;
+            }
+        }
+        if !pages.is_empty() {
+            let raw_name = import::default_project_name(&pages);
+            let loaded = import::read_paths(pages)?;
+            let needs_project = self.workspace(&target).project.lock().is_none();
+            if needs_project {
+                if loaded.is_empty() {
+                    anyhow::bail!("there are no pages to import");
+                }
+                let (name, session) = self.library.create_unique(&raw_name)?;
+                self.open(&target, name, session)?;
+            }
+            import::add(self, &target, loaded)?;
+        }
+        Ok(())
     }
 
     /// Opens managed project `name` in window `label`, or focuses whichever

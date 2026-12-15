@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     io::Write as _,
     path::{Component, Path, PathBuf},
-    sync::LazyLock,
+    sync::{LazyLock, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -490,10 +490,10 @@ impl UpdateManager {
             RepoKind::Upstream => Some(upstream_updater_pubkey(handle)),
         };
 
-        let compare_url = format!(
-            "https://api.github.com/repos/{owner}/{name}/compare/{base}...{head}"
-        );
-        let releases_url = format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=50");
+        let compare_url =
+            format!("https://api.github.com/repos/{owner}/{name}/compare/{base}...{head}");
+        let releases_url =
+            format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=50");
 
         let (compare_res, releases_res) = tokio::join!(
             github_get_json::<GitHubCompareFull>(&client, &compare_url),
@@ -557,7 +557,8 @@ impl UpdateManager {
             }
             Err((_, github_err)) => {
                 if let Some(dir) = build.workspace_dir.as_deref()
-                    && let Ok(local) = local_git_changelog(Path::new(dir), repo, &base, &head, filtered_releases)
+                    && let Ok(local) =
+                        local_git_changelog(Path::new(dir), repo, &base, &head, filtered_releases)
                 {
                     return Ok(local);
                 }
@@ -1038,14 +1039,45 @@ impl From<GitHubCommitItem> for CommitInfo {
 static ETAG_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, (String, Vec<u8>)>>> =
     LazyLock::new(Default::default);
 
+/// Cached GitHub auth token resolved from `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
+static GITHUB_TOKEN_CACHE: OnceLock<Option<String>> = OnceLock::new();
+
+fn github_token() -> Option<&'static str> {
+    GITHUB_TOKEN_CACHE
+        .get_or_init(|| {
+            if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
+                && !token.trim().is_empty()
+            {
+                return Some(token.trim().to_owned());
+            }
+            for bin in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+                if let Ok(output) = std::process::Command::new(bin)
+                    .args(["auth", "token"])
+                    .output()
+                    && output.status.success()
+                {
+                    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    if !token.is_empty() {
+                        return Some(token);
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+fn push_unique_error(errors: &mut Vec<String>, message: String) {
+    if !errors.iter().any(|existing| existing == &message) {
+        errors.push(message);
+    }
+}
+
 async fn github_get_json<T: for<'de> Deserialize<'de>>(
     client: &reqwest::Client,
     url: &str,
 ) -> std::result::Result<T, (Option<StatusCode>, anyhow::Error)> {
-    let cached_etag = ETAG_CACHE
-        .lock()
-        .get(url)
-        .map(|(etag, _)| etag.clone());
+    let cached_etag = ETAG_CACHE.lock().get(url).map(|(etag, _)| etag.clone());
     let mut req = client
         .get(url)
         .header("Accept", "application/vnd.github+json")
@@ -1053,18 +1085,13 @@ async fn github_get_json<T: for<'de> Deserialize<'de>>(
     if let Some(etag) = cached_etag.as_deref() {
         req = req.header("If-None-Match", etag);
     }
-    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
-        && !token.trim().is_empty()
-    {
-        req = req.bearer_auth(token.trim());
+    if let Some(token) = github_token() {
+        req = req.bearer_auth(token);
     }
     let response = req.send().await.map_err(|e| (None, e.into()))?;
     let status = response.status();
     if status == StatusCode::NOT_MODIFIED {
-        let cached_bytes = ETAG_CACHE
-            .lock()
-            .get(url)
-            .map(|(_, bytes)| bytes.clone());
+        let cached_bytes = ETAG_CACHE.lock().get(url).map(|(_, bytes)| bytes.clone());
         if let Some(bytes) = cached_bytes {
             return serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()));
         }
@@ -1075,6 +1102,14 @@ async fn github_get_json<T: for<'de> Deserialize<'de>>(
             .ok()
             .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
             .unwrap_or(text);
+        if status == StatusCode::FORBIDDEN && detail.to_ascii_lowercase().contains("rate limit") {
+            return Err((
+                Some(status),
+                anyhow!(
+                    "GitHub API rate limit exceeded. Sign in with `gh auth login` or set GITHUB_TOKEN to raise the limit."
+                ),
+            ));
+        }
         return Err((
             Some(status),
             anyhow!("GitHub API error ({status}): {detail}"),
@@ -1158,17 +1193,17 @@ async fn fetch_repo_info(
     let commits = match commits_res {
         Ok(items) => items.into_iter().map(CommitInfo::from).collect::<Vec<_>>(),
         Err((_, err)) => {
-            errors.push(err.to_string());
+            push_unique_error(&mut errors, err.to_string());
             Vec::new()
         }
     };
 
-    let commit_check = if !commits.is_empty() {
+    let mut commit_check = if !commits.is_empty() {
         match reference_sha {
             Some(sha) => match compare_commits(client, repo, sha, &commits).await {
                 Ok(check) => Some(check),
                 Err(err) => {
-                    errors.push(err.to_string());
+                    push_unique_error(&mut errors, err.to_string());
                     commits.first().cloned().map(|latest| CommitCheck {
                         latest,
                         status: CommitComparisonStatus::Unknown,
@@ -1192,10 +1227,22 @@ async fn fetch_repo_info(
         None
     };
 
+    if commit_check.is_none()
+        && let Some(dir) = build.workspace_dir.as_deref()
+        && let Ok(local) = local_git_recent_commits(Path::new(dir), repo, reference_sha)
+    {
+        commit_check = Some(local);
+        if repo == RepoKind::Fork {
+            errors.clear();
+        }
+    }
+
     let raw_releases = match releases_res {
         Ok(items) => items,
         Err((_, err)) => {
-            errors.push(err.to_string());
+            if !(repo == RepoKind::Fork && commit_check.is_some()) {
+                push_unique_error(&mut errors, err.to_string());
+            }
             Vec::new()
         }
     };
@@ -1435,8 +1482,14 @@ fn is_release_newer_than_build(
         }
     }
     match (
-        release.published_at.as_deref().and_then(parse_rfc3339_utc_secs),
-        build.commit_date.as_deref().and_then(parse_rfc3339_utc_secs),
+        release
+            .published_at
+            .as_deref()
+            .and_then(parse_rfc3339_utc_secs),
+        build
+            .commit_date
+            .as_deref()
+            .and_then(parse_rfc3339_utc_secs),
     ) {
         (Some(published), Some(commit_date)) => published > commit_date,
         _ => false,
@@ -2521,6 +2574,107 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn local_git_recent_commits(
+    dir: &Path,
+    repo: RepoKind,
+    reference_sha: Option<&str>,
+) -> Result<CommitCheck> {
+    let (owner, name, branch) = repo.owner_repo();
+    let candidates: Vec<String> = match repo {
+        RepoKind::Fork => vec![
+            format!("origin/{branch}"),
+            branch.to_owned(),
+            "HEAD".to_owned(),
+        ],
+        RepoKind::Upstream => vec![format!("upstream/{branch}"), format!("origin/{branch}")],
+    };
+    let target_ref = candidates
+        .into_iter()
+        .find(|candidate| run_git(dir, &["rev-parse", "--verify", candidate]).is_ok())
+        .context("local repository has no matching branch ref")?;
+    let log_out = run_git(
+        dir,
+        &[
+            "log",
+            "-n",
+            "20",
+            "--format=%H%x1f%s%x1f%b%x1f%an%x1f%cI%x1e",
+            &target_ref,
+        ],
+    )?;
+    let recent_commits: Vec<CommitInfo> = log_out
+        .split('\x1e')
+        .filter_map(|rec| {
+            let rec = rec.trim();
+            if rec.is_empty() {
+                return None;
+            }
+            let fields: Vec<&str> = rec.split('\x1f').collect();
+            if fields.len() < 5 {
+                return None;
+            }
+            let sha = fields[0].trim().to_owned();
+            Some(CommitInfo {
+                short_sha: sha.chars().take(7).collect(),
+                url: format!("https://github.com/{owner}/{name}/commit/{sha}"),
+                sha,
+                message: fields[1].trim().to_owned(),
+                body: non_empty(fields[2]),
+                author: fields[3].trim().to_owned(),
+                date: fields[4].trim().to_owned(),
+            })
+        })
+        .collect();
+    let latest = recent_commits
+        .first()
+        .cloned()
+        .context("local git log returned no commits")?;
+    let (status, behind_by, ahead_by) = match reference_sha {
+        Some(sha) if sha_matches(sha, &latest.sha) => {
+            (CommitComparisonStatus::UpToDate, Some(0), Some(0))
+        }
+        Some(sha) => match run_git(
+            dir,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{sha}...{target_ref}"),
+            ],
+        ) {
+            Ok(counts) => {
+                let mut parts = counts.split_whitespace();
+                let ahead = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let behind = parts
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let status = match (ahead, behind) {
+                    (0, 0) => CommitComparisonStatus::UpToDate,
+                    (0, b) if b > 0 => CommitComparisonStatus::Behind,
+                    (a, 0) if a > 0 => CommitComparisonStatus::Ahead,
+                    _ => CommitComparisonStatus::Diverged,
+                };
+                (status, Some(behind), Some(ahead))
+            }
+            Err(_) => (CommitComparisonStatus::Unknown, None, None),
+        },
+        None => (CommitComparisonStatus::Unknown, None, None),
+    };
+    Ok(CommitCheck {
+        latest,
+        status,
+        behind_by,
+        ahead_by,
+        compare_url: reference_sha
+            .map(|sha| format!("https://github.com/{owner}/{name}/compare/{sha}...{branch}")),
+        recent_commits,
+    })
+}
+
 fn local_git_changelog(
     dir: &Path,
     repo: RepoKind,
@@ -2538,7 +2692,15 @@ fn local_git_changelog(
         head.to_owned()
     };
     let range = format!("{base}..{target_ref}");
-    let counts = run_git(dir, &["rev-list", "--left-right", "--count", &format!("{base}...{target_ref}")])?;
+    let counts = run_git(
+        dir,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...{target_ref}"),
+        ],
+    )?;
     let mut parts = counts.split_whitespace();
     let behind_by = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let ahead_by = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -2583,8 +2745,11 @@ fn local_git_changelog(
         })
         .collect();
 
-    let numstat = run_git(dir, &["diff", "--numstat", &format!("{base}...{target_ref}")])
-        .unwrap_or_default();
+    let numstat = run_git(
+        dir,
+        &["diff", "--numstat", &format!("{base}...{target_ref}")],
+    )
+    .unwrap_or_default();
     let files: Vec<DiffFile> = numstat
         .lines()
         .take(200)
@@ -2622,7 +2787,10 @@ fn local_git_changelog(
 }
 
 fn local_git_commit_detail(dir: &Path, repo: RepoKind, sha: &str) -> Result<CommitDetail> {
-    let meta = run_git(dir, &["show", "-s", "--format=%H%x1f%s%x1f%b%x1f%an%x1f%cI", sha])?;
+    let meta = run_git(
+        dir,
+        &["show", "-s", "--format=%H%x1f%s%x1f%b%x1f%an%x1f%cI", sha],
+    )?;
     let fields: Vec<&str> = meta.split('\x1f').collect();
     ensure!(fields.len() >= 5, "commit not found locally");
     let full_sha = fields[0].trim().to_owned();
@@ -2644,7 +2812,9 @@ fn local_git_commit_detail(dir: &Path, repo: RepoKind, sha: &str) -> Result<Comm
         let mut cols = line.split('\t');
         let Some(a) = cols.next() else { continue };
         let Some(d) = cols.next() else { continue };
-        let Some(filename) = cols.next() else { continue };
+        let Some(filename) = cols.next() else {
+            continue;
+        };
         let adds = a.parse::<u32>().unwrap_or(0);
         let dels = d.parse::<u32>().unwrap_or(0);
         additions = additions.saturating_add(adds);

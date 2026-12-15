@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Dark",
         "light": "Light",
-        "system": "System"
+        "system": "System",
+        "oled": "OLED Black"
       },
       "title": "Appearance"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Pages per request",
         "batching": "Batching",
         "batchingDescription": "Group multiple pages into one translation request. Each page still commits as its own undo step.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Translation options",
+        "moreSettingsDescription": "Configure target language, vision, reasoning, batching, sampling, safety filters, and prompts in Translation settings."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Reset to defaults",
+    "resetToDefault": "Reset to default",
+    "resetSetting": "Reset {{setting}} to default",
+    "resetAll": "Reset all settings",
+    "resetAllTitle": "Reset all settings to defaults?",
+    "resetAllDescription": "This resets appearance, canvas, keyboard shortcuts, pipeline, provider endpoints, translation, and renderer settings to their defaults. Saved API keys and account sign-ins are kept.",
+    "resetAllAction": "Reset all settings"
   },
   "start": {
     "create": "Create",
@@ -831,9 +841,32 @@
     "revealAction": "Reveal in file manager",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Last modified",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Most pages",
+      "progress-desc": "Progress"
+    },
+    "importHint": "Import files or a folder, or drop them on this screen. Without a name, the project is named after them.",
+    "modified": "Modified {{time}}",
+    "modifiedJustNow": "Modified just now",
+    "filter": {
+      "label": "Filter projects",
+      "all": "All projects",
+      "inProgress": "In progress",
+      "completed": "Completed",
+      "notProcessed": "Not processed",
+      "notExported": "Not exported",
+      "exported": "Exported"
+    },
+    "status": {
+      "notProcessed": "Not processed",
+      "inProgress": "Translation {{done}} / {{total}}",
+      "allDone": "All {{count}} pages done",
+      "allDone_one": "{{count}} page done",
+      "allDone_other": "All {{count}} pages done",
+      "exported": "Exported",
+      "notExported": "Not exported"
     }
   },
   "startup": {

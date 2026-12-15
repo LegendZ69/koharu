@@ -1,7 +1,7 @@
 'use client'
 
-import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { ArrowRight, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -12,20 +12,11 @@ import {
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import { detectors, inpainters, modelName, REASONING, recognizers, vendorOf } from '@/lib/models'
+import { detectors, inpainters, modelName, recognizers, vendorOf } from '@/lib/models'
 import { useDefaultPrompts } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { languageNames } from '@/lib/translation'
 import { vendorName } from '@/lib/vendors'
-import type {
-  Batching,
-  Detector,
-  Inpainter,
-  Model,
-  PipelineConfig,
-  Recognizer,
-  TranslatorConfig,
-} from '@koharu/ipc/protocol'
+import type { Detector, Inpainter, Model, PipelineConfig, Recognizer } from '@koharu/ipc/protocol'
 import { Badge } from '@koharu/ui/components/badge'
 import { Button } from '@koharu/ui/components/button'
 import {
@@ -41,16 +32,18 @@ type StageName = 'detect' | 'recognize' | 'inpaint' | 'translate'
 
 /** The `[pipeline]` stages in the order they run, a section each with its model first: the
  * detector with whether it keeps onomatopoeia, style detection, and its mask dilation and lettering
- * thresholds under Advanced, the recognizer, the inpainter with its prompt, and the translator with
- * its options. */
+ * thresholds under Advanced, the recognizer, the inpainter with its prompt, and the translator
+ * model (with detailed translation options on the Translation tab). */
 export function PipelinePreferences({
   value,
+  defaults: defaultPipeline,
   models,
   modelsLoading = false,
   onRefreshModels,
   onChange,
 }: {
   value: PipelineConfig
+  defaults?: PipelineConfig
   models: Model[]
   modelsLoading?: boolean
   onRefreshModels?: () => void
@@ -63,17 +56,74 @@ export function PipelinePreferences({
   const inpainter = value.inpainter ?? {}
   const translator = value.translator ?? {}
 
+  const defaultDetectorModel = defaultPipeline?.detector?.model ?? 'koharu-layout-highres'
+  const defaultOnomatopoeia = defaultPipeline?.detector?.onomatopoeia ?? false
+  const defaultStyle = defaultPipeline?.detector?.style ?? false
+  const defaultDilation = defaultPipeline?.detector?.dilation ?? null
+  const defaultTextThreshold = defaultPipeline?.detector?.thresholds?.text ?? null
+  const defaultOnoThreshold = defaultPipeline?.detector?.thresholds?.onomatopoeia ?? null
+  const defaultRecognizerModel = defaultPipeline?.recognizer?.model ?? 'hayai-ocr'
+  const defaultInpainterModel = defaultPipeline?.inpainter?.model ?? 'lama'
+  const defaultTranslatorModel = defaultPipeline?.translator?.model ?? ''
+
+  const inpaintPromptCustomized = Boolean(
+    defaults?.inpaint &&
+    inpainter.prompt != null &&
+    inpainter.prompt.trim() !== defaults.inpaint.trim(),
+  )
+  const thresholdsModified =
+    (detector.thresholds?.text ?? null) !== defaultTextThreshold ||
+    (detector.thresholds?.onomatopoeia ?? null) !== defaultOnoThreshold
+  const pipelineModified =
+    (detector.model ?? defaultDetectorModel) !== defaultDetectorModel ||
+    (detector.onomatopoeia ?? false) !== defaultOnomatopoeia ||
+    (detector.style ?? false) !== defaultStyle ||
+    (detector.dilation ?? null) !== defaultDilation ||
+    thresholdsModified ||
+    (value.recognizer?.model ?? defaultRecognizerModel) !== defaultRecognizerModel ||
+    (inpainter.model ?? defaultInpainterModel) !== defaultInpainterModel ||
+    inpaintPromptCustomized ||
+    (translator.model ?? '') !== defaultTranslatorModel
+
+  const resetPipeline = () =>
+    onChange({
+      ...value,
+      detector: defaultPipeline?.detector ?? {
+        model: defaultDetectorModel,
+        onomatopoeia: defaultOnomatopoeia,
+        style: defaultStyle,
+        dilation: defaultDilation,
+        thresholds: undefined,
+      },
+      recognizer: defaultPipeline?.recognizer ?? { model: defaultRecognizerModel },
+      inpainter: defaultPipeline?.inpainter ?? {
+        model: defaultInpainterModel,
+        prompt: defaults?.inpaint ?? undefined,
+      },
+      translator: {
+        ...translator,
+        model: defaultPipeline?.translator?.model ?? undefined,
+      },
+    })
+
   return (
     <PreferencePage
       title={t('settings.pipeline.title')}
       description={t('settings.pipeline.description')}
+      onReset={resetPipeline}
+      resetDisabled={!pipelineModified}
     >
       <Stage
         stage='detect'
+        onResetModel={
+          (detector.model ?? defaultDetectorModel) !== defaultDetectorModel
+            ? () => onChange({ ...value, detector: { ...detector, model: defaultDetectorModel } })
+            : undefined
+        }
         model={
           <ModelSelect
             stage='detect'
-            value={detector.model ?? 'koharu-layout-highres'}
+            value={detector.model ?? defaultDetectorModel}
             names={detectors}
             onChange={(model) => onChange({ ...value, detector: { ...detector, model } })}
           />
@@ -82,6 +132,15 @@ export function PipelinePreferences({
         <PreferenceRow
           title={t('settings.pipeline.options.onomatopoeia')}
           description={t('settings.pipeline.options.onomatopoeiaDescription')}
+          onReset={
+            (detector.onomatopoeia ?? false) !== defaultOnomatopoeia
+              ? () =>
+                  onChange({
+                    ...value,
+                    detector: { ...detector, onomatopoeia: defaultOnomatopoeia },
+                  })
+              : undefined
+          }
         >
           <Switch
             aria-label={t('settings.pipeline.options.onomatopoeia')}
@@ -94,6 +153,11 @@ export function PipelinePreferences({
         <PreferenceRow
           title={t('settings.pipeline.options.style')}
           description={t('settings.pipeline.options.styleDescription')}
+          onReset={
+            (detector.style ?? false) !== defaultStyle
+              ? () => onChange({ ...value, detector: { ...detector, style: defaultStyle } })
+              : undefined
+          }
         >
           <Switch
             aria-label={t('settings.pipeline.options.style')}
@@ -110,6 +174,12 @@ export function PipelinePreferences({
             <PreferenceRow
               title={t('settings.pipeline.options.dilation')}
               description={t('settings.pipeline.options.dilationDescription')}
+              onReset={
+                (detector.dilation ?? null) !== defaultDilation
+                  ? () =>
+                      onChange({ ...value, detector: { ...detector, dilation: defaultDilation } })
+                  : undefined
+              }
             >
               {/* As wide as a threshold, which it sits over. */}
               <div className='grid grid-cols-2 gap-2'>
@@ -127,7 +197,25 @@ export function PipelinePreferences({
                 />
               </div>
             </PreferenceRow>
-            <PreferenceRow title={t('settings.pipeline.thresholds')} align='start'>
+            <PreferenceRow
+              title={t('settings.pipeline.thresholds')}
+              align='start'
+              onReset={
+                thresholdsModified
+                  ? () =>
+                      onChange({
+                        ...value,
+                        detector: {
+                          ...detector,
+                          thresholds: {
+                            text: defaultTextThreshold,
+                            onomatopoeia: defaultOnoThreshold,
+                          },
+                        },
+                      })
+                  : undefined
+              }
+            >
               <div className='grid grid-cols-2 gap-2'>
                 {(['text', 'onomatopoeia'] as const).map((kind) => (
                   <NumberField
@@ -156,10 +244,15 @@ export function PipelinePreferences({
       </Stage>
       <Stage
         stage='recognize'
+        onResetModel={
+          (value.recognizer?.model ?? defaultRecognizerModel) !== defaultRecognizerModel
+            ? () => onChange({ ...value, recognizer: { model: defaultRecognizerModel } })
+            : undefined
+        }
         model={
           <ModelSelect
             stage='recognize'
-            value={value.recognizer?.model ?? 'hayai-ocr'}
+            value={value.recognizer?.model ?? defaultRecognizerModel}
             names={recognizers}
             onChange={(model: Recognizer) => onChange({ ...value, recognizer: { model } })}
           />
@@ -167,10 +260,16 @@ export function PipelinePreferences({
       />
       <Stage
         stage='inpaint'
+        onResetModel={
+          (inpainter.model ?? defaultInpainterModel) !== defaultInpainterModel
+            ? () =>
+                onChange({ ...value, inpainter: { ...inpainter, model: defaultInpainterModel } })
+            : undefined
+        }
         model={
           <ModelSelect
             stage='inpaint'
-            value={inpainter.model ?? 'lama'}
+            value={inpainter.model ?? defaultInpainterModel}
             names={inpainters}
             onChange={(model: Inpainter) =>
               onChange({ ...value, inpainter: { ...inpainter, model } })
@@ -182,6 +281,11 @@ export function PipelinePreferences({
           title={t('settings.pipeline.options.prompt')}
           description={t('settings.pipeline.options.promptDescription')}
           align='start'
+          onReset={
+            inpaintPromptCustomized
+              ? () => onChange({ ...value, inpainter: { ...inpainter, prompt: defaults?.inpaint } })
+              : undefined
+          }
         >
           <div className='space-y-1.5'>
             <TextBox
@@ -189,29 +293,39 @@ export function PipelinePreferences({
               value={inpainter.prompt ?? defaults?.inpaint ?? ''}
               onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
             />
-            {defaults?.inpaint &&
-              inpainter.prompt != null &&
-              inpainter.prompt.trim() !== defaults.inpaint.trim() && (
-                <div className='flex justify-end'>
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='xs'
-                    className='h-5 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground'
-                    onClick={() =>
-                      onChange({ ...value, inpainter: { ...inpainter, prompt: defaults.inpaint } })
-                    }
-                  >
-                    <RotateCcw className='size-2.5' />
-                    {t('settings.translation.resetPrompt')}
-                  </Button>
-                </div>
-              )}
+            {inpaintPromptCustomized && defaults?.inpaint && (
+              <div className='flex justify-end'>
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='xs'
+                  className='h-5 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground'
+                  onClick={() =>
+                    onChange({ ...value, inpainter: { ...inpainter, prompt: defaults.inpaint } })
+                  }
+                >
+                  <RotateCcw className='size-2.5' />
+                  {t('settings.translation.resetPrompt')}
+                </Button>
+              </div>
+            )}
           </div>
         </PreferenceRow>
       </Stage>
       <Stage
         stage='translate'
+        onResetModel={
+          (translator.model ?? '') !== defaultTranslatorModel
+            ? () =>
+                onChange({
+                  ...value,
+                  translator: {
+                    ...translator,
+                    model: defaultPipeline?.translator?.model ?? undefined,
+                  },
+                })
+            : undefined
+        }
         model={
           <TranslatorModel
             value={translator.model ?? ''}
@@ -225,11 +339,21 @@ export function PipelinePreferences({
           />
         }
       >
-        <TranslatorOptions
-          value={translator}
-          onOpenAdvanced={() => setSettingsTab('translation')}
-          onChange={(next) => onChange({ ...value, translator: next })}
-        />
+        <PreferenceRow
+          title={t('settings.pipeline.translator.moreSettingsTitle')}
+          description={t('settings.pipeline.translator.moreSettingsDescription')}
+        >
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            className='gap-1.5 text-[11px]'
+            onClick={() => setSettingsTab('translation')}
+          >
+            {t('settings.pipeline.translator.moreSettings')}
+            <ArrowRight className='size-3.5' />
+          </Button>
+        </PreferenceRow>
       </Stage>
     </PreferencePage>
   )
@@ -239,10 +363,12 @@ export function PipelinePreferences({
 function Stage({
   stage,
   model,
+  onResetModel,
   children,
 }: {
   stage: StageName
   model: ReactNode
+  onResetModel?: () => void
   children?: ReactNode
 }) {
   const { t } = useTranslation()
@@ -251,7 +377,9 @@ function Stage({
       title={t(`settings.pipeline.stages.${stage}.title`)}
       description={t(`settings.pipeline.stages.${stage}.description`)}
     >
-      <PreferenceRow title={t('settings.pipeline.model')}>{model}</PreferenceRow>
+      <PreferenceRow title={t('settings.pipeline.model')} onReset={onResetModel}>
+        {model}
+      </PreferenceRow>
       {children}
     </PreferenceSection>
   )
@@ -340,129 +468,6 @@ function TranslatorModel({
         />
       </PopoverContent>
     </Popover>
-  )
-}
-
-/** The translator's options under `[pipeline.translator]`, as rows of its section: whether the
- * model sees each page, how much it reasons, the target language, and the user's instructions,
- * which Koharu adds to its own fixed system prompt. */
-function TranslatorOptions({
-  value,
-  onOpenAdvanced,
-  onChange,
-}: {
-  value: TranslatorConfig
-  onOpenAdvanced: () => void
-  onChange: (value: TranslatorConfig) => void
-}) {
-  const { t, i18n } = useTranslation()
-  const languageChoices = useMemo(() => languageNames(i18n.language), [i18n.language])
-  const reasoning = value.reasoning ?? 'default'
-  const batching: Batching = value.batching ?? { mode: 'single' }
-  const customPages = batching.mode === 'custom' ? batching.pages : 4
-  const batchChoices = {
-    single: t('settings.pipeline.translator.batchModes.single'),
-    auto: t('settings.pipeline.translator.batchModes.auto'),
-    halving: t('settings.pipeline.translator.batchModes.halving'),
-    all: t('settings.pipeline.translator.batchModes.all'),
-    custom: t('settings.pipeline.translator.batchModes.custom'),
-  } as const
-  const setBatchMode = (mode: Batching['mode']) => {
-    const next: Batching =
-      mode === 'custom' ? { mode: 'custom', pages: Math.max(1, customPages) } : { mode }
-    onChange({ ...value, batching: next })
-  }
-
-  return (
-    <>
-      <PreferenceRow
-        title={t('settings.pipeline.translator.vision')}
-        description={t('settings.pipeline.translator.visionDescription')}
-      >
-        <Switch
-          aria-label={t('settings.pipeline.translator.vision')}
-          checked={value.vision ?? false}
-          onCheckedChange={(vision) => onChange({ ...value, vision })}
-        />
-      </PreferenceRow>
-      <PreferenceRow
-        title={t('settings.pipeline.translator.reasoning')}
-        description={t('settings.pipeline.translator.reasoningDescription')}
-      >
-        <Choice
-          value={reasoning}
-          choices={Object.fromEntries([
-            ['default', t('inference.providerDefault')],
-            ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
-          ])}
-          label={t('settings.pipeline.translator.reasoning')}
-          onChange={(level) =>
-            onChange({ ...value, reasoning: level === 'default' ? null : level })
-          }
-        />
-      </PreferenceRow>
-      <PreferenceRow
-        title={t('settings.pipeline.translator.batching')}
-        description={t('settings.pipeline.translator.batchingDescription')}
-      >
-        <div className='flex flex-col gap-2'>
-          <Choice
-            value={batching.mode}
-            choices={batchChoices}
-            label={t('settings.pipeline.translator.batching')}
-            onChange={setBatchMode}
-          />
-          {batching.mode === 'custom' && (
-            <NumberField
-              label={t('settings.pipeline.translator.batchPages')}
-              value={batching.pages}
-              min={1}
-              max={100}
-              step={1}
-              integer
-              onChange={(pages) =>
-                onChange({ ...value, batching: { mode: 'custom', pages: Math.max(1, pages ?? 1) } })
-              }
-            />
-          )}
-        </div>
-      </PreferenceRow>
-      <PreferenceRow
-        title={t('model.targetLanguage')}
-        description={t('settings.pipeline.translator.targetLanguageDescription')}
-      >
-        <Choice
-          value={value.target ?? 'en'}
-          choices={languageChoices}
-          label={t('model.targetLanguage')}
-          onChange={(target) => onChange({ ...value, target })}
-        />
-      </PreferenceRow>
-      <PreferenceRow
-        title={t('settings.pipeline.translator.instructions')}
-        description={t('settings.pipeline.translator.instructionsDescription')}
-        align='start'
-      >
-        <div className='space-y-2'>
-          <TextBox
-            label={t('settings.pipeline.translator.instructions')}
-            value={value.instructions ?? ''}
-            onChange={(instructions) => onChange({ ...value, instructions })}
-          />
-          <div className='flex justify-end'>
-            <Button
-              type='button'
-              variant='link'
-              size='xs'
-              className='h-auto p-0 text-[11px]'
-              onClick={onOpenAdvanced}
-            >
-              {t('settings.pipeline.translator.moreSettings')}
-            </Button>
-          </div>
-        </div>
-      </PreferenceRow>
-    </>
   )
 }
 

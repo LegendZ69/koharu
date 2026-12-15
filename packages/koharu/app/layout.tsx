@@ -37,7 +37,12 @@ function RootLayout({
       style={{ backgroundColor: 'transparent' }}
     >
       <body className='antialiased' style={{ backgroundColor: 'transparent' }}>
-        <ThemeProvider attribute='class' defaultTheme='system' enableSystem>
+        <ThemeProvider
+          attribute='class'
+          defaultTheme='system'
+          enableSystem
+          themes={['light', 'dark', 'oled', 'system']}
+        >
           <Providers>{children}</Providers>
         </ThemeProvider>
       </body>

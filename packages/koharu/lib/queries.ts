@@ -41,6 +41,7 @@ export const readerImageKey = ['reader-image'] as const
 export const projectsKey = ['projects'] as const
 export const fontsKey = ['fonts'] as const
 export const preferencesKey = ['preferences'] as const
+export const defaultPreferencesKey = ['default-preferences'] as const
 export const modelsKey = ['models'] as const
 export const vendorsKey = ['vendors'] as const
 export const defaultPromptsKey = ['default-prompts'] as const
@@ -273,6 +274,14 @@ export function useVendors() {
 /** Built-in prompt templates for translation, inpainting, and the agent. */
 export function useDefaultPrompts() {
   return useQuery({ queryKey: defaultPromptsKey, queryFn: () => commands.getDefaultPrompts() })
+}
+
+/** Factory-default preferences from the desktop backend. */
+export function useDefaultPreferences() {
+  return useQuery({
+    queryKey: defaultPreferencesKey,
+    queryFn: () => commands.getDefaultPreferences(),
+  })
 }
 
 /** The projects the start view lists, read again each time it shows. */

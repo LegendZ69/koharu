@@ -47,19 +47,25 @@ const SAFETY_FILTERS: readonly SafetyFilter[] = [
 export function TranslationPreferences({
   value,
   agent,
+  defaults: defaultTranslator,
+  agentDefaults: defaultAgent,
   models,
   modelsLoading = false,
   onRefreshModels,
   onChange,
   onAgentChange,
+  onResetAll,
 }: {
   value: TranslatorConfig
   agent: AgentConfig
+  defaults?: TranslatorConfig
+  agentDefaults?: AgentConfig
   models: Model[]
   modelsLoading?: boolean
   onRefreshModels?: () => void
   onChange: (value: TranslatorConfig) => void
   onAgentChange: (value: AgentConfig) => void
+  onResetAll?: () => void
 }) {
   const { t, i18n } = useTranslation()
   const [modelOpen, setModelOpen] = useState(false)
@@ -128,10 +134,45 @@ export function TranslationPreferences({
 
   const numberFormatter = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language])
 
+  const defaultModelRef = defaultTranslator?.model ?? ''
+  const defaultReasoning = defaultTranslator?.reasoning ?? null
+  const defaultSafety: SafetyFilter = defaultTranslator?.safety_filter ?? 'default'
+  const defaultVision = defaultTranslator?.vision ?? false
+  const defaultBatching: Batching = defaultTranslator?.batching ?? { mode: 'single' }
+  const defaultTarget = defaultTranslator?.target ?? 'en'
+  const defaultInstructions = defaultTranslator?.instructions ?? ''
+  const defaultAgentInstructions = defaultAgent?.instructions ?? ''
+
+  const samplingModified =
+    generation.temperature != null ||
+    generation.top_k != null ||
+    generation.top_p != null ||
+    generation.max_tokens != null ||
+    generation.min_p != null ||
+    generation.repeat_penalty != null ||
+    generation.frequency_penalty != null ||
+    generation.presence_penalty != null
+  const batchingModified = JSON.stringify(batching) !== JSON.stringify(defaultBatching)
+  const translationModified =
+    modelRef !== defaultModelRef ||
+    samplingModified ||
+    (value.reasoning ?? null) !== defaultReasoning ||
+    safety !== defaultSafety ||
+    (value.vision ?? false) !== defaultVision ||
+    batchingModified ||
+    (value.target ?? 'en') !== defaultTarget ||
+    (value.instructions ?? '') !== defaultInstructions ||
+    Boolean(value.system_prompt?.trim()) ||
+    Boolean(value.batch_system_prompt?.trim()) ||
+    Boolean(agent.system_prompt?.trim()) ||
+    (agent.instructions ?? '') !== defaultAgentInstructions
+
   return (
     <PreferencePage
       title={t('settings.translation.title')}
       description={t('settings.translation.description')}
+      onReset={onResetAll}
+      resetDisabled={!translationModified}
     >
       <PreferenceSection
         title={t('settings.translation.model')}
@@ -140,6 +181,14 @@ export function TranslationPreferences({
         <PreferenceRow
           title={t('settings.translation.translationModel')}
           description={t('settings.translation.translationModelDescription')}
+          onReset={
+            modelRef !== defaultModelRef
+              ? () => {
+                  onChange({ ...value, model: defaultTranslator?.model ?? undefined })
+                  setCheckedModel(null)
+                }
+              : undefined
+          }
         >
           <Popover
             open={modelOpen}
@@ -193,6 +242,9 @@ export function TranslationPreferences({
           title={t('settings.translation.sampling')}
           description={t('settings.translation.samplingDescription')}
           align='start'
+          onReset={
+            samplingModified ? () => onChange({ ...value, generation: undefined }) : undefined
+          }
         >
           <div className='space-y-2'>
             <div className='grid grid-cols-2 gap-2'>
@@ -317,6 +369,11 @@ export function TranslationPreferences({
               : t('settings.pipeline.translator.reasoningDescription')
           }
           align='start'
+          onReset={
+            (value.reasoning ?? null) !== defaultReasoning
+              ? () => onChange({ ...value, reasoning: defaultReasoning })
+              : undefined
+          }
         >
           <div className='space-y-2'>
             <Choice
@@ -348,6 +405,11 @@ export function TranslationPreferences({
         <PreferenceRow
           title={t('settings.translation.safetyFilter')}
           description={t('settings.translation.safetyFilterDescription')}
+          onReset={
+            safety !== defaultSafety
+              ? () => onChange({ ...value, safety_filter: defaultSafety })
+              : undefined
+          }
         >
           <Choice
             value={safety}
@@ -360,6 +422,11 @@ export function TranslationPreferences({
         <PreferenceRow
           title={t('settings.pipeline.translator.vision')}
           description={t('settings.pipeline.translator.visionDescription')}
+          onReset={
+            (value.vision ?? false) !== defaultVision
+              ? () => onChange({ ...value, vision: defaultVision })
+              : undefined
+          }
         >
           <Switch
             aria-label={t('settings.pipeline.translator.vision')}
@@ -376,6 +443,9 @@ export function TranslationPreferences({
         <PreferenceRow
           title={t('settings.translation.batchingMode')}
           description={t(`settings.translation.batchingModeDescriptions.${batching.mode}`)}
+          onReset={
+            batchingModified ? () => onChange({ ...value, batching: defaultBatching }) : undefined
+          }
         >
           <Choice
             value={batching.mode}
@@ -411,6 +481,11 @@ export function TranslationPreferences({
         <PreferenceRow
           title={t('model.targetLanguage')}
           description={t('settings.pipeline.translator.targetLanguageDescription')}
+          onReset={
+            (value.target ?? 'en') !== defaultTarget
+              ? () => onChange({ ...value, target: defaultTarget })
+              : undefined
+          }
         >
           <Choice
             value={value.target ?? 'en'}
@@ -424,6 +499,11 @@ export function TranslationPreferences({
           title={t('settings.pipeline.translator.instructions')}
           description={t('settings.pipeline.translator.instructionsDescription')}
           align='start'
+          onReset={
+            (value.instructions ?? '') !== defaultInstructions
+              ? () => onChange({ ...value, instructions: defaultInstructions || undefined })
+              : undefined
+          }
         >
           <PromptEditor
             label={t('settings.pipeline.translator.instructions')}
@@ -437,6 +517,11 @@ export function TranslationPreferences({
           title={t('settings.translation.systemPrompt')}
           description={t('settings.translation.systemPromptDescription')}
           align='start'
+          onReset={
+            value.system_prompt?.trim()
+              ? () => onChange({ ...value, system_prompt: null })
+              : undefined
+          }
         >
           <PromptEditor
             label={t('settings.translation.systemPrompt')}
@@ -457,6 +542,11 @@ export function TranslationPreferences({
           title={t('settings.translation.batchSystemPrompt')}
           description={t('settings.translation.batchSystemPromptDescription')}
           align='start'
+          onReset={
+            value.batch_system_prompt?.trim()
+              ? () => onChange({ ...value, batch_system_prompt: null })
+              : undefined
+          }
         >
           <PromptEditor
             label={t('settings.translation.batchSystemPrompt')}
@@ -477,6 +567,11 @@ export function TranslationPreferences({
           title={t('settings.translation.agentSystemPrompt')}
           description={t('settings.translation.agentSystemPromptDescription')}
           align='start'
+          onReset={
+            agent.system_prompt?.trim()
+              ? () => onAgentChange({ ...agent, system_prompt: null })
+              : undefined
+          }
         >
           <PromptEditor
             label={t('settings.translation.agentSystemPrompt')}
@@ -496,6 +591,15 @@ export function TranslationPreferences({
           title={t('settings.translation.agentInstructions')}
           description={t('settings.translation.agentInstructionsDescription')}
           align='start'
+          onReset={
+            (agent.instructions ?? '') !== defaultAgentInstructions
+              ? () =>
+                  onAgentChange({
+                    ...agent,
+                    instructions: defaultAgentInstructions || undefined,
+                  })
+              : undefined
+          }
         >
           <PromptEditor
             label={t('settings.translation.agentInstructions')}

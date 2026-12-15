@@ -62,6 +62,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
     let commands: fn(Invoke<CefRuntime>) -> bool = tauri::generate_handler![
         project::list_projects,
         project::create,
+        project::create_from_import,
         project::open,
         project::new_window,
         project::delete_project,
@@ -88,6 +89,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         agent::stop_agent,
         agent::reset_agent,
         preferences::get_preferences,
+        preferences::get_default_preferences,
         preferences::save_preferences,
         preferences::get_default_prompts,
         preferences::check_model_capabilities,
@@ -172,6 +174,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
     specta::function::collect_functions![
         project::list_projects,
         project::create,
+        project::create_from_import,
         project::open,
         project::new_window,
         project::delete_project,
@@ -198,6 +201,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         agent::stop_agent,
         agent::reset_agent,
         preferences::get_preferences,
+        preferences::get_default_preferences,
         preferences::save_preferences,
         preferences::get_default_prompts,
         preferences::check_model_capabilities,

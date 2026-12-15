@@ -49,7 +49,7 @@ use crate::{app::App, profile, strip};
 
 /// An image's name, the image as a file of the project, and the regions of
 /// it its pages show when it's a long strip.
-type Pages = (Option<String>, Vec<u8>, Option<Vec<koharu_scene::Rect>>);
+pub(crate) type Pages = (Option<String>, Vec<u8>, Option<Vec<koharu_scene::Rect>>);
 
 #[derive(Clone, Debug, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -64,7 +64,7 @@ pub enum ImportSource {
 }
 
 /// The page files the file dialog offers.
-const EXTENSIONS: [&str; 11] = [
+pub(super) const EXTENSIONS: [&str; 11] = [
     "png", "jpg", "jpeg", "webp", "avif", "jxl", "zip", "cbz", "rar", "cbr", "pdf",
 ];
 
@@ -169,7 +169,7 @@ pub async fn import(
         }
     };
     let app = Arc::clone(&app);
-    Ok(tokio::task::spawn_blocking(move || from_paths(&app, &label, picked)).await??)
+    Ok(tokio::task::spawn_blocking(move || add(&app, &label, read_paths(picked)?)).await??)
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -225,19 +225,103 @@ impl Tool for Import {
     }
 }
 
-/// Adds the pages of files and folders to window `label`, as `import` does.
-pub(crate) fn from_paths(
-    app: &App,
-    label: &str,
-    picked: Vec<PathBuf>,
-) -> anyhow::Result<Option<PageId>> {
-    add(app, label, read_paths(picked)?)
+/// Resolves macOS file reference paths (`/.file/id=...`, produced when a
+/// `file:///.file/id=...` URL from Finder is converted without resolving it
+/// first) to their real filesystem paths via CoreFoundation.
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_path(path: PathBuf) -> PathBuf {
+    use std::ptr;
+
+    use core_foundation::{
+        base::{TCFType as _, kCFAllocatorDefault},
+        string::CFString,
+        url::{CFURL, CFURLCreateFilePathURL, CFURLCreateWithString},
+    };
+
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    let url_str = if raw.starts_with("/.file/") {
+        format!("file://{raw}")
+    } else if raw.starts_with("file://") && raw.contains("/.file/") {
+        raw.to_owned()
+    } else {
+        return path;
+    };
+    let cf_str = CFString::new(&url_str);
+    // SAFETY: `cf_str` is a valid CFString; `CFURLCreateWithString` follows the
+    // Create Rule, so a non-null result is owned and wrapped immediately.
+    let Some(cf_url) = (unsafe {
+        let ptr = CFURLCreateWithString(
+            kCFAllocatorDefault,
+            cf_str.as_concrete_TypeRef(),
+            ptr::null(),
+        );
+        (!ptr.is_null()).then(|| CFURL::wrap_under_create_rule(ptr))
+    }) else {
+        return path;
+    };
+    // SAFETY: `cf_url` is a valid CFURL and `error` is nullable; a non-null
+    // result follows the Create Rule and is owned and wrapped immediately.
+    let Some(file_url) = (unsafe {
+        let ptr = CFURLCreateFilePathURL(
+            kCFAllocatorDefault,
+            cf_url.as_concrete_TypeRef(),
+            ptr::null_mut(),
+        );
+        (!ptr.is_null()).then(|| CFURL::wrap_under_create_rule(ptr))
+    }) else {
+        return path;
+    };
+    file_url.to_path().unwrap_or(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn resolve_path(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Derives a project name from dropped or picked paths: the full folder name
+/// for a directory (keeping dots in folder names), the shared parent folder
+/// name when multiple files come from the same non-generic folder, or the
+/// first file's stem otherwise.
+pub(crate) fn default_project_name(paths: &[PathBuf]) -> String {
+    let Some(first) = paths.first() else {
+        return "Untitled".to_owned();
+    };
+    if first.is_dir() {
+        return first
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    if paths.len() > 1
+        && let Some(parent) = first.parent()
+        && paths
+            .iter()
+            .all(|p| !p.is_dir() && p.parent() == Some(parent))
+        && let Some(folder) = parent.file_name().map(|name| name.to_string_lossy())
+        && !matches!(
+            folder.to_ascii_lowercase().as_str(),
+            "desktop" | "downloads" | "documents" | "pictures" | "tmp" | "temp"
+        )
+    {
+        return folder.into_owned();
+    }
+    first
+        .file_stem()
+        .or_else(|| first.file_name())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The pages of files and folders, in name order.
-fn read_paths(picked: Vec<PathBuf>) -> anyhow::Result<Vec<Pages>> {
+pub(crate) fn read_paths(picked: Vec<PathBuf>) -> anyhow::Result<Vec<Pages>> {
     let mut paths = picked
         .into_iter()
+        .map(resolve_path)
         .map(page_files)
         .collect::<io::Result<Vec<_>>>()?
         .concat();
@@ -295,7 +379,7 @@ fn page_files(path: PathBuf) -> io::Result<Vec<PathBuf>> {
 
 /// Adds `pages` after the project's last, and gives back the first; nothing
 /// when there are none.
-fn add(app: &App, label: &str, pages: Vec<Pages>) -> anyhow::Result<Option<PageId>> {
+pub(crate) fn add(app: &App, label: &str, pages: Vec<Pages>) -> anyhow::Result<Option<PageId>> {
     if pages.is_empty() {
         return Ok(None);
     }
@@ -591,4 +675,104 @@ fn render_pdf(path: &Path) -> anyhow::Result<Vec<NamedImage>> {
             },
         )
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use tempfile::tempdir;
+
+    use super::default_project_name;
+
+    #[test]
+    fn derives_project_name_from_folder_and_files() {
+        let root = tempdir().unwrap();
+
+        let dotted_folder = root.path().join("(Volume)... a p e （１）");
+        std::fs::create_dir_all(&dotted_folder).unwrap();
+        assert_eq!(
+            default_project_name(&[dotted_folder.clone()]),
+            "(Volume)... a p e （１）"
+        );
+
+        let chapter_folder = root.path().join("第 5 話②");
+        std::fs::create_dir_all(&chapter_folder).unwrap();
+        let page1 = chapter_folder.join("001.jpg");
+        let page2 = chapter_folder.join("002.jpg");
+        std::fs::write(&page1, b"a").unwrap();
+        std::fs::write(&page2, b"b").unwrap();
+
+        // Single folder -> folder name.
+        assert_eq!(default_project_name(&[chapter_folder.clone()]), "第 5 話②");
+        // Multiple files from one chapter folder -> chapter folder name.
+        assert_eq!(default_project_name(&[page1.clone(), page2]), "第 5 話②");
+        // Single file -> file stem.
+        assert_eq!(default_project_name(&[page1]), "001");
+
+        // Generic folder (e.g. Downloads) falls back to first file's stem.
+        let downloads = root.path().join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let cbz1 = downloads.join("Vol 1.cbz");
+        let cbz2 = downloads.join("Vol 2.cbz");
+        std::fs::write(&cbz1, b"a").unwrap();
+        std::fs::write(&cbz2, b"b").unwrap();
+        assert_eq!(default_project_name(&[cbz1, cbz2]), "Vol 1");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_macos_file_reference_directory_and_file() {
+        use std::ptr;
+
+        use core_foundation::{
+            base::{TCFType as _, kCFAllocatorDefault},
+            url::{CFURL, CFURLCreateFileReferenceURL},
+        };
+
+        use super::resolve_path;
+
+        let file_reference_path = |path: &std::path::Path, is_dir: bool| {
+            let cf_url = CFURL::from_path(path, is_dir).expect("CFURL from path");
+            let ref_url = unsafe {
+                let ptr = CFURLCreateFileReferenceURL(
+                    kCFAllocatorDefault,
+                    cf_url.as_concrete_TypeRef(),
+                    ptr::null_mut(),
+                );
+                assert!(!ptr.is_null(), "CFURLCreateFileReferenceURL returned null");
+                CFURL::wrap_under_create_rule(ptr)
+            };
+            let uri = ref_url.get_string().to_string();
+            assert!(
+                uri.starts_with("file:///.file/id="),
+                "unexpected file reference URI: {uri}"
+            );
+            PathBuf::from(uri.strip_prefix("file://").unwrap())
+        };
+
+        let root = tempdir().unwrap();
+        let folder = root.path().join("第 5 話② #1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("cover 1.jpg");
+        std::fs::write(&file, b"test").unwrap();
+
+        let folder_ref = file_reference_path(&folder, true);
+        assert!(folder_ref.to_string_lossy().ends_with('/'));
+        assert_eq!(
+            std::fs::canonicalize(resolve_path(folder_ref)).unwrap(),
+            std::fs::canonicalize(&folder).unwrap()
+        );
+
+        let file_ref = file_reference_path(&file, false);
+        assert_eq!(
+            std::fs::canonicalize(resolve_path(file_ref)).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+
+        // Plain paths and unresolvable file references pass through unchanged.
+        assert_eq!(resolve_path(file.clone()), file);
+        let missing = PathBuf::from("/.file/id=9999999.9999999/");
+        assert_eq!(resolve_path(missing.clone()), missing);
+    }
 }

@@ -36,14 +36,15 @@ use crate::{
     event::Events,
     gpu::{Gpu, Key, Turn},
     stages::{
-        self, Failed, Inputs, Member, MemberMetrics, PartialFailed, Task,
+        self, Failed, Inputs, Member, MemberMetrics, Task,
         translate::{AUTO_MAX_TEXTS, Conversations},
     },
 };
 
-/// Local-stage tasks allowed in flight concurrently so CPU decoding, crop prep,
-/// flat/Telea inpainting, placement, and SQLite writes overlap with GPU kernels.
-const AHEAD: usize = 8;
+/// Pages admitted and not yet written: one reading its input, one on the GPU,
+/// one writing its result, so the CPU works beside the GPU without pegging
+/// every core and ballooning memory.
+const AHEAD: usize = 3;
 /// The most pages one recognition call reads.
 const RECOGNIZE_PAGES: usize = 8;
 /// How long a model no setting uses, one a run brought as Generative Fill's
@@ -87,6 +88,15 @@ struct Candidate {
     priority: Priority,
 }
 
+/// Incremental completion reported by a running multi-chunk task (such as
+/// batched translation) before the task as a whole returns.
+pub(crate) struct StepDone {
+    pub(crate) run: RunId,
+    pub(crate) job: NodeIndex,
+    pub(crate) metrics: Arc<MemberMetrics>,
+    pub(crate) reason: Option<String>,
+}
+
 /// A running task's stage, its jobs with their metrics, and the page it fails on.
 struct Running {
     stage: Stage,
@@ -96,6 +106,8 @@ struct Running {
 
 pub(crate) struct Scheduler {
     commands: mpsc::UnboundedReceiver<Command>,
+    progress_tx: mpsc::UnboundedSender<StepDone>,
+    progress_rx: mpsc::UnboundedReceiver<StepDone>,
     events: Events,
     gpu: Gpu,
     config: Arc<RwLock<PipelineConfig>>,
@@ -119,8 +131,11 @@ impl Scheduler {
         loaded: Arc<RwLock<Vec<LoadedModel>>>,
     ) -> mpsc::UnboundedSender<Command> {
         let (sender, commands) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
         let scheduler = Self {
             commands,
+            progress_tx,
+            progress_rx,
             events,
             gpu: Gpu::spawn(Handle::current(), loaded),
             config,
@@ -142,6 +157,7 @@ impl Scheduler {
                     Some(command) => self.handle(command),
                     None => break,
                 },
+                Some(step) = self.progress_rx.recv() => self.complete_step(step),
                 Some(joined) = self.tasks.join_next_with_id() => self.done(joined),
                 () = time::sleep_until(self.idle.unwrap_or_else(Instant::now)),
                     if self.idle.is_some() =>
@@ -209,6 +225,11 @@ impl Scheduler {
     }
 
     fn done(&mut self, joined: Result<(task::Id, anyhow::Result<()>), JoinError>) {
+        // Drain any incremental member completions sent just before the task
+        // returned so they keep their exact per-chunk timing and error reasons.
+        while let Ok(step) = self.progress_rx.try_recv() {
+            self.complete_step(step);
+        }
         let (id, result) = joined.unwrap_or_else(|error| (error.id(), Err(error.into())));
         let task = self
             .running
@@ -218,17 +239,56 @@ impl Scheduler {
         match result {
             Ok(()) => self.leave(&task, |_, _| None),
             Err(error) => {
-                if let Some(partial) = error.downcast_ref::<PartialFailed>() {
-                    self.leave(&task, |run, job| {
-                        partial.0.get(&(run, job)).map(String::as_str)
-                    });
-                } else {
-                    let reason = format!("{} failed: {error:#}", task.stage);
-                    match error.is::<Failed>() {
-                        true => self.leave(&task, |_, _| Some(&reason)),
-                        false => self.fail(&task, &reason),
-                    }
+                let reason = format!("{} failed: {error:#}", task.stage);
+                match error.is::<Failed>() {
+                    true => self.leave(&task, |_, _| Some(&reason)),
+                    false => self.fail(&task, &reason),
                 }
+            }
+        }
+        if self.runs.len() < runs {
+            self.rest();
+        }
+    }
+
+    /// Completes a single member reported incrementally by a running task,
+    /// removing its node from the run graph so dependent stages can start right
+    /// away and live UI progress updates per batch.
+    fn complete_step(&mut self, step: StepDone) {
+        let resources = self.events.sample_resources();
+        let runs = self.runs.len();
+        for mut run in std::mem::take(&mut self.runs) {
+            if run.id == step.run
+                && let Some(Job { page, stage, .. }) = run.graph.remove_node(step.job)
+            {
+                let elapsed_ms = step.metrics.elapsed_ms();
+                let batch_id = step.metrics.batch_id();
+                self.emit(match step.reason.as_deref() {
+                    None => Event::Finished {
+                        run: step.run,
+                        page,
+                        stage,
+                        batch_id,
+                        elapsed_ms,
+                        queue_wait_ms: step.metrics.queue_wait_ms.load(Ordering::Relaxed),
+                        inference_ms: step.metrics.inference_ms.load(Ordering::Relaxed),
+                        tokens: *step.metrics.tokens.lock(),
+                        resources,
+                    },
+                    Some(reason) => Event::Failed {
+                        run: step.run,
+                        page,
+                        stage,
+                        batch_id,
+                        elapsed_ms,
+                        reason: reason.to_owned(),
+                    },
+                });
+            }
+            if run.graph.node_count() == 0 {
+                self.events.end_run(run.id, Outcome::Done);
+            } else {
+                self.runs.push(run);
             }
         }
         if self.runs.len() < runs {
@@ -509,7 +569,10 @@ impl Scheduler {
 
     /// The ready jobs not yet started. A project's translation isn't ready
     /// while another holds its conversation, or while multi-page batching waits
-    /// for its streaming window of `Detect`/`Recognize` jobs to finish.
+    /// for its streaming window of `Detect`/`Recognize` jobs to finish. When a
+    /// streaming translation is in the run, local `Detect`/`Recognize` stay a
+    /// bounded lookahead ahead of the next unstarted translation so the GPU
+    /// doesn't overheat racing 100 pages ahead of an API-bound translator.
     fn ready(&self) -> Vec<Candidate> {
         self.runs
             .iter()
@@ -519,12 +582,28 @@ impl Scheduler {
                     .graph
                     .node_weights()
                     .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize));
+                let translate_lookahead = run
+                    .graph
+                    .node_weights()
+                    .filter(|node| node.stage == Stage::Translate && !node.running)
+                    .map(|node| node.index)
+                    .min()
+                    .map(|head| {
+                        let step = run.config.translator.batching.stream_target();
+                        if step == usize::MAX {
+                            usize::MAX
+                        } else {
+                            head.saturating_add(step.max(RECOGNIZE_PAGES).saturating_mul(2))
+                        }
+                    });
                 run.graph.externals(Incoming).filter_map(move |job| {
                     let node = &run.graph[job];
                     let held = node.stage == Stage::Translate
                         && (self.conversations.busy(run.project)
                             || !Self::translate_batch_ready(run, job, pending_ocr));
-                    (!node.running && !held).then_some(Candidate {
+                    let throttled = matches!(node.stage, Stage::Detect | Stage::Recognize)
+                        && translate_lookahead.is_some_and(|limit| node.index >= limit);
+                    (!node.running && !held && !throttled).then_some(Candidate {
                         run: at,
                         job,
                         stage: node.stage,
@@ -606,6 +685,7 @@ impl Scheduler {
                     page: job.page,
                     index: job.index,
                     blocks: job.blocks.clone(),
+                    translated_only: job.translated_only,
                     session: Arc::clone(&run.session),
                     cancel: run.cancel.clone(),
                     started: Default::default(),
@@ -639,6 +719,7 @@ impl Scheduler {
             priority: first.priority,
             gpu: self.gpu.clone(),
             events: self.events.clone(),
+            progress: self.progress_tx.clone(),
             permit: Mutex::new(permit),
         };
         let handle = self.tasks.spawn(async move { stages::run(task, inputs).await });
@@ -742,5 +823,14 @@ mod tests {
             AUTO_STREAM_PAGES
         );
         Ok(())
+    }
+
+    #[test]
+    fn amortize_preserves_batch_total_without_drift() {
+        let parts: Vec<u64> = (0..6).map(|i| stages::amortize(26_500, 6, i)).collect();
+        assert_eq!(parts.iter().sum::<u64>(), 26_500);
+        assert!(parts.iter().all(|&p| (4_416..=4_417).contains(&p)));
+        assert_eq!(stages::amortize(0, 4, 0), 0);
+        assert_eq!(stages::amortize(1_234, 1, 0), 1_234);
     }
 }

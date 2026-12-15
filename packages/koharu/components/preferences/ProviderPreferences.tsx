@@ -108,6 +108,8 @@ export function ProviderPreferences({
     <PreferencePage
       title={t('settings.providers.title')}
       description={t('settings.providers.description')}
+      onReset={() => onChange({})}
+      resetDisabled={Object.keys(value).length === 0}
     >
       <PreferenceSection
         title={t('settings.providers.connections')}
@@ -115,8 +117,22 @@ export function ProviderPreferences({
       >
         {(vendors.data ?? []).map((vendor) => {
           const traits = vendorTraits[vendor.name] ?? {}
+          const hasEndpointOverrides = Boolean(value[vendor.name])
           return (
-            <PreferenceRow key={vendor.name} title={vendorName(vendor.name, t)} align='start'>
+            <PreferenceRow
+              key={vendor.name}
+              title={vendorName(vendor.name, t)}
+              align='start'
+              onReset={
+                hasEndpointOverrides
+                  ? () => {
+                      const next = { ...value }
+                      delete next[vendor.name]
+                      onChange(next)
+                    }
+                  : undefined
+              }
+            >
               <div className='grid gap-2'>
                 {traits.signsIn ? (
                   <SignInField vendor={vendor} />

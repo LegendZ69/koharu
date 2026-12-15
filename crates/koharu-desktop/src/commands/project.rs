@@ -3,17 +3,31 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::ensure;
+use serde::Deserialize;
+use specta::Type;
 use tauri::{AppHandle, State, Window};
 use tauri_plugin_opener::OpenerExt as _;
 use tauri_runtime_cef::CefRuntime;
 
 use super::Result;
-use crate::app::App;
+use crate::{app::App, library::ProjectSummary};
+
+#[derive(Clone, Debug, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum StartImportSource {
+    Files,
+    Folder,
+}
 
 #[tauri::command]
 #[specta::specta]
-pub fn list_projects(app: State<'_, Arc<App>>) -> Result<Vec<String>> {
-    Ok(app.library.list()?)
+pub async fn list_projects(app: State<'_, Arc<App>>) -> Result<Vec<ProjectSummary>> {
+    let app = Arc::clone(&app);
+    Ok(tokio::task::spawn_blocking(move || {
+        app.library
+            .list_summaries(|name| app.open_project_stats(name))
+    })
+    .await??)
 }
 
 /// Creates a project and opens it in the calling window.
@@ -31,6 +45,76 @@ pub async fn create(
         app.open(&label, name, session)
     })
     .await??)
+}
+
+/// Picks files or a folder, creates a new project (using `name` when provided
+/// or deriving it from the picked files/folder), opens it in the calling
+/// window, and imports the selected pages. Returns `false` if the dialog was
+/// cancelled.
+#[tauri::command]
+#[specta::specta]
+pub async fn create_from_import(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    source: StartImportSource,
+    name: Option<String>,
+) -> Result<bool> {
+    let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
+    let picked: Vec<PathBuf> = match source {
+        StartImportSource::Files => {
+            let extensions = crate::commands::import::EXTENSIONS.map(|e| {
+                if cfg!(target_os = "linux") {
+                    String::from_iter(e.chars().map(|c| format!("[{c}{}]", c.to_uppercase())))
+                } else {
+                    e.to_owned()
+                }
+            });
+            match dialog.add_filter("Pages", &extensions).pick_files().await {
+                Some(files) if !files.is_empty() => {
+                    files.iter().map(|file| file.path().to_owned()).collect()
+                }
+                _ => return Ok(false),
+            }
+        }
+        StartImportSource::Folder => match dialog.pick_folder().await {
+            Some(folder) => vec![folder.path().to_owned()],
+            None => return Ok(false),
+        },
+    };
+    let app = Arc::clone(&app);
+    let label = window.label().to_owned();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let picked: Vec<PathBuf> = picked
+            .into_iter()
+            .map(crate::commands::import::resolve_path)
+            .collect();
+        let raw = crate::commands::import::default_project_name(&picked);
+        let loaded = crate::commands::import::read_paths(picked)?;
+        if loaded.is_empty() {
+            anyhow::bail!("there are no pages to import");
+        }
+        let explicit = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+            .map(str::to_owned);
+        let (project_name, session) = match explicit {
+            Some(explicit) => {
+                let session = app.library.create(&explicit)?;
+                (explicit, session)
+            }
+            None => app.library.create_unique(&raw)?,
+        };
+        app.open(&label, project_name.clone(), session)?;
+        if let Err(error) = crate::commands::import::add(&app, &label, loaded) {
+            app.close(&label);
+            let _ = app.library.delete(&project_name);
+            return Err(error);
+        }
+        Ok(true)
+    })
+    .await??;
+    Ok(true)
 }
 
 /// Opens a managed project in the calling window, or focuses whichever other
@@ -142,53 +226,7 @@ pub async fn open_paths(
 ) -> Result<()> {
     let app = Arc::clone(&app);
     let label = window.label().to_owned();
-    Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let (projects, pages): (Vec<_>, Vec<_>) = paths.into_iter().partition(|file| {
-            file.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case(koharu_scene::EXTENSION))
-                || crate::legacy::is_legacy_project_dir(file)
-        });
-        let stem = |path: &PathBuf| {
-            path.file_stem()
-                .or_else(|| path.file_name())
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        };
-        let mut target = label;
-        if let Some(path) = projects.last() {
-            if crate::legacy::is_legacy_project_dir(path) {
-                let (name, session) = app.library.import_legacy_dir(path)?;
-                app.open(&target, name, session)?;
-            } else if let Some(owner) = app.find_project_path_window(path) {
-                app.focus_window(&owner);
-                target = owner;
-            } else {
-                app.open(&target, stem(path), app.library.load(path)?)?;
-            }
-        }
-        if let Some(first) = pages.first() {
-            let ws = app.workspace(&target);
-            if ws.project.lock().is_none() {
-                let raw_name = stem(first);
-                let name = if raw_name.trim().is_empty() {
-                    "Untitled".to_owned()
-                } else {
-                    raw_name
-                };
-                if let Some(owner) = app.find_project_window(&name) {
-                    app.focus_window(&owner);
-                    target = owner;
-                } else {
-                    let session = app.library.open_or_create(&name)?;
-                    app.open(&target, name, session)?;
-                }
-            }
-            crate::commands::import::from_paths(&app, &target, pages)?;
-        }
-        Ok(())
-    })
-    .await??)
+    Ok(tokio::task::spawn_blocking(move || app.open_paths(&label, paths)).await??)
 }
 
 #[tauri::command]

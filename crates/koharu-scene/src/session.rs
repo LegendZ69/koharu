@@ -10,7 +10,7 @@ use crate::{
     Tiles, change, edit,
     history::{ProjectDigest, StepDiff},
     project::Picture,
-    store::{LoadedStep, Store},
+    store::{LoadedStep, ProjectFileStats, Store, compute_project_stats},
     tiles,
 };
 
@@ -52,7 +52,14 @@ impl Session {
         let path = path.as_ref();
         let (store, project) = Store::create(path, meta)?;
         let digest = ProjectDigest::of(&project);
-        Ok(Self::assemble(store, path, project, digest, Vec::new(), Vec::new()))
+        Ok(Self::assemble(
+            store,
+            path,
+            project,
+            digest,
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 
     /// The project at `path`. A file from before a project held its own
@@ -98,6 +105,12 @@ impl Session {
     /// `ProjectId`.
     pub fn duplicate(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
         Store::duplicate(from.as_ref(), to.as_ref())
+    }
+
+    /// Reads lightweight page/translation/export statistics from a closed
+    /// project file without loading tiles or blobs.
+    pub fn inspect(path: impl AsRef<Path>) -> Result<ProjectFileStats> {
+        Store::inspect_file(path.as_ref())
     }
 
     fn assemble(
@@ -175,6 +188,17 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         Ok(())
+    }
+
+    /// Records the current timestamp as the project's last export time.
+    pub fn mark_exported(&mut self) -> Result<i64> {
+        self.store.mark_exported()
+    }
+
+    /// Computes lightweight page/translation/export statistics from this open session.
+    pub fn stats(&self) -> Result<ProjectFileStats> {
+        let exported_at_ms = self.store.exported_at_ms()?;
+        Ok(compute_project_stats(&self.project, exported_at_ms))
     }
 
     /// Runs `edit` as one undo step. If it fails, nothing changes.
@@ -544,5 +568,88 @@ mod tests {
         let reopened = Session::open(&copied, Meta::default()).expect("open copy");
         assert_ne!(reopened.id(), id);
         assert_eq!(reopened.project().pages().count(), 1);
+    }
+
+    #[test]
+    fn inspect_and_stats_track_translation_and_export_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("manga.khr");
+        let copy = dir.path().join("manga-copy.khr");
+        {
+            let mut session = Session::create(&path, Meta::default()).expect("create");
+            session
+                .apply(Edit {
+                    label: "setup".to_owned(),
+                    ops: vec![
+                        serde_json::from_value(json!({
+                            "op": "add_page",
+                            "id": "$p1",
+                            "index": 0,
+                            "size": { "width": 100, "height": 100 }
+                        }))
+                        .unwrap(),
+                        serde_json::from_value(json!({
+                            "op": "add_page",
+                            "id": "$p2",
+                            "index": 1,
+                            "size": { "width": 100, "height": 100 }
+                        }))
+                        .unwrap(),
+                        serde_json::from_value(json!({
+                            "op": "add_layer",
+                            "page": "$p1",
+                            "index": 0,
+                            "layer": {
+                                "kind": "block",
+                                "source": {
+                                    "content": "こんにちは"
+                                },
+                                "translation": {
+                                    "content": "Hello"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                        serde_json::from_value(json!({
+                            "op": "add_layer",
+                            "page": "$p2",
+                            "index": 0,
+                            "layer": {
+                                "kind": "block",
+                                "source": {
+                                    "content": "さようなら"
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    ],
+                })
+                .expect("apply");
+            let open_stats = session.stats().expect("open stats");
+            assert_eq!(open_stats.pages, 2);
+            assert_eq!(open_stats.processed_pages, 2);
+            assert_eq!(open_stats.completed_pages, 1);
+            assert_eq!(open_stats.total_texts, 2);
+            assert_eq!(open_stats.translated_texts, 1);
+            assert!(open_stats.exported_at_ms.is_none());
+
+            let ts = session.mark_exported().expect("mark_exported");
+            assert!(ts > 0);
+            assert_eq!(session.stats().expect("stats").exported_at_ms, Some(ts));
+        }
+
+        let inspected = Session::inspect(&path).expect("inspect closed file");
+        assert_eq!(inspected.pages, 2);
+        assert_eq!(inspected.processed_pages, 2);
+        assert_eq!(inspected.completed_pages, 1);
+        assert_eq!(inspected.total_texts, 2);
+        assert_eq!(inspected.translated_texts, 1);
+        assert!(inspected.exported_at_ms.is_some());
+
+        // Duplicated projects start with export status cleared.
+        Session::duplicate(&path, &copy).expect("duplicate");
+        let copy_stats = Session::inspect(&copy).expect("inspect copy");
+        assert_eq!(copy_stats.pages, 2);
+        assert!(copy_stats.exported_at_ms.is_none());
     }
 }

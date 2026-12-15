@@ -467,7 +467,7 @@ export function Updater() {
           <AlertDialogContent
             ref={popup}
             initialFocus={dialog.kind === 'available' ? popup : true}
-            className='flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden sm:max-w-lg'
+            className='flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] flex-col overflow-hidden data-[size=default]:max-w-[calc(100%-2rem)] data-[size=default]:sm:max-w-xl'
           >
             <AlertDialogHeader className='flex shrink-0 flex-row items-start gap-4 text-left'>
               <AlertDialogMedia className='mb-0 shrink-0'>
@@ -666,7 +666,7 @@ export function Updater() {
             {dialog.kind !== 'downloading' &&
               dialog.kind !== 'checking' &&
               dialog.kind !== 'localSyncing' && (
-                <AlertDialogFooter className='m-0 shrink-0 border-0 bg-transparent p-0'>
+                <AlertDialogFooter className='m-0 shrink-0 flex-wrap items-center justify-between gap-2 border-0 bg-transparent p-0'>
                   {dialog.kind !== 'confirm' && dialog.kind !== 'error' && (
                     <div className='mr-auto flex items-center gap-1'>
                       <Button
@@ -834,7 +834,7 @@ function RepoStatusCard({
         <div className='flex flex-wrap items-center gap-1'>
           {info.latestRelease && (
             <Badge variant='outline' className='font-mono'>
-              v{releaseVersionLabel(info.latestRelease)}
+              v{releaseVersionLabel(info.latestRelease).replace(/^v/i, '')}
             </Badge>
           )}
           <CommitStatusBadge check={info.commitCheck} />
@@ -994,7 +994,7 @@ function VersionHistoryDialog({ overview }: { overview: UpdateOverview | null })
         useUpdater.setState({ historyOpen: next, ...(!next ? { selectedCommit: null } : {}) })
       }
     >
-      <DialogContent className='flex max-h-[88dvh] w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl'>
+      <DialogContent className='flex h-[min(86dvh,760px)] max-h-[88dvh] w-[calc(100%-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl'>
         <div className='flex shrink-0 items-start justify-between gap-4 border-b border-border/80 px-5 py-4 pr-11'>
           <DialogHeader className='min-w-0 gap-1'>
             <DialogTitle className='flex items-center gap-2 text-sm font-semibold'>
@@ -1154,8 +1154,8 @@ function VersionHistoryDialog({ overview }: { overview: UpdateOverview | null })
                   </p>
                 )}
 
-                <TabsContent value={repo} className='min-h-0 flex-1 overflow-hidden'>
-                  <ScrollArea className='h-[46dvh] pr-3'>
+                <TabsContent value={repo} className='flex min-h-0 flex-1 flex-col overflow-hidden'>
+                  <ScrollArea className='min-h-0 flex-1' viewportClassName='pr-3'>
                     {section === 'changelog' ? (
                       <FullChangelogPane
                         repo={repo}
@@ -1529,7 +1529,7 @@ function CommitDetailPane({
           {error ?? t('versionHistory.changelogUnavailable')}
         </div>
       ) : (
-        <ScrollArea className='h-[48dvh] pr-3'>
+        <ScrollArea className='min-h-0 flex-1' viewportClassName='pr-3'>
           <div className='space-y-3'>
             <div className='rounded-xl border border-border/80 bg-muted/30 p-3'>
               <p className='text-xs font-semibold text-foreground'>{detail.commit.message}</p>

@@ -1,7 +1,7 @@
 'use client'
 
 import { Check, ChevronDown, LoaderCircle } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { formatDuration } from '@/components/editor/ActivityCenter'
@@ -30,25 +30,34 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
   // Selects the displayed percentage so translation-only camera changes do not re-render the bar.
   const zoom = useKoharuStore((state) => state.camera && Math.round(state.camera.zoom * 100))
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
-  const jobs = useKoharuStore((state) => state.jobs)
-  const activeJob = Object.values(jobs).find((job) => job.state === 'running') ?? null
+  const activeJob = useKoharuStore(
+    (state) => Object.values(state.jobs).find((job) => job.state === 'running') ?? null,
+  )
+  const activeJobId = activeJob?.id ?? null
   const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
-    if (!activeJob) return
+    if (activeJobId === null) return
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [activeJob])
+  }, [activeJobId])
 
-  const pages = project?.pages ?? []
-  const totalTexts = pages.reduce((sum, item) => sum + item.texts, 0)
-  const translatedTexts = pages.reduce((sum, item) => sum + item.translated, 0)
+  const pages = project?.pages
+  const { totalTexts, translatedTexts } = useMemo(() => {
+    let total = 0
+    let translated = 0
+    for (const item of pages ?? []) {
+      total += item.texts
+      translated += item.translated
+    }
+    return { totalTexts: total, translatedTexts: translated }
+  }, [pages])
   const activeEta = activeJob ? estimateJobEtaMs(activeJob, now).overallMs : null
   const activeElapsed = activeJob ? Math.max(0, now - activeJob.startedAt) : 0
 
   return (
-    <footer className='flex h-7 shrink-0 items-center gap-3 border-t border-border/80 bg-[var(--surface-toolbar)] px-2.5 text-[10px] text-muted-foreground'>
+    <footer className='flex h-7 shrink-0 items-center gap-3 overflow-hidden border-t border-border/80 bg-[var(--surface-toolbar)] px-2.5 text-[10px] text-muted-foreground'>
       <div className='flex shrink-0 items-center gap-2'>
         {zoom !== null && (
           <>
@@ -94,8 +103,8 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
       </div>
       <div className='flex-1' />
       {activeJob && (
-        <span className='inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary tabular-nums'>
-          <LoaderCircle className='size-2.5 animate-spin' aria-hidden='true' />
+        <span className='inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary tabular-nums'>
+          <LoaderCircle className='size-2.5 shrink-0 animate-spin' aria-hidden='true' />
           <span>
             {activeJob.completed}/{activeJob.total}
           </span>
@@ -111,7 +120,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
       )}
       {totalTexts > 0 && (
         <span
-          className='tabular-nums'
+          className='shrink-0 whitespace-nowrap tabular-nums'
           title={t('navigator.translated', { translated: translatedTexts, total: totalTexts })}
         >
           {t('status.translatedTotal', {
@@ -122,7 +131,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
         </span>
       )}
       {page && (
-        <span className='tabular-nums'>
+        <span className='shrink-0 whitespace-nowrap tabular-nums'>
           {page.size.width} × {page.size.height} px
         </span>
       )}

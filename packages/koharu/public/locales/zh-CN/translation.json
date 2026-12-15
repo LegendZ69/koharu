@@ -542,7 +542,8 @@
       "themes": {
         "dark": "深色",
         "light": "浅色",
-        "system": "系统"
+        "system": "系统",
+        "oled": "纯黑 OLED"
       },
       "title": "外观"
     },
@@ -680,7 +681,9 @@
         "batchPages": "每次请求页数",
         "batching": "批量翻译",
         "batchingDescription": "将多页合并到一次翻译请求中。每页仍会作为独立的撤销步骤保存。",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "翻译选项",
+        "moreSettingsDescription": "可在“翻译”设置中配置目标语言、视觉、推理、批处理、采样参数、安全过滤与提示词。"
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "恢复默认",
+    "resetToDefault": "恢复默认",
+    "resetSetting": "将 {{setting}} 恢复默认",
+    "resetAll": "重置所有设置",
+    "resetAllTitle": "要将所有设置恢复为默认值吗？",
+    "resetAllDescription": "这将把外观、画布、快捷键、流水线、提供商端点、翻译与渲染器设置恢复为默认值。已保存的 API 密钥和登录状态会被保留。",
+    "resetAllAction": "重置所有设置"
   },
   "start": {
     "create": "创建",
@@ -831,9 +841,32 @@
     "revealAction": "在文件管理器中显示",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "最近修改",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "页数最多",
+      "progress-desc": "完成进度"
+    },
+    "importHint": "导入文件或文件夹，或将其拖放到此屏幕。未填写名称时将自动使用导入项名称。",
+    "modified": "修改于 {{time}}",
+    "modifiedJustNow": "刚刚修改",
+    "filter": {
+      "label": "筛选项目",
+      "all": "所有项目",
+      "inProgress": "进行中",
+      "completed": "已完成",
+      "notProcessed": "未处理",
+      "notExported": "未导出",
+      "exported": "已导出"
+    },
+    "status": {
+      "notProcessed": "未处理",
+      "inProgress": "翻译 {{done}} / {{total}}",
+      "allDone": "全部 {{count}} 页已完成",
+      "allDone_one": "{{count}} 页已完成",
+      "allDone_other": "全部 {{count}} 页已完成",
+      "exported": "已导出",
+      "notExported": "未导出"
     }
   },
   "startup": {

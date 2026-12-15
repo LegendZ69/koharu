@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub use self::model::Recognizer;
-use super::{Member, Task, action, key, writable};
+use super::{Member, Task, action, amortize, key, writable};
 use crate::{PipelineConfig, Stage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -46,7 +46,6 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
     let model = config.recognizer.model;
     let member_refs: Vec<&Member> = members.iter().collect();
     let batch_id = (members.len() > 1).then(Task::next_batch_id);
-    let batch_started = std::time::Instant::now();
     if let Some(id) = batch_id {
         task.emit_batch_started(id, &member_refs, &model.to_string());
     }
@@ -98,6 +97,19 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
             })
             .await?;
     }
+    let batch_elapsed_ms = members.first().map_or(0, |m| m.metrics.elapsed_ms());
+    let total_inf_ms = members
+        .first()
+        .map_or(0, |m| m.metrics.inference_ms.load(std::sync::atomic::Ordering::Relaxed));
+    let count = members.len();
+    for (pos, member) in members.iter().enumerate() {
+        member
+            .metrics
+            .set_elapsed_ms(amortize(batch_elapsed_ms, count, pos));
+        member
+            .metrics
+            .set_inference_ms(amortize(total_inf_ms, count, pos));
+    }
     if let Some(id) = batch_id {
         let queue_wait_ms = members
             .first()
@@ -105,7 +117,7 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
         task.emit_batch_finished(
             id,
             &member_refs,
-            batch_started.elapsed().as_millis() as u64,
+            batch_elapsed_ms,
             queue_wait_ms,
             None,
             false,

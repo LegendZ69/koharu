@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Escuro",
         "light": "Claro",
-        "system": "Sistema"
+        "system": "Sistema",
+        "oled": "Preto OLED"
       },
       "title": "Aparência"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Páginas por solicitação",
         "batching": "Envio em lote",
         "batchingDescription": "Agrupa várias páginas em uma única solicitação de tradução. Cada página mantém sua própria etapa de desfazer.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Opções de tradução",
+        "moreSettingsDescription": "Configure idioma de destino, visão, raciocínio, lotes, amostragem, filtros de segurança e prompts nas configurações de Tradução."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Restaurar padrões",
+    "resetToDefault": "Restaurar padrão",
+    "resetSetting": "Restaurar {{setting}} para o padrão",
+    "resetAll": "Redefinir todas as configurações",
+    "resetAllTitle": "Redefinir todas as configurações para o padrão?",
+    "resetAllDescription": "Redefine aparência, tela, atalhos de teclado, fluxo, endpoints de provedores, tradução e renderização para os padrões. Chaves de API e logins salvos são mantidos.",
+    "resetAllAction": "Redefinir todas as configurações"
   },
   "start": {
     "create": "Criar",
@@ -831,9 +841,32 @@
     "revealAction": "Mostrar no gerenciador de arquivos",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Última modificação",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Mais páginas",
+      "progress-desc": "Progresso"
+    },
+    "importHint": "Importe arquivos ou uma pasta, ou solte-os nesta tela. Sem nome, o projeto recebe o nome deles.",
+    "modified": "Modificado {{time}}",
+    "modifiedJustNow": "Modificado agora mesmo",
+    "filter": {
+      "label": "Filtrar projetos",
+      "all": "Todos os projetos",
+      "inProgress": "Em andamento",
+      "completed": "Concluídos",
+      "notProcessed": "Não processados",
+      "notExported": "Não exportados",
+      "exported": "Exportados"
+    },
+    "status": {
+      "notProcessed": "Não processado",
+      "inProgress": "Tradução {{done}} / {{total}}",
+      "allDone": "Todas as {{count}} páginas concluídas",
+      "allDone_one": "{{count}} página concluída",
+      "allDone_other": "Todas as {{count}} páginas concluídas",
+      "exported": "Exportado",
+      "notExported": "Não exportado"
     }
   },
   "startup": {

@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Oscuro",
         "light": "Claro",
-        "system": "Sistema"
+        "system": "Sistema",
+        "oled": "Negro OLED"
       },
       "title": "Apariencia"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Páginas por solicitud",
         "batching": "Agrupación por lotes",
         "batchingDescription": "Agrupa varias páginas en una sola solicitud de traducción. Cada página conserva su propio paso de deshacer.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Opciones de traducción",
+        "moreSettingsDescription": "Configura idioma de destino, visión, razonamiento, lotes, muestreo, filtros de seguridad y prompts en los ajustes de Traducción."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Restablecer valores",
+    "resetToDefault": "Restablecer valor predeterminado",
+    "resetSetting": "Restablecer {{setting}} a su valor predeterminado",
+    "resetAll": "Restablecer todos los ajustes",
+    "resetAllTitle": "¿Restablecer todos los ajustes predeterminados?",
+    "resetAllDescription": "Restablece apariencia, lienzo, atajos de teclado, flujo, direcciones de proveedores, traducción y renderizado a sus valores predeterminados. Las claves API y sesiones guardadas se conservan.",
+    "resetAllAction": "Restablecer todos los ajustes"
   },
   "start": {
     "create": "Crear",
@@ -831,9 +841,32 @@
     "revealAction": "Mostrar en el gestor de archivos",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Última modificación",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Más páginas",
+      "progress-desc": "Progreso"
+    },
+    "importHint": "Importa archivos o una carpeta, o arrástralos a esta pantalla. Sin nombre, el proyecto toma el suyo.",
+    "modified": "Modificado {{time}}",
+    "modifiedJustNow": "Modificado justo ahora",
+    "filter": {
+      "label": "Filtrar proyectos",
+      "all": "Todos los proyectos",
+      "inProgress": "En progreso",
+      "completed": "Completados",
+      "notProcessed": "Sin procesar",
+      "notExported": "Sin exportar",
+      "exported": "Exportados"
+    },
+    "status": {
+      "notProcessed": "Sin procesar",
+      "inProgress": "Traducción {{done}} / {{total}}",
+      "allDone": "Las {{count}} páginas listas",
+      "allDone_one": "{{count}} página lista",
+      "allDone_other": "Las {{count}} páginas listas",
+      "exported": "Exportado",
+      "notExported": "Sin exportar"
     }
   },
   "startup": {

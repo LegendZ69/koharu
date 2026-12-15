@@ -1,28 +1,18 @@
 'use client'
 
 import { useVirtualizer } from '@tanstack/react-virtual'
-import {
-  Brain,
-  Check,
-  Eye,
-  ListFilter,
-  LoaderCircle,
-  RotateCcw,
-  Search,
-  Wrench,
-  X,
-} from 'lucide-react'
+import { Brain, Check, Eye, ListFilter, LoaderCircle, RotateCcw, Wrench } from 'lucide-react'
 import { useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MenuPanel } from '@/components/controls/MenuPanel'
+import { PickerSearch } from '@/components/controls/PickerSearch'
 import { vendorName } from '@/lib/vendors'
 import type { Model } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Combobox,
   ComboboxEmpty,
-  ComboboxInput,
   ComboboxItem,
   ComboboxList,
   useComboboxFilteredItems,
@@ -164,28 +154,12 @@ export function ModelPicker({
       }}
     >
       <div className='mb-0.5 flex items-center gap-1 border-b border-border/60 pb-1'>
-        <div className='relative flex min-w-0 flex-1 items-center rounded-md bg-muted/50 focus-within:bg-background'>
-          <Search className='pointer-events-none ml-2 size-3 shrink-0 text-muted-foreground' />
-          <ComboboxInput
-            autoFocus
-            showTrigger={false}
-            aria-label={t('modelPicker.search')}
-            placeholder={t('modelPicker.search')}
-            className='h-7 flex-1 border-0 bg-transparent text-[11px] shadow-none focus-within:border-transparent focus-within:ring-0 [&>input]:h-7 [&>input]:px-1.5 [&>input]:text-[11px]'
-          />
-          {query && (
-            <Button
-              type='button'
-              variant='ghost'
-              size='icon-xs'
-              aria-label={t('common.clearSearch')}
-              className='mr-0.5 size-5 shrink-0 text-muted-foreground hover:text-foreground'
-              onClick={() => setQuery('')}
-            >
-              <X className='size-3' />
-            </Button>
-          )}
-        </div>
+        <PickerSearch
+          query={query}
+          label={t('modelPicker.search')}
+          className='min-w-0 flex-1'
+          onClear={() => setQuery('')}
+        />
 
         <Popover>
           <PopoverTrigger

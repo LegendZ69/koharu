@@ -39,6 +39,10 @@ fn main() {
             "cargo:rerun-if-changed={}",
             git_dir.join("packed-refs").display()
         );
+        let index_path = git_dir.join("index");
+        if index_path.exists() {
+            println!("cargo:rerun-if-changed={}", index_path.display());
+        }
         if let Some(symbolic) = git(&manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
             println!(
                 "cargo:rerun-if-changed={}",

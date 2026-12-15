@@ -154,6 +154,9 @@ export function KeyboardPreferences() {
     <PreferencePage
       title={t('settings.keyboard.title')}
       description={t('settings.keyboard.description')}
+      onReset={() => setShortcuts({})}
+      resetDisabled={Object.keys(keys).length === 0}
+      resetLabel={t('settings.keyboard.resetAll')}
     >
       <div className='flex items-center gap-2'>
         <ListSearch
@@ -162,24 +165,27 @@ export function KeyboardPreferences() {
           className='w-64'
           onChange={setQuery}
         />
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          className='ml-auto text-muted-foreground'
-          disabled={Object.keys(keys).length === 0}
-          onClick={() => setShortcuts({})}
-        >
-          {t('settings.keyboard.resetAll')}
-        </Button>
       </div>
       {shown.map(([title, shortcuts]) => (
         <PreferenceSection key={title} title={t(title)}>
           {shortcuts.map((shortcut) => {
             const label = keyboard.label(shortcut)
             const listening = recording === shortcut
+            const customized = shortcut in keys
             return (
-              <PreferenceRow key={shortcut} title={t(names[shortcut])}>
+              <PreferenceRow
+                key={shortcut}
+                title={t(names[shortcut])}
+                onReset={
+                  customized
+                    ? () => {
+                        const next = { ...keys }
+                        delete next[shortcut]
+                        setShortcuts(next)
+                      }
+                    : undefined
+                }
+              >
                 <Button
                   type='button'
                   variant='outline'

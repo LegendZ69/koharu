@@ -1,26 +1,53 @@
 'use client'
 
+import { RotateCcw } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
+
+import { Button } from '@koharu/ui/components/button'
 import { Input } from '@koharu/ui/components/input'
 import {
   NumberField as NumberFieldRoot,
   NumberFieldGroup,
   NumberFieldInput,
 } from '@koharu/ui/components/number-field'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
 export function PreferencePage({
   title,
   description,
+  onReset,
+  resetDisabled = false,
+  resetLabel,
   children,
 }: {
   title: string
   description: string
+  onReset?: () => void
+  resetDisabled?: boolean
+  resetLabel?: string
   children: React.ReactNode
 }) {
+  const { t } = useTranslation()
   return (
     <div className='max-w-3xl'>
-      <header className='mb-8'>
-        <h2 className='text-[20px] font-semibold tracking-[-0.02em]'>{title}</h2>
-        <p className='mt-1 max-w-xl text-[12px] leading-5 text-muted-foreground'>{description}</p>
+      <header className='mb-8 flex items-start justify-between gap-4'>
+        <div className='min-w-0'>
+          <h2 className='text-[20px] font-semibold tracking-[-0.02em]'>{title}</h2>
+          <p className='mt-1 max-w-xl text-[12px] leading-5 text-muted-foreground'>{description}</p>
+        </div>
+        {onReset && (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            className='mt-0.5 shrink-0 gap-1.5 text-muted-foreground hover:text-foreground'
+            disabled={resetDisabled}
+            onClick={onReset}
+          >
+            <RotateCcw className='size-3.5' />
+            {resetLabel ?? t('settings.resetSection')}
+          </Button>
+        )}
       </header>
       <div className='grid gap-8'>{children}</div>
     </div>
@@ -54,20 +81,47 @@ export function PreferenceSection({
 export function PreferenceRow({
   title,
   description,
+  onReset,
+  resetLabel,
   children,
   align = 'center',
 }: {
   title: string
   description?: string
+  onReset?: () => void
+  resetLabel?: string
   children: React.ReactNode
   align?: 'center' | 'start'
 }) {
+  const { t } = useTranslation()
+  const label = resetLabel ?? t('settings.resetSetting', { setting: title })
   return (
     <div
       className={`grid grid-cols-[minmax(150px,0.9fr)_minmax(220px,1.1fr)] gap-6 py-3.5 ${align === 'start' ? 'items-start' : 'items-center'}`}
     >
       <div>
-        <p className='text-[12px] font-medium'>{title}</p>
+        <div className='flex items-center gap-1.5'>
+          <p className='text-[12px] font-medium'>{title}</p>
+          {onReset && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon-xs'
+                    className='size-5 shrink-0 text-muted-foreground hover:text-foreground'
+                    aria-label={label}
+                    onClick={onReset}
+                  />
+                }
+              >
+                <RotateCcw className='size-3' />
+              </TooltipTrigger>
+              <TooltipContent side='top'>{t('settings.resetToDefault')}</TooltipContent>
+            </Tooltip>
+          )}
+        </div>
         {description && (
           <p className='mt-0.5 text-[10px] leading-4 text-muted-foreground'>{description}</p>
         )}

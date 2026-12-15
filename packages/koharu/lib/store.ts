@@ -72,6 +72,17 @@ export type ReaderLayout = 'continuous' | 'single' | 'spread'
 export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
+export const DEFAULT_CANVAS_SETTINGS = {
+  rulers: false,
+  grid: { shown: false, snap: true, every: 100, subdivisions: 4 } as Grid,
+  canvasColor: 'default' as CanvasColor,
+  customCanvasColor: '#808080',
+  editFitWidth: false,
+  editScrollPages: false,
+  readerLayout: 'continuous' as ReaderLayout,
+  readerFit: 'width' as ReaderFit,
+} as const
+
 /** Pages still needing work for `stages`: includes undetected (`texts === 0`)
  * pages when `detect` is part of the run, otherwise pages with untranslated blocks. */
 export function untranslatedPageIds(
@@ -266,6 +277,8 @@ interface KoharuStore {
   setBrush: (brush: CanvasBrush) => void
   setWand: (wand: Partial<Wand>) => void
   setStamp: (stamp: Partial<Stamp>) => void
+  resetCanvasSettings: () => void
+  resetAllWorkspaceSettings: () => void
   dismissJob: (id: string) => void
   dismissDownload: (id: number) => void
 }
@@ -298,18 +311,18 @@ export const useKoharuStore = create<KoharuStore>()(
       settingsOpen: false,
       settingsTab: 'appearance',
       original: false,
-      rulers: false,
-      grid: { shown: false, snap: true, every: 100, subdivisions: 4 },
-      canvasColor: 'default',
-      customCanvasColor: '#808080',
+      rulers: DEFAULT_CANVAS_SETTINGS.rulers,
+      grid: { ...DEFAULT_CANVAS_SETTINGS.grid },
+      canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
+      customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
       shortcuts: {},
       historyOpen: false,
       galleryOpen: false,
       reading: false,
-      readerLayout: 'continuous',
-      readerFit: 'width',
-      editFitWidth: false,
-      editScrollPages: false,
+      readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
+      readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+      editFitWidth: DEFAULT_CANVAS_SETTINGS.editFitWidth,
+      editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
       exportCbzFormat: 'png',
       exportQuality: 90,
       loading: null,
@@ -344,6 +357,40 @@ export const useKoharuStore = create<KoharuStore>()(
       setBrush: (brush) => set({ brush }),
       setWand: (wand) => set((state) => ({ wand: { ...state.wand, ...wand } })),
       setStamp: (stamp) => set((state) => ({ stamp: { ...state.stamp, ...stamp } })),
+      resetCanvasSettings: () =>
+        set((state) => ({
+          grid: {
+            ...state.grid,
+            every: DEFAULT_CANVAS_SETTINGS.grid.every,
+            subdivisions: DEFAULT_CANVAS_SETTINGS.grid.subdivisions,
+          },
+          canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
+          customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
+          editFitWidth: DEFAULT_CANVAS_SETTINGS.editFitWidth,
+          editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
+          readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
+          readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+        })),
+      resetAllWorkspaceSettings: () =>
+        set({
+          tool: 'select',
+          brush: { diameter: 48, color: '#FFFFFF' },
+          wand: { tolerance: 32, contiguous: true, antialias: true },
+          stamp: { aligned: true },
+          rulers: DEFAULT_CANVAS_SETTINGS.rulers,
+          grid: { ...DEFAULT_CANVAS_SETTINGS.grid },
+          canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
+          customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
+          shortcuts: {},
+          processingScope: 'project',
+          processingStages: [...pipelineStages],
+          readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
+          readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+          editFitWidth: DEFAULT_CANVAS_SETTINGS.editFitWidth,
+          editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
+          exportCbzFormat: 'png',
+          exportQuality: 90,
+        }),
       dismissJob: (id) =>
         set((state) => {
           const jobs = { ...state.jobs }
@@ -529,21 +576,37 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       }
     }
     case 'batch_started': {
+      const startedAt = event.started_at_ms || now
       const batch: BatchTelemetry = {
         batchId: event.batch_id,
         stage: event.stage,
         pages: event.pages,
         model: event.model,
         state: 'running',
-        startedAt: event.started_at_ms || now,
+        startedAt,
         endedAt: null,
         elapsedMs: 0,
         queueWaitMs: 0,
         tokens: null,
         resources: null,
       }
+      // Keep active entries linked to the latest batch (e.g. after a split retry
+      // or a local model load that started page 0 before batch creation).
+      let active = current.active
+      let activeChanged = false
+      for (const page of event.pages) {
+        const key = `${page}:${event.stage}`
+        if (key in active) {
+          if (!activeChanged) {
+            active = { ...active }
+            activeChanged = true
+          }
+          active[key] = { ...active[key], batchId: event.batch_id, startedAt }
+        }
+      }
       return {
         ...current,
+        active,
         batches: [...current.batches.filter((b) => b.batchId !== event.batch_id), batch],
       }
     }
@@ -788,9 +851,24 @@ export function estimateJobEtaMs(
       hasAnyEstimate = true
       const activeForStage = activeList.filter((item) => item.stage === stage)
       let inFlightCredit = 0
+      const activeBatches = new Map<number, { count: number; startedAt: number }>()
       for (const item of activeForStage) {
-        const spent = Math.max(0, now - item.startedAt)
-        inFlightCredit += Math.min(rate * 0.85, spent)
+        if (item.batchId == null) {
+          const spent = Math.max(0, now - item.startedAt)
+          inFlightCredit += Math.min(rate * 0.85, spent)
+        } else {
+          const existing = activeBatches.get(item.batchId)
+          if (existing) {
+            existing.count += 1
+            existing.startedAt = Math.min(existing.startedAt, item.startedAt)
+          } else {
+            activeBatches.set(item.batchId, { count: 1, startedAt: item.startedAt })
+          }
+        }
+      }
+      for (const batch of activeBatches.values()) {
+        const spent = Math.max(0, now - batch.startedAt)
+        inFlightCredit += Math.min(batch.count * rate * 0.85, spent)
       }
       perStageMs[stage] = Math.max(0, remaining * rate - inFlightCredit)
     }

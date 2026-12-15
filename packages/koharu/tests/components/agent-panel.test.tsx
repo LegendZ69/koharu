@@ -285,6 +285,7 @@ describe('Gemini provider settings and model search', () => {
     const setApiKeyDeferred = Promise.withResolvers<null>()
     const setApiKey = vi.spyOn(commands, 'setApiKey').mockReturnValue(setApiKeyDeferred.promise)
     vi.spyOn(commands, 'getPreferences').mockResolvedValue(defaultPreferences())
+    vi.spyOn(commands, 'getDefaultPreferences').mockResolvedValue(defaultPreferences())
 
     let connected = false
     vi.spyOn(commands, 'listVendors').mockImplementation(async () =>

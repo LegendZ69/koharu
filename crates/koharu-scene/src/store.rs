@@ -73,6 +73,27 @@ const HISTORY_SCHEMA: &str = indoc! {"
     ) STRICT;
 "};
 
+/// Auxiliary table for lightweight project status metadata (such as last export
+/// timestamp). Kept compatible with upstream project files, which ignore
+/// unknown tables.
+const STATUS_SCHEMA: &str = indoc! {"
+    CREATE TABLE IF NOT EXISTS project_status(
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      exported_at_ms INTEGER
+    ) STRICT;
+"};
+
+/// Lightweight project progress & export summary for the start screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectFileStats {
+    pub pages: u32,
+    pub processed_pages: u32,
+    pub completed_pages: u32,
+    pub total_texts: u32,
+    pub translated_texts: u32,
+    pub exported_at_ms: Option<i64>,
+}
+
 /// One reconstructed history entry loaded from disk.
 pub(crate) struct LoadedStep {
     pub seq: i64,
@@ -214,6 +235,9 @@ impl Store {
                 "UPDATE project SET id = ?1",
                 params![ProjectId(Uuid::now_v7()).to_string()],
             )?;
+            if has_status_table(&conn)? {
+                conn.execute("DELETE FROM project_status", [])?;
+            }
             Ok(())
         };
         if let Err(error) = copy() {
@@ -341,6 +365,194 @@ impl Store {
         }
         Ok(())
     }
+
+    /// Records the current timestamp as the project's last export time.
+    pub(crate) fn mark_exported(&mut self) -> Result<i64> {
+        let conn = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
+        conn.execute_batch(STATUS_SCHEMA)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64);
+        conn.execute(
+            "INSERT OR REPLACE INTO project_status(id, exported_at_ms) VALUES (1, ?1)",
+            params![now_ms],
+        )?;
+        Ok(now_ms)
+    }
+
+    /// Returns the last export timestamp recorded in this project, if any.
+    pub(crate) fn exported_at_ms(&self) -> Result<Option<i64>> {
+        read_exported_at_ms(&self.conn())
+    }
+
+    /// Reads lightweight page/translation/export statistics from a closed
+    /// project file without loading tiles or blobs.
+    pub(crate) fn inspect_file(path: &Path) -> Result<ProjectFileStats> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::ZERO)?;
+        let application_id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        if application_id != APPLICATION_ID {
+            return Err(Error::corrupt("this is not a Koharu project"));
+        }
+        let exported_at_ms = read_exported_at_ms(&conn)?;
+        let mut stats = ProjectFileStats {
+            exported_at_ms,
+            ..ProjectFileStats::default()
+        };
+        let mut stmt = conn.prepare("SELECT page FROM pages")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let page: InspectPage = serde_json::from_str(&raw).map_err(Error::corrupt)?;
+            stats.pages = stats.pages.saturating_add(1);
+            let mut page_texts = 0u32;
+            let mut page_translated = 0u32;
+            count_inspect_layers(&page.layers, &mut page_texts, &mut page_translated);
+            let has_layers = !page.layers.is_empty();
+            if has_layers {
+                stats.processed_pages = stats.processed_pages.saturating_add(1);
+            }
+            stats.total_texts = stats.total_texts.saturating_add(page_texts);
+            stats.translated_texts = stats.translated_texts.saturating_add(page_translated);
+            if (page_texts > 0 && page_translated >= page_texts) || (has_layers && page_texts == 0)
+            {
+                stats.completed_pages = stats.completed_pages.saturating_add(1);
+            }
+        }
+        Ok(stats)
+    }
+}
+
+#[derive(Deserialize)]
+struct InspectPage {
+    #[serde(default)]
+    layers: Vec<InspectLayer>,
+}
+
+#[derive(Deserialize)]
+struct InspectLayer {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    translation: Option<InspectText>,
+    #[serde(default)]
+    children: Vec<InspectLayer>,
+}
+
+#[derive(Deserialize)]
+struct InspectText {
+    #[serde(default)]
+    content: InspectRichText,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum InspectRichText {
+    #[default]
+    Empty,
+    Plain(String),
+    Spans(Vec<InspectSpan>),
+}
+
+impl InspectRichText {
+    fn has_non_whitespace(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Plain(text) => !text.trim().is_empty(),
+            Self::Spans(spans) => spans.iter().any(|span| !span.insert.trim().is_empty()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InspectSpan {
+    #[serde(default)]
+    insert: String,
+}
+
+fn count_inspect_layers(layers: &[InspectLayer], texts: &mut u32, translated: &mut u32) {
+    for layer in layers {
+        if layer.kind == "block" {
+            *texts = texts.saturating_add(1);
+            if layer
+                .translation
+                .as_ref()
+                .is_some_and(|text| text.content.has_non_whitespace())
+            {
+                *translated = translated.saturating_add(1);
+            }
+        }
+        if !layer.children.is_empty() {
+            count_inspect_layers(&layer.children, texts, translated);
+        }
+    }
+}
+
+/// Computes `ProjectFileStats` from an in-memory `Project`.
+pub(crate) fn compute_project_stats(
+    project: &Project,
+    exported_at_ms: Option<i64>,
+) -> ProjectFileStats {
+    let mut stats = ProjectFileStats {
+        exported_at_ms,
+        ..ProjectFileStats::default()
+    };
+    for page in project.pages() {
+        stats.pages = stats.pages.saturating_add(1);
+        let mut page_texts = 0u32;
+        let mut page_translated = 0u32;
+        for layer in depth_first(&page.layers) {
+            if let Content::Block(block) = &layer.content {
+                page_texts = page_texts.saturating_add(1);
+                if block
+                    .translation
+                    .as_ref()
+                    .is_some_and(|text| text.content.0.iter().any(|s| !s.insert.trim().is_empty()))
+                {
+                    page_translated = page_translated.saturating_add(1);
+                }
+            }
+        }
+        let has_layers = !page.layers.is_empty();
+        if has_layers {
+            stats.processed_pages = stats.processed_pages.saturating_add(1);
+        }
+        stats.total_texts = stats.total_texts.saturating_add(page_texts);
+        stats.translated_texts = stats.translated_texts.saturating_add(page_translated);
+        if (page_texts > 0 && page_translated >= page_texts) || (has_layers && page_texts == 0) {
+            stats.completed_pages = stats.completed_pages.saturating_add(1);
+        }
+    }
+    stats
+}
+
+fn has_status_table(conn: &Connection) -> Result<bool> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_status'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(exists)
+}
+
+fn read_exported_at_ms(conn: &Connection) -> Result<Option<i64>> {
+    if !has_status_table(conn)? {
+        return Ok(None);
+    }
+    let ts: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT exported_at_ms FROM project_status WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(ts.flatten())
 }
 
 /// Every blob the project names: its tiles, its images' files, and its pages'
@@ -546,10 +758,7 @@ fn sweep(
                     tx.execute("DELETE FROM history_steps WHERE seq < ?1", [min_seq])?;
                 }
                 None => {
-                    tx.execute(
-                        "DELETE FROM history_steps WHERE seq <= ?1",
-                        [current_seq],
-                    )?;
+                    tx.execute("DELETE FROM history_steps WHERE seq <= ?1", [current_seq])?;
                 }
             }
             match max_redo_seq {
@@ -557,10 +766,7 @@ fn sweep(
                     tx.execute("DELETE FROM history_steps WHERE seq > ?1", [max_seq])?;
                 }
                 None => {
-                    tx.execute(
-                        "DELETE FROM history_steps WHERE seq > ?1",
-                        [current_seq],
-                    )?;
+                    tx.execute("DELETE FROM history_steps WHERE seq > ?1", [current_seq])?;
                 }
             }
         }

@@ -40,9 +40,18 @@ const DEFAULT_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_URI: &str = "https://oauth2.googleapis.com/revoke";
 const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+#[cfg(test)]
 const GENERATIVE_LANGUAGE_SCOPE: &str =
     "https://www.googleapis.com/auth/generative-language.retriever";
 const OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language.retriever";
+
+fn scopes_for_vendor(vendor: &str) -> &'static str {
+    if vendor == super::vertex::PROVIDER_NAME {
+        CLOUD_PLATFORM_SCOPE
+    } else {
+        OAUTH_SCOPES
+    }
+}
 const JWT_LIFETIME_SECS: u64 = 3600;
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_SKEW: Duration = Duration::from_secs(60);
@@ -63,6 +72,45 @@ pub(crate) enum GoogleCredential {
 pub(crate) enum OAuthIdentity {
     ServiceAccount(Arc<ServiceAccount>),
     AuthorizedUser(Arc<AuthorizedUser>),
+}
+
+impl OAuthIdentity {
+    /// Stable SHA-256 fingerprint of this identity, used to cache resolved
+    /// API endpoints without retaining secrets in cache keys.
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let (a, b, c) = match self {
+            Self::ServiceAccount(sa) => (
+                sa.client_email.as_str(),
+                sa.private_key.as_str(),
+                sa.token_uri(),
+            ),
+            Self::AuthorizedUser(user) => (
+                user.client_id.as_str(),
+                user.refresh_token.as_str(),
+                user.token_uri(),
+            ),
+        };
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(a.as_bytes());
+        ctx.update(b"\0");
+        ctx.update(b.as_bytes());
+        ctx.update(b"\0");
+        ctx.update(c.as_bytes());
+        let hash = ctx.finish();
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(hash.as_ref());
+        bytes
+    }
+
+    /// GCP project embedded in the credential JSON (`project_id` or `quota_project_id`).
+    pub(crate) fn embedded_project(&self) -> Option<&str> {
+        match self {
+            Self::ServiceAccount(sa) => sa.project_id.as_deref(),
+            Self::AuthorizedUser(user) => user.quota_project_id.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -426,6 +474,7 @@ impl SignIn for Bearer {
 
 /// Builds Google's OAuth 2.0 authorization URL with PKCE S256 and offline refresh access.
 fn authorization_url(
+    vendor: &str,
     client: &DesktopOAuthClient,
     redirect_uri: &str,
     state: &str,
@@ -436,7 +485,7 @@ fn authorization_url(
         .append_pair("client_id", client.client_id.trim())
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_type", "code")
-        .append_pair("scope", OAUTH_SCOPES)
+        .append_pair("scope", scopes_for_vendor(vendor))
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state)
@@ -479,7 +528,13 @@ async fn sign_in_with_oauth_client(
         .listen(state.secret().clone(), Instant::now() + SIGN_IN_TIMEOUT)
         .context("couldn't start local callback listener for Google sign-in")?;
     let redirect_uri = listener.redirect_uri().to_owned();
-    let url = authorization_url(client, &redirect_uri, state.secret(), challenge.as_str())?;
+    let url = authorization_url(
+        vendor,
+        client,
+        &redirect_uri,
+        state.secret(),
+        challenge.as_str(),
+    )?;
     prompt(SignInPrompt {
         url,
         opened: false,
@@ -616,14 +671,77 @@ fn find_gcloud() -> Option<PathBuf> {
     None
 }
 
+/// Returns the user's configured default GCP project from `gcloud config get-value project`, if any.
+pub(crate) async fn gcloud_default_project() -> Option<String> {
+    let gcloud = find_gcloud()?;
+    let output = Command::new(gcloud)
+        .args(["config", "get-value", "project"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let project = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if project.is_empty() || project.eq_ignore_ascii_case("(unset)") {
+        None
+    } else {
+        Some(project)
+    }
+}
+
+/// Lists active GCP projects accessible to `identity` via Cloud Resource Manager.
+pub(crate) async fn list_accessible_projects(identity: &OAuthIdentity) -> Vec<String> {
+    let Ok(token) = access_token(identity).await else {
+        return Vec::new();
+    };
+    let Ok(client) = reqwest() else {
+        return Vec::new();
+    };
+    let Ok(response) = client
+        .get("https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE")
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !response.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = response.json::<Value>().await else {
+        return Vec::new();
+    };
+    body.get("projects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 async fn sign_in_with_gcloud(
     vendor: &str,
     gcloud: PathBuf,
     prompt: impl Fn(SignInPrompt) + Send + Sync + 'static,
 ) -> Result<()> {
-    let scopes = format!("{CLOUD_PLATFORM_SCOPE},{GENERATIVE_LANGUAGE_SCOPE}");
+    // Do NOT pass `--scopes` with `generative-language.retriever`: Google blocks
+    // gcloud's built-in OAuth client whenever non-default scopes are requested
+    // without `--client-id-file` ("This app is blocked"). Default ADC scopes
+    // grant `cloud-platform`, which works directly on Vertex AI and via
+    // Vertex AI routing under `gcp.gemini`.
     let mut child = Command::new(&gcloud)
-        .args(["auth", "application-default", "login", "--scopes", &scopes])
+        .args(["auth", "application-default", "login"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -676,7 +794,15 @@ async fn import_adc_file(vendor: &str, path: &std::path::Path) -> Result<()> {
             path.display()
         );
     };
-    let record = SecretString::from(serde_json::to_string(&*user)?);
+    let mut user = (*user).clone();
+    if user
+        .quota_project_id
+        .as_deref()
+        .is_none_or(|project| project.trim().is_empty())
+    {
+        user.quota_project_id = gcloud_default_project().await;
+    }
+    let record = SecretString::from(serde_json::to_string(&user)?);
     secrets::set(vendor, record).await?;
     Ok(())
 }
@@ -781,6 +907,7 @@ mod tests {
             token_uri: None,
         };
         let url = authorization_url(
+            "gcp.gemini",
             &client,
             "http://127.0.0.1:43210/oauth2callback",
             "state-xyz",
@@ -800,5 +927,19 @@ mod tests {
         assert_eq!(params["access_type"], "offline");
         assert_eq!(params["prompt"], "consent");
         assert!(params["scope"].contains(CLOUD_PLATFORM_SCOPE));
+        assert!(params["scope"].contains(GENERATIVE_LANGUAGE_SCOPE));
+
+        let vertex_url = authorization_url(
+            "vertexai",
+            &client,
+            "http://127.0.0.1:43210/oauth2callback",
+            "state-xyz",
+            "challenge-abc",
+        )
+        .unwrap();
+        let vertex_parsed = url::Url::parse(&vertex_url).unwrap();
+        let vertex_params: std::collections::HashMap<_, _> =
+            vertex_parsed.query_pairs().into_owned().collect();
+        assert_eq!(vertex_params["scope"], CLOUD_PLATFORM_SCOPE);
     }
 }

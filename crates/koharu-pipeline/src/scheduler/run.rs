@@ -1,8 +1,9 @@
 //! A run: what it works on, and its graph of jobs, a page's stage each, with
 //! an edge for what each needs: detection before the page's other stages,
-//! recognition before translation, and each page's translation before the
-//! next page's. A job is ready when nothing points at it, and a finished job
-//! leaves the graph.
+//! recognition before translation, each page's translation before the next
+//! page's, and inpainting after translation (or recognition when translation
+//! isn't in the run) so untranslated pages aren't blanked out prematurely. A
+//! job is ready when nothing points at it, and a finished job leaves the graph.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,6 +38,9 @@ pub(super) struct Job {
     pub(super) index: usize,
     pub(super) stage: Stage,
     pub(super) blocks: Option<Arc<[LayerId]>>,
+    /// When inpainting follows translation in the same run, skip blocks that
+    /// weren't translated (e.g. unchanged text, empty OCR, or failed pages).
+    pub(super) translated_only: bool,
     pub(super) running: bool,
 }
 
@@ -166,6 +170,7 @@ impl Run {
     ) -> Self {
         let mut graph = StableDiGraph::new();
         let mut translated = None;
+        let has_translate = stages.contains(&Stage::Translate);
         for (index, (page, blocks)) in plan.pages.into_iter().enumerate() {
             let jobs: BTreeMap<Stage, NodeIndex> = stages
                 .iter()
@@ -175,6 +180,7 @@ impl Run {
                         index,
                         stage,
                         blocks: blocks.clone(),
+                        translated_only: stage == Stage::Inpaint && has_translate,
                         running: false,
                     };
                     (stage, graph.add_node(job))
@@ -191,6 +197,13 @@ impl Run {
                 }
                 if let Some(before) = translated.replace(translate) {
                     graph.add_edge(before, translate, ());
+                }
+            }
+            if let Some(&inpaint) = jobs.get(&Stage::Inpaint) {
+                if let Some(&translate) = jobs.get(&Stage::Translate) {
+                    graph.add_edge(translate, inpaint, ());
+                } else if let Some(&recognize) = jobs.get(&Stage::Recognize) {
+                    graph.add_edge(recognize, inpaint, ());
                 }
             }
         }
@@ -335,6 +348,67 @@ mod tests {
         assert_eq!(ready(&run), [(0, Stage::Translate)]);
         finish(&mut run, 0, Stage::Translate);
         assert_eq!(ready(&run), [(1, Stage::Translate)]);
+        Ok(())
+    }
+
+    #[test]
+    fn inpaint_waits_for_translate_when_present_and_recognize_otherwise() -> anyhow::Result<()> {
+        let (_dir, session, ..) = project()?;
+        let session = Arc::new(Mutex::new(session));
+        let project = session.lock().project();
+
+        // Full pipeline: Detect -> Recognize -> Translate -> Inpaint per page.
+        let full = stages(&[
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let plan = Plan::new(&project, &Target::Project, &full)?;
+        let mut run = Run::new(
+            RunId(0),
+            Arc::clone(&session),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+            &full,
+        );
+        finish(&mut run, 0, Stage::Detect);
+        assert_eq!(ready(&run), [(0, Stage::Recognize), (1, Stage::Detect)]);
+        finish(&mut run, 0, Stage::Recognize);
+        assert_eq!(ready(&run), [(0, Stage::Translate), (1, Stage::Detect)]);
+        finish(&mut run, 0, Stage::Translate);
+        assert_eq!(ready(&run), [(0, Stage::Inpaint), (1, Stage::Detect)]);
+
+        // Without Translate, Inpaint waits for Recognize.
+        let ocr_inpaint = stages(&[Stage::Detect, Stage::Recognize, Stage::Inpaint]);
+        let plan = Plan::new(&project, &Target::Project, &ocr_inpaint)?;
+        let mut run = Run::new(
+            RunId(1),
+            Arc::clone(&session),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+            &ocr_inpaint,
+        );
+        finish(&mut run, 0, Stage::Detect);
+        assert_eq!(ready(&run), [(0, Stage::Recognize), (1, Stage::Detect)]);
+        finish(&mut run, 0, Stage::Recognize);
+        assert_eq!(ready(&run), [(0, Stage::Inpaint), (1, Stage::Detect)]);
+
+        // Without Recognize or Translate, Detect -> Inpaint runs immediately.
+        let clean_only = stages(&[Stage::Detect, Stage::Inpaint]);
+        let plan = Plan::new(&project, &Target::Project, &clean_only)?;
+        let mut run = Run::new(
+            RunId(2),
+            session,
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+            &clean_only,
+        );
+        finish(&mut run, 0, Stage::Detect);
+        assert_eq!(ready(&run), [(0, Stage::Inpaint), (1, Stage::Detect)]);
         Ok(())
     }
 }

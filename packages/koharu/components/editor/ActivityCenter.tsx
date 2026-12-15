@@ -1,6 +1,7 @@
 'use client'
 
 import { useMutationState } from '@tanstack/react-query'
+import { observeElementRect, useVirtualizer } from '@tanstack/react-virtual'
 import {
   Activity,
   ChevronDown,
@@ -17,7 +18,7 @@ import {
   Square,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { formatBytes } from '@/components/editor/ResourceMonitor'
@@ -32,13 +33,7 @@ import {
   type PageTelemetry,
   type StageTelemetry,
 } from '@/lib/store'
-import {
-  commands,
-  type PageSummary,
-  type Stage,
-  type TokenUsage,
-  type Transfer,
-} from '@koharu/ipc/protocol'
+import { commands, type Stage, type TokenUsage, type Transfer } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -82,10 +77,10 @@ function hasTokens(tokens: TokenUsage | null | undefined): tokens is TokenUsage 
   return Boolean(tokens && (tokens.input > 0 || tokens.output > 0))
 }
 
-function formatPageRange(pageIds: string[], pages: PageSummary[] | undefined): string {
-  if (!pages || pageIds.length === 0) return `${pageIds.length}`
+function formatPageRange(pageIds: string[], pageNumberById: ReadonlyMap<string, number>): string {
+  if (pageNumberById.size === 0 || pageIds.length === 0) return `${pageIds.length}`
   const nums = pageIds
-    .map((id) => pages.findIndex((p) => p.id === id) + 1)
+    .map((id) => pageNumberById.get(id) ?? 0)
     .filter((n) => n > 0)
     .sort((a, b) => a - b)
   if (nums.length === 0) return `${pageIds.length}`
@@ -105,6 +100,14 @@ function formatPageRange(pageIds: string[], pages: PageSummary[] | undefined): s
   }
   ranges.push(start === end ? `${start}` : `${start}–${end}`)
   return `p.${ranges.join(', ')}`
+}
+
+function jobHasDetails(job: Job): boolean {
+  return (
+    Object.keys(job.stageStats).length > 0 ||
+    job.batches.length > 0 ||
+    Object.keys(job.pageStats).length > 0
+  )
 }
 
 export function ActivityCenter() {
@@ -128,7 +131,8 @@ export function ActivityCenter() {
   // Collapsed to its title, which then says whether work runs or failed, so it covers less of
   // the canvas and the panel beside it; like other open things it starts open again next time.
   const [open, setOpen] = useState(true)
-  const [expandedJobs, setExpandedJobs] = useState<Record<number, boolean>>({})
+  // Details start expanded for every job; track only jobs the user explicitly collapsed.
+  const [collapsedJobs, setCollapsedJobs] = useState<Record<number, boolean>>({})
 
   if (
     activities.length === 0 &&
@@ -143,7 +147,7 @@ export function ActivityCenter() {
     runningDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'running')
   const failing = failedDownloads.length > 0 || visibleJobs.some((job) => job.state === 'failed')
-  const anyExpanded = visibleJobs.some((job) => Boolean(expandedJobs[job.id]))
+  const anyExpanded = visibleJobs.some((job) => !collapsedJobs[job.id] && jobHasDetails(job))
 
   return (
     <Collapsible
@@ -152,11 +156,11 @@ export function ActivityCenter() {
       render={<aside />}
       aria-label={t('activity.title')}
       className={cn(
-        'absolute right-3 bottom-9 z-30 flex max-w-[calc(100%-1.5rem)] flex-col rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
+        'absolute right-3 bottom-9 z-30 flex max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
         open && (anyExpanded ? 'w-[26rem]' : 'w-80'),
       )}
     >
-      <CollapsibleTrigger className='group flex w-full items-center gap-2 rounded-2xl px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/40'>
+      <CollapsibleTrigger className='group flex w-full shrink-0 items-center gap-2 rounded-2xl px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/40'>
         <span className='text-[10px] font-semibold tracking-[0.1em] uppercase'>
           {t('activity.title')}
         </span>
@@ -173,7 +177,10 @@ export function ActivityCenter() {
         />
       </CollapsibleTrigger>
       {/* Kept mounted while collapsed, so a download's speed keeps its readings. */}
-      <CollapsibleContent keepMounted className='border-t'>
+      <CollapsibleContent
+        keepMounted
+        className='min-h-0 flex-1 overflow-y-auto overscroll-contain border-t'
+      >
         {activities.map((activity) => (
           <div
             key={activity.id}
@@ -207,9 +214,9 @@ export function ActivityCenter() {
           <JobItem
             key={job.id}
             job={job}
-            expanded={Boolean(expandedJobs[job.id])}
+            expanded={!collapsedJobs[job.id]}
             onToggleExpanded={() =>
-              setExpandedJobs((current) => ({ ...current, [job.id]: !current[job.id] }))
+              setCollapsedJobs((current) => ({ ...current, [job.id]: !current[job.id] }))
             }
           />
         ))}
@@ -381,15 +388,29 @@ function JobItem({
       Object.keys(job.pageStats).length > 0,
   ).data
 
-  const failedPages = job.failed
-    .map((id) => ({ id, index: pages?.findIndex((page) => page.id === id) ?? -1 }))
-    .filter((entry) => entry.index >= 0)
+  const pageNumberById = useMemo(() => {
+    const map = new Map<string, number>()
+    if (!pages) return map
+    for (let i = 0; i < pages.length; i++) map.set(pages[i].id, i + 1)
+    return map
+  }, [pages])
 
-  const jumpTo = (id: string) => {
-    selectPages([id])
-    selectLayers([])
-    send(commands.show, id, null)
-  }
+  const failedPages = useMemo(
+    () =>
+      job.failed
+        .map((id) => ({ id, number: pageNumberById.get(id) ?? 0 }))
+        .filter((entry) => entry.number > 0),
+    [job.failed, pageNumberById],
+  )
+
+  const jumpTo = useCallback(
+    (id: string) => {
+      selectPages([id])
+      selectLayers([])
+      send(commands.show, id, null)
+    },
+    [selectPages, selectLayers],
+  )
 
   const retryFailed = () => {
     const ids = failedPages.map((entry) => entry.id)
@@ -407,18 +428,15 @@ function JobItem({
 
   const eta = useMemo(() => estimateJobEtaMs(job, now), [job, now])
 
-  const hasDetails =
-    Object.keys(job.stageStats).length > 0 ||
-    job.batches.length > 0 ||
-    Object.keys(job.pageStats).length > 0
+  const hasDetails = jobHasDetails(job)
 
   // Summarize all concurrently executing stages & pages instead of a single overwritten scalar.
   const activeSummary = useMemo(() => {
     const entries = Object.values(job.active)
     if (entries.length === 0) {
       if (!job.page) return ''
-      const idx = pages?.findIndex((page) => page.id === job.page) ?? -1
-      return idx >= 0 ? t('navigator.pageNumber', { number: idx + 1 }) : ''
+      const number = pageNumberById.get(job.page)
+      return number ? t('navigator.pageNumber', { number }) : ''
     }
     const grouped = new Map<Stage, string[]>()
     for (const entry of entries) {
@@ -431,10 +449,10 @@ function JobItem({
       const stagePages = grouped.get(stage)
       if (!stagePages || stagePages.length === 0) continue
       const label = t(`phase.${stage}`, { defaultValue: stage })
-      parts.push(`${label} ${formatPageRange(stagePages, pages)}`)
+      parts.push(`${label} ${formatPageRange(stagePages, pageNumberById)}`)
     }
     return parts.join(' · ')
-  }, [job.active, job.page, pages, t])
+  }, [job.active, job.page, pageNumberById, t])
 
   const summaryFooter = (
     <div className='mt-1.5 space-y-1.5'>
@@ -494,7 +512,7 @@ function JobItem({
       {expanded && hasDetails && (
         <JobTelemetryPanel
           job={job}
-          pages={pages}
+          pageNumberById={pageNumberById}
           perStageEtaMs={eta.perStageMs}
           onJumpToPage={jumpTo}
         />
@@ -511,14 +529,14 @@ function JobItem({
             <div className='space-y-1'>
               {failedPages.length > 0 && (
                 <div className='mt-1 flex flex-wrap gap-1'>
-                  {failedPages.map(({ id, index }) => (
+                  {failedPages.map(({ id, number }) => (
                     <button
                       key={id}
                       type='button'
                       className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
                       onClick={() => jumpTo(id)}
                     >
-                      {t('navigator.pageNumber', { number: index + 1 })}
+                      {t('navigator.pageNumber', { number })}
                     </button>
                   ))}
                 </div>
@@ -566,12 +584,13 @@ function JobItem({
     )
   }
 
-  const activeStageCount = new Set(Object.values(job.active).map((entry) => entry.stage)).size
+  const activeStages = [...new Set(Object.values(job.active).map((entry) => entry.stage))]
+  const currentStage = activeStages.length === 1 ? activeStages[0] : job.stage
   const label =
-    activeStageCount > 1
-      ? t('activity.processingParallel', { count: activeStageCount })
-      : job.stage
-        ? t(`phase.${job.stage}`, { defaultValue: job.stage })
+    activeStages.length > 1
+      ? t('activity.processingParallel', { count: activeStages.length })
+      : currentStage
+        ? t(`phase.${currentStage}`, { defaultValue: currentStage })
         : t('activity.processing')
 
   return (
@@ -597,14 +616,16 @@ function JobItem({
   )
 }
 
+const TELEMETRY_MAX_H = 'max-h-[min(19rem,max(6rem,calc(100vh-18rem)))]'
+
 function JobTelemetryPanel({
   job,
-  pages,
+  pageNumberById,
   perStageEtaMs,
   onJumpToPage,
 }: {
   job: Job
-  pages: PageSummary[] | undefined
+  pageNumberById: ReadonlyMap<string, number>
   perStageEtaMs: Partial<Record<Stage, number>>
   onJumpToPage: (id: string) => void
 }) {
@@ -621,17 +642,14 @@ function JobTelemetryPanel({
     return list
   }, [job.stages, job.stageStats])
 
-  const pageEntries = useMemo(() => {
+  const pageCount = useMemo(() => {
     const ids = job.pages.length > 0 ? job.pages : Object.keys(job.pageStats)
-    const list: { id: string; number: number; stat: PageTelemetry }[] = []
+    let count = 0
     for (const id of ids) {
-      const stat = job.pageStats[id]
-      if (!stat) continue
-      const idx = pages?.findIndex((p) => p.id === id) ?? -1
-      list.push({ id, number: idx >= 0 ? idx + 1 : list.length + 1, stat })
+      if (job.pageStats[id]) count += 1
     }
-    return list
-  }, [job.pages, job.pageStats, pages])
+    return count
+  }, [job.pages, job.pageStats])
 
   return (
     <div className='rounded-lg border border-border/60 bg-muted/35 p-2'>
@@ -645,17 +663,21 @@ function JobTelemetryPanel({
           {t('activity.telemetry.batches')} ({job.batches.length})
         </TabPill>
         <TabPill active={tab === 'pages'} onClick={() => setTab('pages')}>
-          {t('activity.telemetry.pages')} ({pageEntries.length})
+          {t('activity.telemetry.pages')} ({pageCount})
         </TabPill>
       </div>
 
-      <ScrollArea className='max-h-52 pr-2'>
-        {tab === 'stages' && (
+      {tab === 'stages' && (
+        <ScrollArea
+          className={cn(TELEMETRY_MAX_H, 'min-w-0 overflow-hidden')}
+          viewportClassName={cn(TELEMETRY_MAX_H, 'overscroll-contain pr-2.5')}
+        >
           <div className='space-y-1.5'>
             {stageEntries.map(({ stage, stat }) => {
               const done = stat.completed + stat.failed
               const pct = stat.total > 0 ? Math.min(100, (done / stat.total) * 100) : 0
-              const avgMs = stat.completed > 0 ? stat.elapsedMs / stat.completed : null
+              const avgMs =
+                stat.completed > 0 && stat.elapsedMs > 0 ? stat.elapsedMs / stat.completed : null
               const stageEta = perStageEtaMs[stage]
               return (
                 <div
@@ -714,26 +736,137 @@ function JobTelemetryPanel({
               )
             })}
           </div>
-        )}
+        </ScrollArea>
+      )}
 
-        {tab === 'batches' &&
-          (job.batches.length === 0 ? (
-            <p className='py-4 text-center text-[10px] text-muted-foreground'>
-              {t('activity.telemetry.noBatches')}
-            </p>
-          ) : (
-            <div className='space-y-1.5'>
-              {job.batches.map((batch) => (
-                <BatchRow key={batch.batchId} batch={batch} pages={pages} />
-              ))}
+      {tab === 'batches' && <BatchesList batches={job.batches} pageNumberById={pageNumberById} />}
+
+      {tab === 'pages' && (
+        <PagesList
+          pageIds={job.pages}
+          pageStats={job.pageStats}
+          pageNumberById={pageNumberById}
+          onJumpToPage={onJumpToPage}
+        />
+      )}
+    </div>
+  )
+}
+
+const BatchesList = memo(function BatchesList({
+  batches,
+  pageNumberById,
+}: {
+  batches: BatchTelemetry[]
+  pageNumberById: ReadonlyMap<string, number>
+}) {
+  const { t } = useTranslation()
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const virtualizer = useVirtualizer({
+    count: batches.length,
+    getScrollElement: () => viewportRef.current,
+    getItemKey: (index) => batches[index]?.batchId ?? index,
+    estimateSize: () => 68,
+    overscan: 6,
+    initialRect: { width: 380, height: 280 },
+    observeElementRect: (instance, callback) =>
+      observeElementRect(instance, (rect) =>
+        callback({ width: rect.width || 380, height: rect.height || 280 }),
+      ),
+  })
+
+  if (batches.length === 0) {
+    return (
+      <p className='py-4 text-center text-[10px] text-muted-foreground'>
+        {t('activity.telemetry.noBatches')}
+      </p>
+    )
+  }
+
+  return (
+    <ScrollArea
+      className={cn(TELEMETRY_MAX_H, 'min-w-0 overflow-hidden')}
+      viewportClassName={cn(TELEMETRY_MAX_H, 'overscroll-contain pr-2.5')}
+      viewportRef={viewportRef}
+    >
+      <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
+        {virtualizer.getVirtualItems().map((virtualRow) => {
+          const batch = batches[virtualRow.index]
+          if (!batch) return null
+          return (
+            <div
+              key={virtualRow.key}
+              data-index={virtualRow.index}
+              ref={virtualizer.measureElement}
+              className='absolute top-0 left-0 w-full pb-1.5 last:pb-0'
+              style={{ transform: `translateY(${virtualRow.start}px)` }}
+            >
+              <BatchRow batch={batch} pageNumberById={pageNumberById} />
             </div>
-          ))}
+          )
+        })}
+      </div>
+    </ScrollArea>
+  )
+})
 
-        {tab === 'pages' && (
-          <div className='space-y-1'>
-            {pageEntries.map(({ id, number, stat }) => (
+const PagesList = memo(function PagesList({
+  pageIds,
+  pageStats,
+  pageNumberById,
+  onJumpToPage,
+}: {
+  pageIds: string[]
+  pageStats: Record<string, PageTelemetry>
+  pageNumberById: ReadonlyMap<string, number>
+  onJumpToPage: (id: string) => void
+}) {
+  const { t } = useTranslation()
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const pageEntries = useMemo(() => {
+    const ids = pageIds.length > 0 ? pageIds : Object.keys(pageStats)
+    const list: { id: string; number: number; stat: PageTelemetry }[] = []
+    for (const id of ids) {
+      const stat = pageStats[id]
+      if (!stat) continue
+      list.push({ id, number: pageNumberById.get(id) ?? list.length + 1, stat })
+    }
+    return list
+  }, [pageIds, pageStats, pageNumberById])
+
+  const virtualizer = useVirtualizer({
+    count: pageEntries.length,
+    getScrollElement: () => viewportRef.current,
+    getItemKey: (index) => pageEntries[index]?.id ?? index,
+    estimateSize: () => 64,
+    overscan: 6,
+    initialRect: { width: 380, height: 280 },
+    observeElementRect: (instance, callback) =>
+      observeElementRect(instance, (rect) =>
+        callback({ width: rect.width || 380, height: rect.height || 280 }),
+      ),
+  })
+
+  return (
+    <ScrollArea
+      className={cn(TELEMETRY_MAX_H, 'min-w-0 overflow-hidden')}
+      viewportClassName={cn(TELEMETRY_MAX_H, 'overscroll-contain pr-2.5')}
+      viewportRef={viewportRef}
+    >
+      <div className='relative w-full' style={{ height: virtualizer.getTotalSize() }}>
+        {virtualizer.getVirtualItems().map((virtualRow) => {
+          const entry = pageEntries[virtualRow.index]
+          if (!entry) return null
+          const { id, number, stat } = entry
+          return (
+            <div
+              key={virtualRow.key}
+              data-index={virtualRow.index}
+              ref={virtualizer.measureElement}
+              className='absolute top-0 left-0 w-full pb-1 last:pb-0'
+              style={{ transform: `translateY(${virtualRow.start}px)` }}
+            >
               <button
-                key={id}
                 type='button'
                 onClick={() => onJumpToPage(id)}
                 className='w-full rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-left text-[10px] transition-colors hover:border-primary/40 hover:bg-primary/[0.04]'
@@ -742,7 +875,7 @@ function JobTelemetryPanel({
                   <span className='font-medium text-foreground'>
                     {t('navigator.pageNumber', { number })}
                   </span>
-                  <div className='flex items-center gap-2 text-[9px] text-muted-foreground tabular-nums'>
+                  <div className='flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5 text-[9px] text-muted-foreground tabular-nums'>
                     {stat.elapsedMs > 0 && <span>{formatDuration(stat.elapsedMs)}</span>}
                     {stat.peakRamBytes != null && <span>{formatBytes(stat.peakRamBytes)}</span>}
                     {stat.peakVramBytes != null && stat.peakVramBytes > 0 && (
@@ -785,25 +918,31 @@ function JobTelemetryPanel({
                   })}
                 </div>
               </button>
-            ))}
-          </div>
-        )}
-      </ScrollArea>
-    </div>
+            </div>
+          )
+        })}
+      </div>
+    </ScrollArea>
   )
-}
+})
 
-function BatchRow({ batch, pages }: { batch: BatchTelemetry; pages: PageSummary[] | undefined }) {
+function BatchRow({
+  batch,
+  pageNumberById,
+}: {
+  batch: BatchTelemetry
+  pageNumberById: ReadonlyMap<string, number>
+}) {
   const { t } = useTranslation()
   return (
     <div className='rounded-md border border-border/50 bg-background/60 px-2 py-1.5 text-[10px]'>
       <div className='flex items-center justify-between gap-2'>
-        <div className='flex min-w-0 items-center gap-1.5'>
+        <div className='flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5'>
           <span className='font-medium text-foreground'>
             {t(`phase.${batch.stage}`, { defaultValue: batch.stage })}
           </span>
           <span className='text-muted-foreground tabular-nums'>
-            {formatPageRange(batch.pages, pages)}
+            {formatPageRange(batch.pages, pageNumberById)}
           </span>
         </div>
         <span
@@ -820,7 +959,7 @@ function BatchRow({ batch, pages }: { batch: BatchTelemetry; pages: PageSummary[
         </span>
       </div>
       {batch.model && (
-        <p className='mt-0.5 truncate font-mono text-[9px] text-muted-foreground'>{batch.model}</p>
+        <p className='mt-0.5 font-mono text-[9px] break-all text-muted-foreground'>{batch.model}</p>
       )}
       <div className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] text-muted-foreground tabular-nums'>
         {batch.elapsedMs > 0 && <span>{formatDuration(batch.elapsedMs)}</span>}
@@ -911,7 +1050,11 @@ function ProgressRow({
             {label}
           </ProgressLabel>
           <ProgressValue className='text-[10px] text-foreground' />
-          {detail && <p className='w-full truncate text-[10px] text-muted-foreground'>{detail}</p>}
+          {detail && (
+            <p className='w-full text-[10px] leading-snug break-words text-muted-foreground'>
+              {detail}
+            </p>
+          )}
         </Progress>
         {footer}
       </div>

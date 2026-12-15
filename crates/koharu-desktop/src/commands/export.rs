@@ -506,6 +506,9 @@ fn write(
             written.extend(file_name(destination));
         }
     }
+    if let Err(error) = session.lock().mark_exported() {
+        tracing::warn!("couldn't record project export status: {error:#}");
+    }
     Ok(written)
 }
 

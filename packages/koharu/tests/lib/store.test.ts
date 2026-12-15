@@ -181,4 +181,57 @@ describe('editor state', () => {
     expect(eta.perStageMs.translate).toBe(2400)
     expect(eta.overallMs).toBe(2400)
   })
+
+  it('credits wall-clock time once per in-flight batch rather than per active page', () => {
+    useKoharuStore.setState({ jobs: {} })
+    const pages = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']
+    receivePipeline({
+      kind: 'queued',
+      run: 11,
+      pages,
+      stages: ['translate'],
+      steps: 6,
+      started_at_ms: 0,
+    })
+    // First 2-page batch took 8000ms total -> 4000ms amortized per page.
+    for (const p of ['p1', 'p2']) {
+      receivePipeline({
+        kind: 'finished',
+        run: 11,
+        page: p,
+        stage: 'translate',
+        batch_id: 1,
+        elapsed_ms: 4000,
+        queue_wait_ms: 0,
+        inference_ms: 4000,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      })
+    }
+    // Next 4-page batch started at t=8000; 5000ms have elapsed (t=13000).
+    receivePipeline({
+      kind: 'batch_started',
+      run: 11,
+      batch_id: 2,
+      stage: 'translate',
+      pages: ['p3', 'p4', 'p5', 'p6'],
+      model: 'google/gemini-2.5-flash',
+      started_at_ms: 8000,
+    })
+    for (const p of ['p3', 'p4', 'p5', 'p6']) {
+      receivePipeline({
+        kind: 'started',
+        run: 11,
+        page: p,
+        stage: 'translate',
+        batch_id: 2,
+        started_at_ms: 8000,
+      })
+    }
+    const job = useKoharuStore.getState().jobs['11']!
+    // Remaining 4 pages * 4000ms = 16000ms, minus 5000ms wall-clock credit = 11000ms.
+    const eta = estimateJobEtaMs(job, 13000)
+    expect(eta.perStageMs.translate).toBe(11000)
+    expect(eta.overallMs).toBe(11000)
+  })
 })

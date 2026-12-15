@@ -941,8 +941,9 @@ fn focus_page(label: &str) {
     }
 }
 
-/// Takes the keyboard focus from the page's focused field, as a press on
-/// the canvas would in a browser.
+/// Takes the keyboard focus from the page's focused field and notifies open
+/// popovers/menus of an outside press, as a click on the canvas would in a
+/// browser.
 fn blur(label: &str) {
     let frame = with(label, |main| {
         main.browser
@@ -952,7 +953,16 @@ fn blur(label: &str) {
     if let Some(frame) = frame.flatten() {
         frame.execute_java_script(
             Some(&CefString::from(
-                "document.activeElement instanceof HTMLElement && document.activeElement.blur()",
+                "(() => {\
+                    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();\
+                    const init = { bubbles: true, cancelable: true, button: 0, detail: 1, pointerType: 'mouse' };\
+                    const target = document.documentElement;\
+                    target.dispatchEvent(new PointerEvent('pointerdown', init));\
+                    target.dispatchEvent(new MouseEvent('mousedown', init));\
+                    target.dispatchEvent(new PointerEvent('pointerup', init));\
+                    target.dispatchEvent(new MouseEvent('mouseup', init));\
+                    target.dispatchEvent(new MouseEvent('click', init));\
+                })()",
             )),
             None,
             0,

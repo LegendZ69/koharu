@@ -9,7 +9,7 @@ import { CanvasWorkspace } from '@/components/editor/CanvasWorkspace'
 import { PageRail } from '@/components/editor/PageRail'
 import { Reader } from '@/components/editor/Reader'
 import { RightSidebar } from '@/components/editor/RightSidebar'
-import { send, useImportPages } from '@/lib/queries'
+import { useCommand } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import {
@@ -25,12 +25,8 @@ import {
 export function Editor() {
   const { t } = useTranslation()
   const reading = useKoharuStore((state) => state.reading)
-  const { importPages } = useImportPages()
-  const { dragging, count } = useFileDrop((paths) => {
-    const hasProject = paths.some((path) => path.toLowerCase().endsWith('.khr'))
-    if (hasProject) send(commands.openPaths, paths)
-    else importPages({ paths })
-  })
+  const { run: dropPaths } = useCommand(['import-pages'], commands.openPaths, 'navigator.importing')
+  const { dragging, count } = useFileDrop(dropPaths)
   const layout = useDefaultLayout({
     id: 'editor',
     storage: typeof window === 'undefined' ? undefined : window.localStorage,

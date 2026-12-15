@@ -29,6 +29,7 @@ pub use layer::{Attributes, Layer, NewLayer, PixelFormat};
 pub use project::{Background, Meta, Page, Project, locked_inside};
 pub use query::{Answer, PageSummary, ProjectAnswer, Query};
 pub use session::{EXTENSION, Session};
+pub use store::ProjectFileStats;
 pub use text::{CharStyle, Emphasis, Face, Kernel, Orientation, RichText, Span, Text, TextStyle};
 pub use tiles::{Tile, Tiles};
 pub use values::*;

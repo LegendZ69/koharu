@@ -75,13 +75,23 @@ impl Gpu {
                 };
                 let mut queue = BinaryHeap::new();
                 let mut sent = 0;
+                const CACHE_FLUSH_INTERVAL: u32 = 16;
+                let mut calls_since_flush: u32 = 0;
                 loop {
-                    // Waits only when nothing is queued.
+                    // Waits only when nothing is queued; release libtorch's
+                    // allocator cache during idle gaps so unified memory stays
+                    // lean between translation batches.
                     let first = match queue.is_empty() {
-                        true => match receiver.recv() {
-                            Ok(call) => Some(call),
-                            Err(_) => return,
-                        },
+                        true => {
+                            if calls_since_flush > 0 {
+                                models.empty_cache();
+                                calls_since_flush = 0;
+                            }
+                            match receiver.recv() {
+                                Ok(call) => Some(call),
+                                Err(_) => return,
+                            }
+                        }
                         false => None,
                     };
                     for (turn, work) in first.into_iter().chain(receiver.try_iter()) {
@@ -89,7 +99,15 @@ impl Gpu {
                         sent += 1;
                     }
                     if let Some(call) = queue.pop() {
+                        let is_stage = matches!(call.turn, Turn::Stage(_));
                         (call.work)(&mut models);
+                        if is_stage {
+                            calls_since_flush += 1;
+                            if calls_since_flush >= CACHE_FLUSH_INTERVAL {
+                                models.empty_cache();
+                                calls_since_flush = 0;
+                            }
+                        }
                     }
                 }
             })

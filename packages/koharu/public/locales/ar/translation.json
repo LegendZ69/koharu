@@ -542,7 +542,8 @@
       "themes": {
         "dark": "داكن",
         "light": "فاتح",
-        "system": "النظام"
+        "system": "النظام",
+        "oled": "أسود OLED"
       },
       "title": "المظهر"
     },
@@ -680,7 +681,9 @@
         "batchPages": "الصفحات لكل طلب",
         "batching": "الترجمة بالدفعات",
         "batchingDescription": "تجميع عدة صفحات في طلب ترجمة واحد. تبقى لكل صفحة خطوة تراجع مستقلة.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "خيارات الترجمة",
+        "moreSettingsDescription": "اضبط اللغة الهدف والرؤية والتفكير والدفعات والعينات وفلاتر الأمان والموجهات في إعدادات الترجمة."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "إعادة إلى الافتراضي",
+    "resetToDefault": "إعادة إلى الافتراضي",
+    "resetSetting": "إعادة {{setting}} إلى الافتراضي",
+    "resetAll": "إعادة ضبط جميع الإعدادات",
+    "resetAllTitle": "إعادة ضبط جميع الإعدادات إلى الافتراضية؟",
+    "resetAllDescription": "يعيد هذا ضبط المظهر واللوحة واختصارات لوحة المفاتيح والمسار ونقاط نهاية المزودين والترجمة والعارض إلى الإعدادات الافتراضية. يتم الاحتفاظ بمفاتيح API المحفوظة وتسجيلات الدخول.",
+    "resetAllAction": "إعادة ضبط جميع الإعدادات"
   },
   "start": {
     "create": "إنشاء",
@@ -831,9 +841,32 @@
     "revealAction": "إظهار في مدير الملفات",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "آخر تعديل",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "الأكثر صفحات",
+      "progress-desc": "التقدم"
+    },
+    "importHint": "استورد ملفات أو مجلدًا أو أسقطها على هذه الشاشة. بدون اسم، تتم تسمية المشروع باسمها.",
+    "modified": "تم التعديل {{time}}",
+    "modifiedJustNow": "تم التعديل للتو",
+    "filter": {
+      "label": "تصفية المشاريع",
+      "all": "جميع المشاريع",
+      "inProgress": "قيد التقدم",
+      "completed": "مكتمل",
+      "notProcessed": "غير معالج",
+      "notExported": "غير مصدّر",
+      "exported": "مصدّر"
+    },
+    "status": {
+      "notProcessed": "غير معالج",
+      "inProgress": "الترجمة {{done}} / {{total}}",
+      "allDone": "اكتملت جميع الصفحات ({{count}})",
+      "allDone_one": "اكتملت {{count}} صفحة",
+      "allDone_other": "اكتملت جميع الصفحات ({{count}})",
+      "exported": "تم التصدير",
+      "notExported": "غير مصدّر"
     }
   },
   "startup": {

@@ -542,7 +542,8 @@
       "themes": {
         "dark": "ダーク",
         "light": "ライト",
-        "system": "システム"
+        "system": "システム",
+        "oled": "OLED ブラック"
       },
       "title": "外観"
     },
@@ -680,7 +681,9 @@
         "batchPages": "1リクエストのページ数",
         "batching": "バッチ処理",
         "batchingDescription": "複数ページをまとめて1回の翻訳リクエストで送信します。各ページは個別の元に戻す履歴として記録されます。",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "翻訳オプション",
+        "moreSettingsDescription": "翻訳先言語、ビジョン、推論、バッチ処理、サンプリング、安全フィルター、プロンプトは「翻訳」タブで設定できます。"
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "初期値に戻す",
+    "resetToDefault": "初期値に戻す",
+    "resetSetting": "{{setting}}を初期値に戻す",
+    "resetAll": "すべての設定をリセット",
+    "resetAllTitle": "すべての設定を初期値に戻しますか？",
+    "resetAllDescription": "外観、キャンバス、キーボードショートカット、パイプライン、プロバイダー接続先、翻訳、レンダラー設定を初期値に戻します。保存済みの API キーとログイン情報は保持されます。",
+    "resetAllAction": "すべての設定をリセット"
   },
   "start": {
     "create": "作成",
@@ -831,9 +841,32 @@
     "revealAction": "ファイルマネージャーで表示",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "最終更新日時",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "ページ数順",
+      "progress-desc": "進捗順"
+    },
+    "importHint": "ファイルやフォルダーをインポートするか、この画面にドロップしてください。名前が空の場合は読み込み元から自動で付きます。",
+    "modified": "更新 {{time}}",
+    "modifiedJustNow": "たった今更新",
+    "filter": {
+      "label": "プロジェクトを絞り込む",
+      "all": "すべてのプロジェクト",
+      "inProgress": "進行中",
+      "completed": "完了",
+      "notProcessed": "未処理",
+      "notExported": "未書き出し",
+      "exported": "書き出し済み"
+    },
+    "status": {
+      "notProcessed": "未処理",
+      "inProgress": "翻訳 {{done}} / {{total}}",
+      "allDone": "全 {{count}} ページ完了",
+      "allDone_one": "{{count}} ページ完了",
+      "allDone_other": "全 {{count}} ページ完了",
+      "exported": "書き出し済み",
+      "notExported": "未書き出し"
     }
   },
   "startup": {

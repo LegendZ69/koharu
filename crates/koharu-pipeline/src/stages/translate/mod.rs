@@ -36,7 +36,6 @@ use koharu_llm::{
     },
 };
 use koharu_scene::{Block, LayerId, Op, PageId, Project};
-use petgraph::stable_graph::NodeIndex;
 use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
@@ -45,8 +44,8 @@ use tracing::{Instrument as _, info_span};
 
 pub(crate) use self::conversation::{Conversation, Conversations};
 use self::{conversation::Exchange, turn::Turn};
-use super::{Failed, Member, PartialFailed, Stopped, Task, action, key, writable};
-use crate::{PipelineConfig, RunId, Stage, TokenUsage};
+use super::{Failed, Member, Stopped, Task, action, amortize, key, writable};
+use crate::{PipelineConfig, Stage, TokenUsage};
 
 /// How pages are grouped into LLM translation requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -226,22 +225,28 @@ pub(crate) async fn translate(
     let translator = config.translator.clone();
     let members = task.members.clone();
     let (vision, target) = (translator.vision, translator.target.clone());
-    let loaded: Vec<(Member, Page)> = tokio::task::spawn_blocking(move || -> Result<_> {
-        let mut out = Vec::with_capacity(members.len());
-        for member in members {
-            let _span =
-                info_span!("read", stage = %Stage::Translate, page = member.index + 1).entered();
-            if let Some(page) = page(&member, vision, &target)? {
-                out.push((member, page));
+    let (loaded, skipped): (Vec<(Member, Page)>, Vec<Member>) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut out = Vec::with_capacity(members.len());
+            let mut skipped = Vec::new();
+            for member in members {
+                let _span =
+                    info_span!("read", stage = %Stage::Translate, page = member.index + 1).entered();
+                match page(&member, vision, &target)? {
+                    Some(page) => out.push((member, page)),
+                    None => skipped.push(member),
+                }
             }
-        }
-        Ok(out)
-    })
-    .await??;
+            Ok((out, skipped))
+        })
+        .await??;
+    for member in &skipped {
+        member.metrics.set_elapsed_ms(0);
+        task.complete_member(member, None);
+    }
     if loaded.is_empty() {
         return Ok(());
     }
-    let refs: Vec<&Member> = loaded.iter().map(|(member, _)| member).collect();
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
@@ -249,8 +254,9 @@ pub(crate) async fn translate(
         // admission permit right away so Detect/Recognize/Inpaint can overlap.
         Some(key) => {
             let (reference, images) = (translator.model.clone(), translator.vision);
+            let first_ref = [&loaded[0].0];
             let loaded_model = task
-                .inference(&refs, move |models| {
+                .inference(&first_ref, move |models| {
                     let model = models.get(&key, |_| model::load(&reference, images))?;
                     Ok(DynModel::clone(model))
                 })
@@ -258,10 +264,7 @@ pub(crate) async fn translate(
             task.release_permit();
             loaded_model
         }
-        None => {
-            task.started(&refs);
-            conversation.hosted(&translator).await?
-        }
+        None => conversation.hosted(&translator).await?,
     };
     let to_tokens = |usage: koharu_llm::rig::completion::Usage| -> Option<TokenUsage> {
         let out = TokenUsage {
@@ -278,6 +281,7 @@ pub(crate) async fn translate(
         let batch_refs = [&member];
         let batch_started = Instant::now();
         task.emit_batch_started(batch_id, &batch_refs, &translator.model);
+        task.started(&batch_refs);
         let turn = Turn::new(
             single_sys,
             translator.target.clone(),
@@ -303,15 +307,18 @@ pub(crate) async fn translate(
             member.metrics.set_tokens(t);
         }
         commit_page(&member, &page.blocks, translations, &translator).await?;
+        let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+        member.metrics.set_elapsed_ms(elapsed_ms);
         let queue_wait_ms = member.metrics.queue_wait_ms.load(Ordering::Relaxed);
         task.emit_batch_finished(
             batch_id,
             &batch_refs,
-            batch_started.elapsed().as_millis() as u64,
+            elapsed_ms,
             queue_wait_ms,
             tokens,
             false,
         );
+        task.complete_member(&member, None);
         return Ok(());
     }
 
@@ -320,7 +327,6 @@ pub(crate) async fn translate(
         Batching::Auto => auto_chunks(&loaded, &model, &batch_sys),
         _ => VecDeque::from([(0..loaded.len()).collect()]),
     };
-    let mut failures: HashMap<(RunId, NodeIndex), String> = HashMap::new();
     let cancel = loaded[0].0.cancel.clone();
 
     while let Some(mut chunk) = queue.pop_front() {
@@ -339,6 +345,7 @@ pub(crate) async fn translate(
         let batch_id = Task::next_batch_id();
         let batch_started = Instant::now();
         task.emit_batch_started(batch_id, &chunk_members, &translator.model);
+        task.started(&chunk_members);
 
         if chunk.len() == 1 {
             let (member, page) = &loaded[chunk[0]];
@@ -360,7 +367,7 @@ pub(crate) async fn translate(
                 () = member.cancel.cancelled() => return Err(Stopped.into()),
             };
             let inf_ms = inf_started.elapsed().as_millis() as u64;
-            member.metrics.add_inference_ms(inf_ms);
+            member.metrics.set_inference_ms(inf_ms);
             match result {
                 Ok((translations, usage)) => {
                     let tokens = to_tokens(usage);
@@ -368,27 +375,32 @@ pub(crate) async fn translate(
                         member.metrics.set_tokens(t);
                     }
                     commit_page(member, &page.blocks, translations, &translator).await?;
+                    let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                    member.metrics.set_elapsed_ms(elapsed_ms);
                     task.emit_batch_finished(
                         batch_id,
                         &chunk_members,
-                        batch_started.elapsed().as_millis() as u64,
+                        elapsed_ms,
                         member.metrics.queue_wait_ms.load(Ordering::Relaxed),
                         tokens,
                         false,
                     );
+                    task.complete_member(member, None);
                 }
                 Err(error) if error.is::<Failed>() => {
+                    let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                    member.metrics.set_elapsed_ms(elapsed_ms);
                     task.emit_batch_finished(
                         batch_id,
                         &chunk_members,
-                        batch_started.elapsed().as_millis() as u64,
+                        elapsed_ms,
                         member.metrics.queue_wait_ms.load(Ordering::Relaxed),
                         None,
                         false,
                     );
-                    failures.insert(
-                        (member.run, member.job),
-                        format!("{} failed: {error:#}", Stage::Translate),
+                    task.complete_member(
+                        member,
+                        Some(format!("{} failed: {error:#}", Stage::Translate)),
                     );
                 }
                 Err(error) => return Err(error),
@@ -421,9 +433,6 @@ pub(crate) async fn translate(
             () = cancel.cancelled() => return Err(Stopped.into()),
         };
         let inf_ms = inf_started.elapsed().as_millis() as u64;
-        for &idx in &chunk {
-            loaded[idx].0.metrics.add_inference_ms(inf_ms);
-        }
         let queue_wait_ms = loaded[chunk[0]]
             .0
             .metrics
@@ -447,14 +456,24 @@ pub(crate) async fn translate(
                     let translations: Vec<String> = iter.by_ref().take(page.texts.len()).collect();
                     commit_page(member, &page.blocks, translations, &translator).await?;
                 }
+                let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                let chunk_len = chunk.len();
+                for (pos, &idx) in chunk.iter().enumerate() {
+                    let metrics = &loaded[idx].0.metrics;
+                    metrics.set_elapsed_ms(amortize(batch_elapsed_ms, chunk_len, pos));
+                    metrics.set_inference_ms(amortize(inf_ms, chunk_len, pos));
+                }
                 task.emit_batch_finished(
                     batch_id,
                     &chunk_members,
-                    batch_started.elapsed().as_millis() as u64,
+                    batch_elapsed_ms,
                     queue_wait_ms,
                     tokens,
                     false,
                 );
+                for &idx in &chunk {
+                    task.complete_member(&loaded[idx].0, None);
+                }
             }
             Err(error) if error.is::<Failed>() && translator.batching.halves() => {
                 task.emit_batch_finished(
@@ -476,27 +495,29 @@ pub(crate) async fn translate(
                 queue.push_front(chunk);
             }
             Err(error) if error.is::<Failed>() => {
+                let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                let chunk_len = chunk.len();
                 task.emit_batch_finished(
                     batch_id,
                     &chunk_members,
-                    batch_started.elapsed().as_millis() as u64,
+                    batch_elapsed_ms,
                     queue_wait_ms,
                     None,
                     false,
                 );
                 let reason = format!("{} failed: {error:#}", Stage::Translate);
-                for &idx in &chunk {
+                for (pos, &idx) in chunk.iter().enumerate() {
                     let member = &loaded[idx].0;
-                    failures.insert((member.run, member.job), reason.clone());
+                    member
+                        .metrics
+                        .set_elapsed_ms(amortize(batch_elapsed_ms, chunk_len, pos));
+                    task.complete_member(member, Some(reason.clone()));
                 }
             }
             Err(error) => return Err(error),
         }
     }
 
-    if !failures.is_empty() {
-        return Err(PartialFailed(failures).into());
-    }
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 
 import {
   ArrowLeft,
+  Contrast,
   Cpu,
   Gpu,
   Keyboard,
@@ -12,11 +13,12 @@ import {
   Moon,
   Palette,
   Pencil,
+  RotateCcw,
   Sun,
   Type,
 } from 'lucide-react'
 import { useTheme } from 'next-themes'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -40,18 +42,32 @@ import {
   preferencesKey,
   queryClient,
   refresh,
+  useDefaultPreferences,
   useEditPreferences,
   useModels,
   usePreferences,
+  useSavePreferences,
   vendorsKey,
 } from '@/lib/queries'
 import {
+  DEFAULT_CANVAS_SETTINGS,
   useKoharuStore,
   type CanvasColor,
   type ReaderFit,
   type ReaderLayout,
   type SettingsTab,
 } from '@/lib/store'
+import { commands } from '@koharu/ipc/protocol'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Switch } from '@koharu/ui/components/switch'
@@ -71,20 +87,35 @@ const tabs = [
 ] as const
 
 export function SettingsPage() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const { setTheme } = useTheme()
   const setOpen = useKoharuStore((state) => state.setSettingsOpen)
   const settingsTab = useKoharuStore((state) => state.settingsTab)
   const setSettingsTab = useKoharuStore((state) => state.setSettingsTab)
+  const resetAllWorkspaceSettings = useKoharuStore((state) => state.resetAllWorkspaceSettings)
   const preferences = usePreferences().data
+  const defaultPreferences = useDefaultPreferences().data
   const modelsQuery = useModels()
   const models = modelsQuery.data ?? []
   const { edit, flush } = useEditPreferences()
+  const savePreferences = useSavePreferences()
+  const [confirmResetAll, setConfirmResetAll] = useState(false)
 
   // What the file holds as the page opens, which a save under way would answer itself.
   useEffect(() => {
     void refresh(vendorsKey, modelsKey)
     if (!queryClient.isMutating({ mutationKey: preferencesKey })) void refresh(preferencesKey)
   }, [])
+
+  const resetAllSettings = async () => {
+    setConfirmResetAll(false)
+    setTheme('system')
+    void i18n.changeLanguage('en-US')
+    resetAllWorkspaceSettings()
+    flush()
+    const defaults = defaultPreferences ?? (await commands.getDefaultPreferences())
+    savePreferences.mutate(defaults)
+  }
 
   return (
     <Tabs
@@ -119,6 +150,18 @@ export function SettingsPage() {
             </TabsTrigger>
           ))}
         </TabsList>
+        <div className='mt-auto border-t border-border/60 pt-3'>
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            className='h-9 w-full justify-start gap-2 rounded-lg px-3 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
+            onClick={() => setConfirmResetAll(true)}
+          >
+            <RotateCcw className='size-3.5' />
+            {t('settings.resetAll')}
+          </Button>
+        </div>
       </nav>
       <main className='relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-2xl bg-[var(--surface-canvas)] shadow-[var(--shadow-content)]'>
         <header className='flex h-14 shrink-0 items-center border-b border-border/80 px-8'>
@@ -142,6 +185,7 @@ export function SettingsPage() {
               {preferences ? (
                 <PipelinePreferences
                   value={preferences.pipeline}
+                  defaults={defaultPreferences?.pipeline}
                   models={models}
                   modelsLoading={modelsQuery.isFetching}
                   onRefreshModels={() => void modelsQuery.refetch()}
@@ -166,6 +210,8 @@ export function SettingsPage() {
                 <TranslationPreferences
                   value={preferences.pipeline.translator ?? {}}
                   agent={preferences.agent}
+                  defaults={defaultPreferences?.pipeline.translator ?? undefined}
+                  agentDefaults={defaultPreferences?.agent}
                   models={models}
                   modelsLoading={modelsQuery.isFetching}
                   onRefreshModels={() => void modelsQuery.refetch()}
@@ -176,6 +222,16 @@ export function SettingsPage() {
                     })
                   }
                   onAgentChange={(agent) => edit({ ...preferences, agent })}
+                  onResetAll={() =>
+                    edit({
+                      ...preferences,
+                      pipeline: {
+                        ...preferences.pipeline,
+                        translator: defaultPreferences?.pipeline.translator ?? {},
+                      },
+                      agent: defaultPreferences?.agent ?? {},
+                    })
+                  }
                 />
               ) : (
                 <LoadingPreferences />
@@ -197,6 +253,20 @@ export function SettingsPage() {
           </div>
         </ScrollArea>
       </main>
+      <AlertDialog open={confirmResetAll} onOpenChange={setConfirmResetAll}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('settings.resetAllTitle')}</AlertDialogTitle>
+            <AlertDialogDescription>{t('settings.resetAllDescription')}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
+            <AlertDialogAction variant='destructive' onClick={() => void resetAllSettings()}>
+              {t('settings.resetAllAction')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Tabs>
   )
 }
@@ -207,37 +277,50 @@ function AppearancePreferences() {
   const themes = [
     ['light', Sun],
     ['dark', Moon],
+    ['oled', Contrast],
     ['system', Monitor],
   ] as const
+  const themeModified = (theme ?? 'system') !== 'system'
+  const languageModified = i18n.language !== 'en-US'
 
   return (
     <PreferencePage
       title={t('settings.appearance.title')}
       description={t('settings.appearance.description')}
+      onReset={() => {
+        setTheme('system')
+        void i18n.changeLanguage('en-US')
+      }}
+      resetDisabled={!themeModified && !languageModified}
     >
       <PreferenceSection title={t('settings.appearance.interface')}>
         <PreferenceRow
           title={t('settings.appearance.theme')}
           description={t('settings.appearance.themeDescription')}
+          onReset={themeModified ? () => setTheme('system') : undefined}
         >
           <ToggleGroup
             value={theme ? [theme] : []}
             onValueChange={([next]) => next && setTheme(next)}
             aria-label={t('settings.appearance.theme')}
-            className='grid w-full grid-cols-3 gap-0 rounded-xl border border-input bg-background p-0.5'
+            className='grid w-full grid-cols-4 gap-0 rounded-xl border border-input bg-background p-0.5'
           >
             {themes.map(([value, Icon]) => (
               <ToggleGroupItem
                 key={value}
                 value={value}
-                className='h-9 gap-1.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                className='h-9 gap-1.5 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
               >
-                <Icon className='size-3.5' /> {t(`settings.appearance.themes.${value}`)}
+                <Icon className='size-3.5 shrink-0' />{' '}
+                <span className='truncate'>{t(`settings.appearance.themes.${value}`)}</span>
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
         </PreferenceRow>
-        <PreferenceRow title={t('settings.appearance.language')}>
+        <PreferenceRow
+          title={t('settings.appearance.language')}
+          onReset={languageModified ? () => void i18n.changeLanguage('en-US') : undefined}
+        >
           <Choice
             value={i18n.language}
             choices={nativeNames}
@@ -279,6 +362,7 @@ function CanvasPreferences() {
   const setReaderLayout = useKoharuStore((state) => state.setReaderLayout)
   const readerFit = useKoharuStore((state) => state.readerFit)
   const setReaderFit = useKoharuStore((state) => state.setReaderFit)
+  const resetCanvasSettings = useKoharuStore((state) => state.resetCanvasSettings)
   const colors = Object.fromEntries(
     canvasColors.map((color) => [color, t(`settings.canvas.colors.${color}`)]),
   ) as Record<CanvasColor, string>
@@ -291,18 +375,47 @@ function CanvasPreferences() {
     width: t('menu.fitWidth'),
     window: t('menu.fit'),
   }
+  const colorModified =
+    canvasColor !== DEFAULT_CANVAS_SETTINGS.canvasColor ||
+    (canvasColor === 'custom' && customCanvasColor !== DEFAULT_CANVAS_SETTINGS.customCanvasColor)
+  const gridModified =
+    grid.every !== DEFAULT_CANVAS_SETTINGS.grid.every ||
+    grid.subdivisions !== DEFAULT_CANVAS_SETTINGS.grid.subdivisions
+  const fitWidthModified = editFitWidth !== DEFAULT_CANVAS_SETTINGS.editFitWidth
+  const scrollPagesModified = editScrollPages !== DEFAULT_CANVAS_SETTINGS.editScrollPages
+  const layoutModified = readerLayout !== DEFAULT_CANVAS_SETTINGS.readerLayout
+  const fitModified = readerFit !== DEFAULT_CANVAS_SETTINGS.readerFit
+  const canvasModified =
+    colorModified ||
+    gridModified ||
+    fitWidthModified ||
+    scrollPagesModified ||
+    layoutModified ||
+    fitModified
 
   return (
     <PreferencePage
       title={t('settings.canvas.title')}
       description={t('settings.canvas.description')}
+      onReset={resetCanvasSettings}
+      resetDisabled={!canvasModified}
     >
       {/* Photoshop's canvas color, which its menu on the area around the image picks. */}
       <PreferenceSection
         title={t('settings.canvas.background')}
         description={t('settings.canvas.backgroundDescription')}
       >
-        <PreferenceRow title={t('settings.canvas.color')}>
+        <PreferenceRow
+          title={t('settings.canvas.color')}
+          onReset={
+            colorModified
+              ? () => {
+                  setCanvasColor(DEFAULT_CANVAS_SETTINGS.canvasColor)
+                  setCustomCanvasColor(DEFAULT_CANVAS_SETTINGS.customCanvasColor)
+                }
+              : undefined
+          }
+        >
           <div className='flex items-center gap-2'>
             <Choice
               value={canvasColor}
@@ -328,6 +441,15 @@ function CanvasPreferences() {
           title={t('settings.canvas.spacing')}
           description={t('settings.canvas.spacingDescription')}
           align='start'
+          onReset={
+            gridModified
+              ? () =>
+                  setGrid({
+                    every: DEFAULT_CANVAS_SETTINGS.grid.every,
+                    subdivisions: DEFAULT_CANVAS_SETTINGS.grid.subdivisions,
+                  })
+              : undefined
+          }
         >
           <div className='grid grid-cols-2 gap-2'>
             <NumberField
@@ -358,6 +480,11 @@ function CanvasPreferences() {
         <PreferenceRow
           title={t('settings.canvas.editFitWidth')}
           description={t('settings.canvas.editFitWidthDescription')}
+          onReset={
+            fitWidthModified
+              ? () => setEditFitWidth(DEFAULT_CANVAS_SETTINGS.editFitWidth)
+              : undefined
+          }
         >
           <Switch
             aria-label={t('settings.canvas.editFitWidth')}
@@ -368,6 +495,11 @@ function CanvasPreferences() {
         <PreferenceRow
           title={t('settings.canvas.editScrollPages')}
           description={t('settings.canvas.editScrollPagesDescription')}
+          onReset={
+            scrollPagesModified
+              ? () => setEditScrollPages(DEFAULT_CANVAS_SETTINGS.editScrollPages)
+              : undefined
+          }
         >
           <Switch
             aria-label={t('settings.canvas.editScrollPages')}
@@ -380,7 +512,12 @@ function CanvasPreferences() {
         title={t('settings.canvas.reader')}
         description={t('settings.canvas.readerDescription')}
       >
-        <PreferenceRow title={t('settings.canvas.readerLayout')}>
+        <PreferenceRow
+          title={t('settings.canvas.readerLayout')}
+          onReset={
+            layoutModified ? () => setReaderLayout(DEFAULT_CANVAS_SETTINGS.readerLayout) : undefined
+          }
+        >
           <Choice
             value={readerLayout}
             choices={readerLayouts}
@@ -388,7 +525,10 @@ function CanvasPreferences() {
             onChange={setReaderLayout}
           />
         </PreferenceRow>
-        <PreferenceRow title={t('settings.canvas.readerFit')}>
+        <PreferenceRow
+          title={t('settings.canvas.readerFit')}
+          onReset={fitModified ? () => setReaderFit(DEFAULT_CANVAS_SETTINGS.readerFit) : undefined}
+        >
           <Choice
             value={readerFit}
             choices={readerFits}

@@ -25,15 +25,23 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::{
-    Endpoint, Http, catalog_id, config,
-    google_auth::{Bearer, GoogleCredential, OAuthIdentity, load_credential},
+    Endpoint, Http, Providers, catalog_id, config,
+    google_auth::{
+        Bearer, GoogleCredential, OAuthIdentity, gcloud_default_project, list_accessible_projects,
+        load_credential,
+    },
     model, reqwest, spec, unlisted, vertex,
 };
 
 pub(super) use rig_core::providers::gemini::PROVIDER_NAME;
 
 const VERTEX_EXPRESS_HOST: &str = "https://aiplatform.googleapis.com";
-const PROBE_MODELS: &[&str] = &["gemini-2.5-flash", "gemini-3-flash-preview"];
+const PROBE_MODELS: &[&str] = &[
+    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
+    "gemini-4-neon",
+    "gemini-2.5-flash",
+];
 const PROBE_BODY: &[u8] = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PAGES: usize = 20;
@@ -44,7 +52,14 @@ enum ApiKeyEndpoint {
     VertexExpress,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OAuthEndpoint {
+    GenerativeLanguage,
+    VertexProject(String),
+}
+
 static KEY_ENDPOINTS: Mutex<Option<HashMap<[u8; 32], ApiKeyEndpoint>>> = Mutex::const_new(None);
+static OAUTH_ENDPOINTS: Mutex<Option<HashMap<[u8; 32], OAuthEndpoint>>> = Mutex::const_new(None);
 
 fn key_fingerprint(key: &str) -> [u8; 32] {
     let hash = digest(&SHA256, key.as_bytes());
@@ -69,6 +84,89 @@ async fn cache_endpoint(key: &str, endpoint: ApiKeyEndpoint) {
         .await
         .get_or_insert_with(HashMap::new)
         .insert(fingerprint, endpoint);
+}
+
+async fn cached_oauth_endpoint(identity: &OAuthIdentity) -> Option<OAuthEndpoint> {
+    let fingerprint = identity.fingerprint();
+    OAUTH_ENDPOINTS
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|map| map.get(&fingerprint).cloned())
+}
+
+async fn cache_oauth_endpoint(identity: &OAuthIdentity, endpoint: OAuthEndpoint) {
+    let fingerprint = identity.fingerprint();
+    OAUTH_ENDPOINTS
+        .lock()
+        .await
+        .get_or_insert_with(HashMap::new)
+        .insert(fingerprint, endpoint);
+}
+
+fn oauth_identity(credential: &GoogleCredential) -> Option<OAuthIdentity> {
+    match credential {
+        GoogleCredential::ApiKey(_) => None,
+        GoogleCredential::ServiceAccount(sa) => Some(OAuthIdentity::ServiceAccount(sa.clone())),
+        GoogleCredential::AuthorizedUser(user) => Some(OAuthIdentity::AuthorizedUser(user.clone())),
+    }
+}
+
+async fn candidate_vertex_projects(
+    identity: &OAuthIdentity,
+    endpoint: Option<&Endpoint>,
+    probe_external: bool,
+) -> Vec<String> {
+    let mut projects = Vec::new();
+    let mut push = |candidate: Option<&str>| {
+        if let Some(project) = candidate.map(str::trim).filter(|p| !p.is_empty())
+            && !projects.iter().any(|existing: &String| existing == project)
+        {
+            projects.push(project.to_owned());
+        }
+    };
+    push(endpoint.and_then(|ep| ep.project.as_deref()));
+    push(identity.embedded_project());
+    if let Ok(providers) = koharu_config::get::<Providers>() {
+        push(
+            providers
+                .0
+                .get(vertex::PROVIDER_NAME)
+                .and_then(|ep| ep.project.as_deref()),
+        );
+    }
+    if probe_external {
+        if let Some(default_project) = gcloud_default_project().await {
+            push(Some(default_project.as_str()));
+        }
+        for project in list_accessible_projects(identity).await {
+            push(Some(project.as_str()));
+        }
+    }
+    projects
+}
+
+async fn resolve_vertex_oauth_project(
+    identity: &OAuthIdentity,
+    endpoint: Option<&Endpoint>,
+    vertex_host: &str,
+) -> Option<String> {
+    if let Some(OAuthEndpoint::VertexProject(project)) = cached_oauth_endpoint(identity).await {
+        return Some(project);
+    }
+    let probe_external = vertex_host == VERTEX_EXPRESS_HOST;
+    let candidates = candidate_vertex_projects(identity, endpoint, probe_external).await;
+    for project in candidates {
+        let http = Http::signed_in(Bearer::new(identity.clone(), Some(project.clone())));
+        let models_base = format!(
+            "{vertex_host}/v1/projects/{project}/locations/global/publishers/google/models"
+        );
+        if probe_count_tokens(&http, None, &models_base).await {
+            cache_oauth_endpoint(identity, OAuthEndpoint::VertexProject(project.clone())).await;
+            return Some(project);
+        }
+    }
+    None
 }
 
 fn base_url_of(endpoint: Option<&Endpoint>) -> Option<String> {
@@ -116,12 +214,22 @@ async fn connect_with(
     endpoint: Option<&Endpoint>,
     vertex_host: &str,
 ) -> Result<DynModel<Completion>> {
+    connect_with_bases(id, credential, endpoint, BASE_URL, vertex_host).await
+}
+
+async fn connect_with_bases(
+    id: &str,
+    credential: GoogleCredential,
+    endpoint: Option<&Endpoint>,
+    gl_base: &str,
+    vertex_host: &str,
+) -> Result<DynModel<Completion>> {
     let filed = catalog_id(PROVIDER_NAME)?;
     let base_url = base_url_of(endpoint);
     if base_url.is_none()
         && let GoogleCredential::ApiKey(key) = &credential
         && key.starts_with("AQ.")
-        && resolve_aq_endpoint(key, BASE_URL, vertex_host).await == ApiKeyEndpoint::VertexExpress
+        && resolve_aq_endpoint(key, gl_base, vertex_host).await == ApiKeyEndpoint::VertexExpress
     {
         return Ok(vertex::connect_express_gemini(
             id,
@@ -129,6 +237,38 @@ async fn connect_with(
             filed,
             Some(vertex_host),
         ));
+    }
+    if base_url.is_none()
+        && let Some(identity) = oauth_identity(&credential)
+    {
+        match cached_oauth_endpoint(&identity).await {
+            Some(OAuthEndpoint::VertexProject(project)) => {
+                return Ok(vertex::connect_oauth_gemini(
+                    id,
+                    identity,
+                    project,
+                    filed,
+                    Some(vertex_host),
+                ));
+            }
+            Some(OAuthEndpoint::GenerativeLanguage) => {}
+            None => {
+                let (_, gl_http) = transport_for(credential.clone(), endpoint);
+                if probe_count_tokens(&gl_http, None, &format!("{gl_base}/v1beta/models")).await {
+                    cache_oauth_endpoint(&identity, OAuthEndpoint::GenerativeLanguage).await;
+                } else if let Some(project) =
+                    resolve_vertex_oauth_project(&identity, endpoint, vertex_host).await
+                {
+                    return Ok(vertex::connect_oauth_gemini(
+                        id,
+                        identity,
+                        project,
+                        filed,
+                        Some(vertex_host),
+                    ));
+                }
+            }
+        }
     }
     let (api_key, http) = transport_for(credential, endpoint);
     let spec = spec(filed, id);
@@ -194,6 +334,21 @@ async fn try_vertex_express(
     Some(vertex::express_gemini_models(filed))
 }
 
+async fn try_vertex_oauth(
+    identity: Option<&OAuthIdentity>,
+    endpoint: Option<&Endpoint>,
+    custom_base: Option<&str>,
+    vertex_host: &str,
+    filed: ProviderId,
+) -> Option<Vec<ModelSpec>> {
+    if custom_base.is_some() {
+        return None;
+    }
+    let identity = identity?;
+    let _project = resolve_vertex_oauth_project(identity, endpoint, vertex_host).await?;
+    Some(vertex::express_gemini_models(filed))
+}
+
 async fn models_with(
     credential: GoogleCredential,
     endpoint: Option<&Endpoint>,
@@ -206,16 +361,19 @@ async fn models_with(
         .as_deref()
         .unwrap_or(default_base)
         .trim_end_matches('/');
+    let identity = oauth_identity(&credential);
     let (api_key, http) = transport_for(credential, endpoint);
 
     match list_generative_language_models(&http, api_key.as_deref(), root).await {
         Ok(listed) => {
             let specs = specs_from_listed(filed, listed);
             if !specs.is_empty() {
-                if custom_base.is_none()
-                    && let Some(key) = api_key.as_deref()
-                {
-                    cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                if custom_base.is_none() {
+                    if let Some(key) = api_key.as_deref() {
+                        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                    } else if let Some(identity) = identity.as_ref() {
+                        cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
+                    }
                 }
                 return Ok(specs);
             }
@@ -224,10 +382,12 @@ async fn models_with(
                 tracing::warn!(
                     "Gemini /v1beta/models returned no usable models; using built-in catalog after verifying credential"
                 );
-                if custom_base.is_none()
-                    && let Some(key) = api_key.as_deref()
-                {
-                    cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                if custom_base.is_none() {
+                    if let Some(key) = api_key.as_deref() {
+                        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                    } else if let Some(identity) = identity.as_ref() {
+                        cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
+                    }
                 }
                 return Ok(catalog_models(filed));
             }
@@ -254,10 +414,12 @@ async fn models_with(
                 tracing::warn!(
                     "Gemini /v1beta/models failed ({error:#}); using built-in catalog after verifying credential"
                 );
-                if custom_base.is_none()
-                    && let Some(key) = api_key.as_deref()
-                {
-                    cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                if custom_base.is_none() {
+                    if let Some(key) = api_key.as_deref() {
+                        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                    } else if let Some(identity) = identity.as_ref() {
+                        cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
+                    }
                 }
                 return Ok(catalog_models(filed));
             }
@@ -273,6 +435,17 @@ async fn models_with(
             {
                 return Ok(models);
             }
+            if let Some(models) = try_vertex_oauth(
+                identity.as_ref(),
+                endpoint,
+                custom_base.as_deref(),
+                vertex_host,
+                filed,
+            )
+            .await
+            {
+                return Ok(models);
+            }
             Err(error)
         }
         Err(ListError::Fatal(error)) => {
@@ -285,6 +458,17 @@ async fn models_with(
                     filed,
                 )
                 .await
+            {
+                return Ok(models);
+            }
+            if let Some(models) = try_vertex_oauth(
+                identity.as_ref(),
+                endpoint,
+                custom_base.as_deref(),
+                vertex_host,
+                filed,
+            )
+            .await
             {
                 return Ok(models);
             }
@@ -710,7 +894,7 @@ mod tests {
         .await;
         let vertex_base = spawn_server(|method, path| {
             if method == "POST"
-                && path == "/v1/publishers/google/models/gemini-2.5-flash:countTokens"
+                && path == "/v1/publishers/google/models/gemini-3.8-flash:countTokens"
             {
                 (200, json!({"totalTokens": 1}).to_string())
             } else {
@@ -728,11 +912,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(models.iter().any(|m| m.id == "gemini-2.5-flash"));
+        assert!(models.iter().any(|m| m.id == "gemini-3.8-flash"));
         assert!(models.iter().all(|m| m.provider.vendor() == PROVIDER_NAME));
 
         let connected = connect_with(
-            "gemini-2.5-flash",
+            "gemini-3.8-flash",
             GoogleCredential::ApiKey(key),
             None,
             &vertex_base,
@@ -828,5 +1012,66 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn routes_cloud_platform_oauth_adc_under_gemini_via_vertex() {
+        let token_server = spawn_server(|method, path| {
+            if method == "POST" && path == "/token" {
+                (
+                    200,
+                    json!({"access_token": "ya29.test-adc-token", "expires_in": 3600}).to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        let gl_base = spawn_server(|_, _| {
+            (
+                403,
+                json!({
+                    "error": {
+                        "code": 403,
+                        "status": "PERMISSION_DENIED",
+                        "details": [{"reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]
+                    }
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let vertex_base = spawn_server(|method, path| {
+            if method == "POST"
+                && path == "/v1/projects/adc-demo/locations/global/publishers/google/models/gemini-3.8-flash:countTokens"
+            {
+                (200, json!({"totalTokens": 1}).to_string())
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+
+        let adc_json = json!({
+            "type": "authorized_user",
+            "client_id": "test-client-id",
+            "client_secret": "test-client-secret",
+            "refresh_token": "1//adc-vertex-fallback-token",
+            "quota_project_id": "adc-demo",
+            "token_uri": format!("{token_server}/token"),
+        })
+        .to_string();
+        let cred = crate::hosted::google_auth::parse_credential(&adc_json).unwrap();
+
+        let models = models_with(cred.clone(), None, &gl_base, &vertex_base)
+            .await
+            .unwrap();
+        assert!(!models.is_empty());
+        assert!(models.iter().all(|m| m.provider.vendor() == PROVIDER_NAME));
+
+        let connected = connect_with_bases("gemini-3.8-flash", cred, None, &gl_base, &vertex_base)
+            .await
+            .unwrap();
+        assert_eq!(connected.spec().unwrap().provider.vendor(), PROVIDER_NAME);
     }
 }

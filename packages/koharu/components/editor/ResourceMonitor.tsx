@@ -1,6 +1,7 @@
 'use client'
 
 import { Box, Cpu, Gauge, HardDrive, MemoryStick, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { send } from '@/lib/queries'
@@ -19,6 +20,33 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/t
 export function ResourceMonitor() {
   const { t } = useTranslation()
   const resources = useKoharuStore((state) => state.resources)
+  const [open, setOpen] = useState(false)
+  const [tooltipOpen, setTooltipOpen] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const close = () => setOpen(false)
+    const onOutsidePointerDown = (event: PointerEvent) => {
+      const target = event.target
+      if (!(target instanceof Node)) {
+        setOpen(false)
+        return
+      }
+      if (triggerRef.current?.contains(target) || contentRef.current?.contains(target)) {
+        return
+      }
+      setOpen(false)
+    }
+    document.addEventListener('pointerdown', onOutsidePointerDown, true)
+    window.addEventListener('blur', close)
+    return () => {
+      document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+      window.removeEventListener('blur', close)
+    }
+  }, [open])
+
   if (!resources) return null
 
   const device =
@@ -42,13 +70,20 @@ export function ResourceMonitor() {
 
   return (
     <div className='ml-auto shrink-0'>
-      <Popover>
-        <Tooltip>
+      <Popover
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next)
+          if (next) setTooltipOpen(false)
+        }}
+      >
+        <Tooltip open={!open && tooltipOpen} onOpenChange={(next) => setTooltipOpen(!open && next)}>
           <PopoverTrigger
             render={
               <TooltipTrigger
                 render={
                   <button
+                    ref={triggerRef}
                     type='button'
                     aria-label={t('resources.summary', { ram, cpu })}
                     className='flex items-center gap-1 text-[10px] text-muted-foreground tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring/25'
@@ -71,10 +106,11 @@ export function ResourceMonitor() {
           </TooltipContent>
         </Tooltip>
         <PopoverContent
+          ref={contentRef}
           align='start'
           side='top'
           sideOffset={6}
-          className='w-80 gap-0 overflow-hidden rounded-xl border border-border/60 bg-[var(--surface-floating)] p-0 shadow-[var(--shadow-panel)]'
+          className='w-96 max-w-[calc(100vw-1rem)] gap-0 overflow-hidden rounded-xl border border-border/60 bg-[var(--surface-floating)] p-0 shadow-[var(--shadow-panel)]'
         >
           <PopoverHeader className='flex flex-row items-center justify-between border-b border-border/50 px-3 py-2'>
             <PopoverTitle className='flex items-center gap-2 text-[11px]'>
@@ -217,7 +253,10 @@ function ResourceRow({
         <Icon className='size-3.5 shrink-0 text-muted-foreground' />
         <div className='min-w-0'>
           <span className='block truncate text-foreground'>{label}</span>
-          <span className='block truncate text-[9px] text-muted-foreground' title={detail}>
+          <span
+            className='block text-[9px] leading-3.5 break-words text-muted-foreground'
+            title={detail}
+          >
             {detail}
           </span>
         </div>

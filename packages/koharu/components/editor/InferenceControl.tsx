@@ -10,7 +10,7 @@ import {
   Settings,
   Sparkles,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { MenuPanel } from '@/components/controls/MenuPanel'
@@ -53,29 +53,48 @@ export function InferenceControl({
   const stages = useKoharuStore((state) => state.processingStages)
   const setScope = useKoharuStore((state) => state.setProcessingScope)
   const setStages = useKoharuStore((state) => state.setProcessingStages)
-  const jobs = useKoharuStore((state) => state.jobs)
+  const running = useKoharuStore((state) =>
+    Object.values(state.jobs).some((job) => job.state === 'running'),
+  )
+  const failedJobsKey = useKoharuStore((state) =>
+    Object.values(state.jobs)
+      .filter((job) => job.state === 'failed')
+      .map((job) => `${job.id}:${job.failed.join(',')}:${job.failedStages.join(',')}`)
+      .join('|'),
+  )
   const dismissJob = useKoharuStore((state) => state.dismissJob)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
-  const running = Object.values(jobs).find((job) => job.state === 'running') ?? null
   const unavailable =
     (scope === 'selected-pages' && selectedPages.length === 0) ||
     (scope === 'untranslated-pages' && untranslatedCount === 0)
 
-  const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
-  const failedJobs = Object.values(jobs).filter(
-    (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
-  )
-  const retryablePages = [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
-    pageIds.has(id),
-  )
-  const retryStages = pipelineStages.filter((stage) =>
-    failedJobs.some((job) => job.failedStages.includes(stage)),
-  )
+  const { failedJobIds, retryablePages, retryStages } = useMemo(() => {
+    if (!failedJobsKey) {
+      return {
+        failedJobIds: [] as string[],
+        retryablePages: [] as string[],
+        retryStages: [] as Stage[],
+      }
+    }
+    const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+    const failedJobs = Object.values(useKoharuStore.getState().jobs).filter(
+      (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
+    )
+    return {
+      failedJobIds: failedJobs.map((job) => String(job.id)),
+      retryablePages: [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
+        pageIds.has(id),
+      ),
+      retryStages: pipelineStages.filter((stage) =>
+        failedJobs.some((job) => job.failedStages.includes(stage)),
+      ),
+    }
+  }, [failedJobsKey, project?.pages])
 
   const retryFailed = () => {
     if (retryablePages.length === 0) return
     const targetStages = retryStages.length > 0 ? retryStages : stages
-    for (const job of failedJobs) dismissJob(String(job.id))
+    for (const id of failedJobIds) dismissJob(id)
     send(commands.runPipeline, { pages: retryablePages }, targetStages)
   }
 

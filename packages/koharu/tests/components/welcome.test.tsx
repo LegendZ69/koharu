@@ -1,10 +1,26 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { StartView } from '@/components/start/StartView'
 import { queryClient, useProject } from '@/lib/queries'
-import { commands } from '@koharu/ipc/protocol'
+import { commands, type ProjectSummary } from '@koharu/ipc/protocol'
+import { TooltipProvider } from '@koharu/ui/components/tooltip'
+
+function makeSummary(overrides: Partial<ProjectSummary> & { name: string }): ProjectSummary {
+  return {
+    modifiedMs: Date.now() - 3 * 3600 * 1000,
+    pages: 0,
+    processedPages: 0,
+    completedPages: 0,
+    totalTexts: 0,
+    translatedTexts: 0,
+    exported: false,
+    exportedAtMs: null,
+    ...overrides,
+  }
+}
 
 function ProjectFlow() {
   const project = useProject().data
@@ -25,7 +41,19 @@ function desktop(open: () => string | null) {
 function renderProjectFlow() {
   return render(
     <QueryClientProvider client={queryClient}>
-      <ProjectFlow />
+      <TooltipProvider>
+        <ProjectFlow />
+      </TooltipProvider>
+    </QueryClientProvider>,
+  )
+}
+
+function renderStartView() {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TooltipProvider>
+        <StartView />
+      </TooltipProvider>
     </QueryClientProvider>,
   )
 }
@@ -61,7 +89,7 @@ describe('StartView', () => {
   it('opens a managed project without reloading the application', async () => {
     let opened = false
     desktop(() => (opened ? 'Blue Archive' : null))
-    vi.spyOn(commands, 'listProjects').mockResolvedValue(['Blue Archive'])
+    vi.spyOn(commands, 'listProjects').mockResolvedValue([makeSummary({ name: 'Blue Archive' })])
     const open = vi.spyOn(commands, 'open').mockImplementation(async () => {
       opened = true
       return null
@@ -79,14 +107,10 @@ describe('StartView', () => {
 
   it('confirms before deleting a managed project', async () => {
     vi.spyOn(commands, 'listProjects')
-      .mockResolvedValueOnce(['Blue Archive'])
+      .mockResolvedValueOnce([makeSummary({ name: 'Blue Archive' })])
       .mockResolvedValueOnce([])
     const remove = vi.spyOn(commands, 'deleteProject').mockResolvedValue(null)
-    render(
-      <QueryClientProvider client={queryClient}>
-        <StartView />
-      </QueryClientProvider>,
-    )
+    renderStartView()
 
     const deleteButton = await screen.findByRole('button', { name: 'Delete Blue Archive' })
     await waitFor(() => expect(deleteButton).toBeEnabled())
@@ -99,5 +123,105 @@ describe('StartView', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete project' }))
     await waitFor(() => expect(remove).toHaveBeenCalledWith('Blue Archive'))
+  })
+
+  it('shows direct project row actions without a dropdown menu', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(commands, 'listProjects').mockResolvedValue([
+      makeSummary({ name: 'Uramichi Fudousan', pages: 12, processedPages: 4, completedPages: 2 }),
+    ])
+    const newWindow = vi.spyOn(commands, 'newWindow').mockResolvedValue(null)
+    const rename = vi.spyOn(commands, 'renameProject').mockResolvedValue(null)
+    const duplicate = vi
+      .spyOn(commands, 'duplicateProject')
+      .mockResolvedValue('Uramichi Fudousan 2')
+    const reveal = vi.spyOn(commands, 'revealProject').mockResolvedValue(null)
+    renderStartView()
+
+    expect(await screen.findByText('Uramichi Fudousan')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Open in New Window' }))
+    await waitFor(() => expect(newWindow).toHaveBeenCalledWith('Uramichi Fudousan'))
+
+    await user.click(screen.getByRole('button', { name: 'Duplicate' }))
+    await waitFor(() => expect(duplicate).toHaveBeenCalledWith('Uramichi Fudousan', null))
+
+    await user.click(screen.getByRole('button', { name: 'Reveal in file manager' }))
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith('Uramichi Fudousan'))
+
+    await user.click(screen.getByRole('button', { name: 'Rename' }))
+    const renameInputs = screen.getAllByRole('textbox', { name: 'Project name' })
+    const dialogInput = renameInputs[renameInputs.length - 1]
+    await user.clear(dialogInput)
+    await user.type(dialogInput, 'Uramichi Vol 2')
+    await user.click(screen.getAllByRole('button', { name: 'Rename' }).at(-1)!)
+    await waitFor(() => expect(rename).toHaveBeenCalledWith('Uramichi Fudousan', 'Uramichi Vol 2'))
+  })
+
+  it('displays project statuses, filters by status/export, sorts, and imports from start screen', async () => {
+    const user = userEvent.setup()
+    const now = Date.now()
+    vi.spyOn(commands, 'listProjects').mockResolvedValue([
+      makeSummary({
+        name: 'Chapter 1',
+        modifiedMs: now - 4 * 3600 * 1000,
+        pages: 20,
+        processedPages: 10,
+        completedPages: 5,
+        totalTexts: 100,
+        translatedTexts: 40,
+        exported: false,
+      }),
+      makeSummary({
+        name: 'Chapter 2',
+        modifiedMs: now - 2 * 86400 * 1000,
+        pages: 15,
+        processedPages: 15,
+        completedPages: 15,
+        totalTexts: 60,
+        translatedTexts: 60,
+        exported: true,
+        exportedAtMs: now - 86400 * 1000,
+      }),
+      makeSummary({
+        name: 'Alpha Raw',
+        modifiedMs: now - 5 * 86400 * 1000,
+        pages: 8,
+        processedPages: 0,
+        completedPages: 0,
+        totalTexts: 0,
+        translatedTexts: 0,
+        exported: false,
+      }),
+    ])
+    const createFromImport = vi.spyOn(commands, 'createFromImport').mockResolvedValue(true)
+
+    renderStartView()
+
+    expect(await screen.findByText(/Translation 5 \/ 20/)).toBeInTheDocument()
+    expect(screen.getByText(/All 15 pages done/)).toBeInTheDocument()
+    expect(screen.getByText(/Not processed/)).toBeInTheDocument()
+    expect(screen.getByLabelText('In progress')).toBeInTheDocument()
+    expect(screen.getByLabelText('Completed')).toBeInTheDocument()
+
+    // Filter to Completed
+    await user.click(screen.getByRole('combobox', { name: 'Filter projects' }))
+    await user.click(await screen.findByRole('option', { name: 'Completed' }))
+    expect(screen.getByText('Chapter 2')).toBeInTheDocument()
+    expect(screen.queryByText('Chapter 1')).not.toBeInTheDocument()
+    expect(screen.queryByText('Alpha Raw')).not.toBeInTheDocument()
+
+    // Back to All and sort by Name (A–Z)
+    await user.click(screen.getByRole('combobox', { name: 'Filter projects' }))
+    await user.click(await screen.findByRole('option', { name: 'All projects' }))
+    await user.click(screen.getByRole('combobox', { name: 'Sort projects' }))
+    await user.click(await screen.findByRole('option', { name: 'Name (A–Z)' }))
+    const items = screen.getAllByRole('listitem')
+    expect(items[0]).toHaveTextContent('Alpha Raw')
+
+    // Import from left sidebar dropdown
+    await user.click(screen.getByRole('button', { name: 'Import' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Folder…' }))
+    await waitFor(() => expect(createFromImport).toHaveBeenCalledWith('folder', null))
   })
 })

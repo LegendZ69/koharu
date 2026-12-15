@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Tối",
         "light": "Sáng",
-        "system": "Theo hệ thống"
+        "system": "Theo hệ thống",
+        "oled": "Đen OLED"
       },
       "title": "Giao diện"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Số trang mỗi yêu cầu",
         "batching": "Dịch theo lô",
         "batchingDescription": "Gộp nhiều trang vào một yêu cầu dịch. Mỗi trang vẫn lưu thành một bước hoàn tác riêng.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Tùy chọn dịch thuật",
+        "moreSettingsDescription": "Cấu hình ngôn ngữ đích, thị giác, suy luận, xử lý theo lô, lấy mẫu, bộ lọc an toàn và lời nhắc trong cài đặt Dịch thuật."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Đặt lại mặc định",
+    "resetToDefault": "Đặt lại mặc định",
+    "resetSetting": "Đặt lại {{setting}} về mặc định",
+    "resetAll": "Đặt lại tất cả cài đặt",
+    "resetAllTitle": "Đặt lại tất cả cài đặt về mặc định?",
+    "resetAllDescription": "Thao tác này đặt lại giao diện, khung vẽ, phím tắt, quy trình, điểm cuối nhà cung cấp, dịch thuật và trình kết xuất về mặc định. Khóa API và tài khoản đã đăng nhập được giữ nguyên.",
+    "resetAllAction": "Đặt lại tất cả cài đặt"
   },
   "start": {
     "create": "Tạo",
@@ -831,9 +841,32 @@
     "revealAction": "Hiện trong trình quản lý tệp",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Sửa đổi gần nhất",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Nhiều trang nhất",
+      "progress-desc": "Tiến độ"
+    },
+    "importHint": "Nhập tệp hoặc thư mục, hoặc thả chúng vào màn hình này. Nếu để trống tên, dự án sẽ lấy tên theo chúng.",
+    "modified": "Đã sửa {{time}}",
+    "modifiedJustNow": "Vừa mới sửa",
+    "filter": {
+      "label": "Lọc dự án",
+      "all": "Tất cả dự án",
+      "inProgress": "Đang tiến hành",
+      "completed": "Đã hoàn thành",
+      "notProcessed": "Chưa xử lý",
+      "notExported": "Chưa xuất",
+      "exported": "Đã xuất"
+    },
+    "status": {
+      "notProcessed": "Chưa xử lý",
+      "inProgress": "Dịch {{done}} / {{total}}",
+      "allDone": "Hoàn tất cả {{count}} trang",
+      "allDone_one": "Hoàn tất {{count}} trang",
+      "allDone_other": "Hoàn tất cả {{count}} trang",
+      "exported": "Đã xuất",
+      "notExported": "Chưa xuất"
     }
   },
   "startup": {

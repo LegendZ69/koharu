@@ -20,7 +20,6 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@koharu/ui/components/alert-dialog'
-import { Button } from '@koharu/ui/components/button'
 
 /** A letter or two of each script, which its menu shows before its name, as Font Book's languages. */
 const SAMPLES: Partial<Record<string, string>> = {
@@ -62,6 +61,8 @@ export function TypesettingPreferences({
     <PreferencePage
       title={t('settings.typesetting.title')}
       description={t('settings.typesetting.description')}
+      onReset={() => setRestoring(true)}
+      resetLabel={t('settings.typesetting.restore')}
     >
       <PreferenceSection
         title={t('settings.typesetting.styles')}
@@ -93,15 +94,6 @@ export function TypesettingPreferences({
             label={t('settings.typesetting.script')}
             onChange={setScript}
           />
-          <Button
-            type='button'
-            variant='ghost'
-            size='sm'
-            className='ml-auto text-muted-foreground'
-            onClick={() => setRestoring(true)}
-          >
-            {t('settings.typesetting.restore')}
-          </Button>
         </div>
         <KernelFaces
           script={script}

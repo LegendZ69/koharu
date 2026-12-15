@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Тёмная",
         "light": "Светлая",
-        "system": "Системная"
+        "system": "Системная",
+        "oled": "Чёрный OLED"
       },
       "title": "Оформление"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Страниц в запросе",
         "batching": "Пакетный перевод",
         "batchingDescription": "Объединяет несколько страниц в один запрос перевода. Для каждой страницы сохраняется отдельный шаг отмены.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Параметры перевода",
+        "moreSettingsDescription": "Настройте целевой язык, зрение, рассуждение, пакетную обработку, сэмплинг, фильтры безопасности и промпты во вкладке «Перевод»."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Сбросить по умолчанию",
+    "resetToDefault": "Сбросить к значению по умолчанию",
+    "resetSetting": "Сбросить «{{setting}}» по умолчанию",
+    "resetAll": "Сбросить все настройки",
+    "resetAllTitle": "Сбросить все настройки к значениям по умолчанию?",
+    "resetAllDescription": "Сбрасывает внешний вид, холст, сочетания клавиш, конвейер, адреса провайдеров, перевод и рендерер. Сохранённые API-ключи и входы в аккаунты останутся нетронутыми.",
+    "resetAllAction": "Сбросить все настройки"
   },
   "start": {
     "create": "Создать",
@@ -831,9 +841,32 @@
     "revealAction": "Показать в проводнике",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Последнее изменение",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Больше страниц",
+      "progress-desc": "Прогресс"
+    },
+    "importHint": "Импортируйте файлы или папку либо перетащите их на этот экран. Без названия проект получит их имя.",
+    "modified": "Изменено {{time}}",
+    "modifiedJustNow": "Изменено только что",
+    "filter": {
+      "label": "Фильтр проектов",
+      "all": "Все проекты",
+      "inProgress": "В процессе",
+      "completed": "Завершённые",
+      "notProcessed": "Не обработаны",
+      "notExported": "Не экспортированы",
+      "exported": "Экспортированы"
+    },
+    "status": {
+      "notProcessed": "Не обработан",
+      "inProgress": "Перевод {{done}} / {{total}}",
+      "allDone": "Все {{count}} стр. готовы",
+      "allDone_one": "{{count}} стр. готова",
+      "allDone_other": "Все {{count}} стр. готовы",
+      "exported": "Экспортирован",
+      "notExported": "Не экспортирован"
     }
   },
   "startup": {

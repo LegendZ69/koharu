@@ -135,4 +135,51 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(run).toHaveBeenCalledWith({ pages: ['p2'] }, ['translate']))
     expect(useKoharuStore.getState().jobs['8']).toBeUndefined()
   })
+
+  it('expands job details by default with a bounded scrollable viewport', () => {
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 1, translated: 0 },
+        { id: 'p2', size: { width: 100, height: 100 }, background: null, texts: 1, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    receivePipeline({
+      kind: 'queued',
+      run: 10,
+      pages: ['p1', 'p2'],
+      stages: ['detect', 'recognize', 'inpaint', 'translate'],
+      steps: 8,
+      started_at_ms: 1000,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 10,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      started_at_ms: 1000,
+    })
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <ActivityCenter />
+      </QueryClientProvider>,
+    )
+
+    const toggle = screen.getByRole('button', { name: translations.activity.telemetry.details })
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText(`${translations.activity.telemetry.stages} (4)`)).toBeInTheDocument()
+
+    const viewport = container.querySelector('[data-slot="scroll-area-viewport"]')
+    expect(viewport).not.toBeNull()
+    expect(viewport?.className).toContain('max-h-')
+    expect(viewport?.className).toContain('overscroll-contain')
+
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  })
 })

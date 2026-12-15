@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Koyu",
         "light": "Açık",
-        "system": "Sistem"
+        "system": "Sistem",
+        "oled": "OLED Siyah"
       },
       "title": "Görünüm"
     },
@@ -680,7 +681,9 @@
         "batchPages": "İstek başına sayfa",
         "batching": "Toplu çeviri",
         "batchingDescription": "Birden fazla sayfayı tek çeviri isteğinde gruplar. Her sayfa kendi geri alma adımı olarak kaydedilir.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Çeviri seçenekleri",
+        "moreSettingsDescription": "Hedef dil, görsel algılama, akıl yürütme, toplu işleme, örnekleme, güvenlik filtreleri ve istemleri Çeviri ayarlarında yapılandırın."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Varsayılanlara sıfırla",
+    "resetToDefault": "Varsayılana sıfırla",
+    "resetSetting": "{{setting}} ayarını varsayılana sıfırla",
+    "resetAll": "Tüm ayarları sıfırla",
+    "resetAllTitle": "Tüm ayarlar varsayılanlara sıfırlansın mı?",
+    "resetAllDescription": "Görünüm, tuval, klavye kısayolları, işlem hattı, sağlayıcı uç noktaları, çeviri ve işleyici ayarlarını varsayılanlara sıfırlar. Kayıtlı API anahtarları ve oturumlar korunur.",
+    "resetAllAction": "Tüm ayarları sıfırla"
   },
   "start": {
     "create": "Oluştur",
@@ -831,9 +841,32 @@
     "revealAction": "Dosya yöneticisinde göster",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Son değiştirilen",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "En çok sayfa",
+      "progress-desc": "İlerleme"
+    },
+    "importHint": "Dosya veya klasör içe aktarın ya da bu ekrana bırakın. Ad girilmezse proje onların adını alır.",
+    "modified": "Değiştirildi {{time}}",
+    "modifiedJustNow": "Az önce değiştirildi",
+    "filter": {
+      "label": "Projeleri filtrele",
+      "all": "Tüm projeler",
+      "inProgress": "Devam eden",
+      "completed": "Tamamlandı",
+      "notProcessed": "İşlenmedi",
+      "notExported": "Dışa aktarılmadı",
+      "exported": "Dışa aktarıldı"
+    },
+    "status": {
+      "notProcessed": "İşlenmedi",
+      "inProgress": "Çeviri {{done}} / {{total}}",
+      "allDone": "{{count}} sayfanın tümü tamamlandı",
+      "allDone_one": "{{count}} sayfa tamamlandı",
+      "allDone_other": "{{count}} sayfanın tümü tamamlandı",
+      "exported": "Dışa aktarıldı",
+      "notExported": "Dışa aktarılmadı"
     }
   },
   "startup": {

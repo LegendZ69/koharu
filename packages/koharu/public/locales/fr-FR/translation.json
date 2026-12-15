@@ -542,7 +542,8 @@
       "themes": {
         "dark": "Sombre",
         "light": "Clair",
-        "system": "Système"
+        "system": "Système",
+        "oled": "Noir OLED"
       },
       "title": "Apparence"
     },
@@ -680,7 +681,9 @@
         "batchPages": "Pages par requête",
         "batching": "Traitement par lots",
         "batchingDescription": "Regroupe plusieurs pages dans une même requête de traduction. Chaque page garde sa propre étape d’annulation.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "Options de traduction",
+        "moreSettingsDescription": "Configurez la langue cible, la vision, le raisonnement, le regroupement, l’échantillonnage, les filtres de sécurité et les prompts dans Traduction."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "Réinitialiser",
+    "resetToDefault": "Réinitialiser par défaut",
+    "resetSetting": "Réinitialiser {{setting}} par défaut",
+    "resetAll": "Réinitialiser tous les paramètres",
+    "resetAllTitle": "Réinitialiser tous les paramètres par défaut ?",
+    "resetAllDescription": "Réinitialise l’apparence, le canevas, les raccourcis clavier, le pipeline, les points de terminaison des fournisseurs, la traduction et le rendu. Les clés API et connexions enregistrées sont conservées.",
+    "resetAllAction": "Réinitialiser tous les paramètres"
   },
   "start": {
     "create": "Créer",
@@ -831,9 +841,32 @@
     "revealAction": "Afficher dans le gestionnaire de fichiers",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "Dernière modification",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "Plus de pages",
+      "progress-desc": "Progression"
+    },
+    "importHint": "Importez des fichiers ou un dossier, ou déposez-les sur cet écran. Sans nom, le projet prend leur nom.",
+    "modified": "Modifié {{time}}",
+    "modifiedJustNow": "Modifié à l’instant",
+    "filter": {
+      "label": "Filtrer les projets",
+      "all": "Tous les projets",
+      "inProgress": "En cours",
+      "completed": "Terminés",
+      "notProcessed": "Non traités",
+      "notExported": "Non exportés",
+      "exported": "Exportés"
+    },
+    "status": {
+      "notProcessed": "Non traité",
+      "inProgress": "Traduction {{done}} / {{total}}",
+      "allDone": "{{count}} pages terminées",
+      "allDone_one": "{{count}} page terminée",
+      "allDone_other": "{{count}} pages terminées",
+      "exported": "Exporté",
+      "notExported": "Non exporté"
     }
   },
   "startup": {

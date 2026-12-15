@@ -87,7 +87,13 @@ export function PageRail() {
   const selectPages = useKoharuStore((state) => state.selectPages)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
-  const jobs = useKoharuStore((state) => state.jobs)
+  const failedJobPagesKey = useKoharuStore((state) => {
+    const ids: string[] = []
+    for (const job of Object.values(state.jobs)) {
+      if (job.state === 'failed') ids.push(...job.failed)
+    }
+    return ids.join('\0')
+  })
   const { importPages, importing } = useImportPages()
   const anchor = useRef<number | null>(null)
   // A page being dragged, and the place of the page it's over.
@@ -102,17 +108,11 @@ export function PageRail() {
   const [statusFilter, setStatusFilter] = useState<PageStatusFilter>('all')
   const [sortBy, setSortBy] = useState<PageSortBy>('order')
 
-  const failedIds = useMemo(
-    () =>
-      [
-        ...new Set(
-          Object.values(jobs)
-            .filter((job) => job.state === 'failed')
-            .flatMap((job) => job.failed),
-        ),
-      ].filter((id) => pages.some((page) => page.id === id)),
-    [jobs, pages],
-  )
+  const failedIds = useMemo(() => {
+    if (!failedJobPagesKey) return []
+    const pageSet = new Set(pages.map((page) => page.id))
+    return [...new Set(failedJobPagesKey.split('\0'))].filter((id) => pageSet.has(id))
+  }, [failedJobPagesKey, pages])
   const failedSet = useMemo(() => new Set(failedIds), [failedIds])
 
   const visibleEntries = useMemo(() => {

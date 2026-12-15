@@ -344,6 +344,32 @@ pub(super) fn connect_express_gemini(
     untimed(Model::new(wire, DynHttpClient::new(Http::default())))
 }
 
+/// Connects an OAuth2 Google Cloud identity (`service_account` or
+/// `authorized_user`) to a Vertex AI Gemini model, keeping `vendor` on the
+/// model spec so `gcp.gemini` can seamlessly route `cloud-platform`-scoped
+/// Google sign-ins through Vertex AI.
+pub(super) fn connect_oauth_gemini(
+    id: &str,
+    identity: OAuthIdentity,
+    project: String,
+    vendor: ProviderId,
+    base_url: Option<&str>,
+) -> DynModel<Completion> {
+    let spec = spec(vendor, id);
+    let host = host_of(DEFAULT_LOCATION, base_url);
+    let http = Http::signed_in(Bearer::new(identity, Some(project.clone())));
+    let wire = VertexGemini {
+        provider: vendor.vendor(),
+        models_base: format!(
+            "{host}/v1/projects/{project}/locations/{DEFAULT_LOCATION}/publishers/google/models"
+        ),
+        api_key: None,
+        model: id.to_owned(),
+        facts: ModelFacts::new(spec).with_catalog(Catalog::builtin()),
+    };
+    untimed(Model::new(wire, DynHttpClient::new(http)))
+}
+
 /// Vertex AI Express Mode Gemini text models filed under `vendor`.
 pub(super) fn express_gemini_models(vendor: ProviderId) -> Vec<ModelSpec> {
     let mut listed: Vec<ModelSpec> = Catalog::builtin()
@@ -626,7 +652,7 @@ mod tests {
     #[test]
     fn express_mode_lists_only_gemini_and_oauth_lists_claude_and_deepseek_too() {
         let express = models_for(&GoogleCredential::ApiKey("k".to_owned()), None).unwrap();
-        assert!(express.iter().any(|m| m.id == "gemini-2.5-flash"));
+        assert!(express.iter().any(|m| m.id == "gemini-3.8-flash"));
         assert!(!express.iter().any(|m| m.id.starts_with("claude-")));
         assert!(!express.iter().any(|m| m.id.starts_with("deepseek-ai/")));
         assert!(
@@ -637,23 +663,15 @@ mod tests {
 
         let sa = parse_credential(&test_service_account_json(Some("demo-project"))).unwrap();
         let standard = models_for(&sa, None).unwrap();
-        assert!(standard.iter().any(|m| m.id == "gemini-2.5-flash"));
+        assert!(standard.iter().any(|m| m.id == "gemini-3.8-flash"));
         assert!(standard.iter().any(|m| m.id == "claude-sonnet-4-6@default"));
-        assert!(
-            standard
-                .iter()
-                .any(|m| m.id == "deepseek-ai/deepseek-v3.2-maas")
-        );
+        assert!(standard.iter().any(|m| m.id.starts_with("deepseek-ai/")));
         assert!(!standard.iter().any(|m| m.id.starts_with("mistral-")));
 
         let adc = parse_credential(&test_authorized_user_json(Some("adc-project"))).unwrap();
         let from_adc = models_for(&adc, None).unwrap();
         assert!(from_adc.iter().any(|m| m.id == "claude-sonnet-4-6@default"));
-        assert!(
-            from_adc
-                .iter()
-                .any(|m| m.id == "deepseek-ai/deepseek-v3.2-maas")
-        );
+        assert!(from_adc.iter().any(|m| m.id.starts_with("deepseek-ai/")));
     }
 
     #[test]

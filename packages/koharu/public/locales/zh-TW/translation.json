@@ -542,7 +542,8 @@
       "themes": {
         "dark": "深色",
         "light": "淺色",
-        "system": "系統"
+        "system": "系統",
+        "oled": "純黑 OLED"
       },
       "title": "外觀"
     },
@@ -680,7 +681,9 @@
         "batchPages": "每次請求頁數",
         "batching": "批次翻譯",
         "batchingDescription": "將多頁合併至單一翻譯請求。每頁仍會各自建立復原步驟。",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "翻譯選項",
+        "moreSettingsDescription": "可在「翻譯」設定中調整目標語言、視覺、推理、批次處理、取樣參數、安全篩選與提示詞。"
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "還原預設",
+    "resetToDefault": "還原預設",
+    "resetSetting": "將 {{setting}} 還原為預設",
+    "resetAll": "重設所有設定",
+    "resetAllTitle": "要將所有設定還原為預設值嗎？",
+    "resetAllDescription": "這會將外觀、畫布、快速鍵、流水線、供應商端點、翻譯與算繪器設定還原為預設值。已儲存的 API 金鑰與登入狀態將會保留。",
+    "resetAllAction": "重設所有設定"
   },
   "start": {
     "create": "建立",
@@ -831,9 +841,32 @@
     "revealAction": "在檔案管理員中顯示",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "最近修改",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "頁數最多",
+      "progress-desc": "完成進度"
+    },
+    "importHint": "匯入檔案或資料夾，或直接拖曳到此畫面。若未填寫名稱，將自動以匯入項目命名。",
+    "modified": "修改於 {{time}}",
+    "modifiedJustNow": "剛剛修改",
+    "filter": {
+      "label": "篩選專案",
+      "all": "所有專案",
+      "inProgress": "進行中",
+      "completed": "已完成",
+      "notProcessed": "未處理",
+      "notExported": "未匯出",
+      "exported": "已匯出"
+    },
+    "status": {
+      "notProcessed": "未處理",
+      "inProgress": "翻譯 {{done}} / {{total}}",
+      "allDone": "全部 {{count}} 頁已完成",
+      "allDone_one": "{{count}} 頁已完成",
+      "allDone_other": "全部 {{count}} 頁已完成",
+      "exported": "已匯出",
+      "notExported": "未匯出"
     }
   },
   "startup": {

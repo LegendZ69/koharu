@@ -99,11 +99,32 @@ function receiveChapter(loading: Loading): void {
   if (loading.error) showError(i18n.t('reader.loadFailed'), loading.error)
 }
 
+/** Coalesces rapid background `projectKey` refetches (e.g. a multi-page pipeline
+ * committing 6-8 pages in a loop) into one IPC round-trip. */
+const PROJECT_REFRESH_DEBOUNCE_MS = 250
+let pendingProjectRefresh: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingProjectRefresh(): void {
+  if (pendingProjectRefresh !== null) {
+    clearTimeout(pendingProjectRefresh)
+    pendingProjectRefresh = null
+  }
+}
+
+function scheduleProjectRefresh(): void {
+  if (pendingProjectRefresh !== null) return
+  pendingProjectRefresh = setTimeout(() => {
+    pendingProjectRefresh = null
+    void refresh(projectKey).catch(() => undefined)
+  }, PROJECT_REFRESH_DEBOUNCE_MS)
+}
+
 /** Another project opened, or the open one closed: its selection and its conversation start empty,
  * and no thumbnail is kept, since its pages' revisions aren't. A project told again, after changes
  * the interface missed, is read again, its thumbnails and the pages Story lists too, and its pages'
  * selection starts again from the page shown, as those changes may have taken selected pages away. */
 function receiveProject(name: string | null): void {
+  clearPendingProjectRefresh()
   const previous = queryClient.getQueryData<ProjectView | null>(projectKey)
   const store = useKoharuStore.getState()
   store.selectPages([])
@@ -171,5 +192,16 @@ function receiveChange(change: Change): void {
   // join it rather than start again, so it's dropped first.
   const stories = named.map((page) => [...pagesKey, page])
   for (const queryKey of stories) void queryClient.cancelQueries({ queryKey, exact: true })
-  void refresh(projectKey, pageKey, ...stories).catch(() => undefined)
+  const currentProject = queryClient.getQueryData<ProjectView | null>(projectKey)
+  const shownPage = currentProject?.page ?? null
+  const structural =
+    change.pages.added.length > 0 || change.pages.removed.length > 0 || change.pages.reordered
+  const affectsShownPage = structural || (shownPage !== null && named.includes(shownPage))
+  if (affectsShownPage) {
+    clearPendingProjectRefresh()
+    void refresh(projectKey, pageKey, ...stories).catch(() => undefined)
+  } else {
+    scheduleProjectRefresh()
+    if (stories.length > 0) void refresh(...stories).catch(() => undefined)
+  }
 }

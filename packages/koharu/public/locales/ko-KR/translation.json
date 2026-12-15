@@ -542,7 +542,8 @@
       "themes": {
         "dark": "다크",
         "light": "라이트",
-        "system": "시스템"
+        "system": "시스템",
+        "oled": "OLED 블랙"
       },
       "title": "모양"
     },
@@ -680,7 +681,9 @@
         "batchPages": "요청당 페이지 수",
         "batching": "일괄 번역",
         "batchingDescription": "여러 페이지를 한 번의 번역 요청으로 묶어 보냅니다. 각 페이지는 개별 실행 취소 단계로 기록됩니다.",
-        "moreSettings": "More translation settings…"
+        "moreSettings": "More translation settings…",
+        "moreSettingsTitle": "번역 옵션",
+        "moreSettingsDescription": "대상 언어, 비전, 추론, 일괄 처리, 샘플링, 안전 필터 및 프롬프트는 번역 설정에서 구성합니다."
       }
     },
     "providers": {
@@ -798,7 +801,14 @@
       "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
       "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
       "resetPrompt": "Reset to default"
-    }
+    },
+    "resetSection": "기본값으로 재설정",
+    "resetToDefault": "기본값으로 재설정",
+    "resetSetting": "{{setting}} 기본값으로 재설정",
+    "resetAll": "모든 설정 초기화",
+    "resetAllTitle": "모든 설정을 기본값으로 초기화할까요?",
+    "resetAllDescription": "모양, 캔버스, 키보드 단축키, 파이프라인, 제공자 엔드포인트, 번역 및 렌더러 설정을 기본값으로 되돌립니다. 저장된 API 키와 로그인 정보는 유지됩니다.",
+    "resetAllAction": "모든 설정 초기화"
   },
   "start": {
     "create": "만들기",
@@ -831,9 +841,32 @@
     "revealAction": "파일 관리자에서 보기",
     "sort": {
       "label": "Sort projects",
-      "recent": "Recently modified",
+      "recent": "최근 수정순",
       "name-asc": "Name (A–Z)",
-      "name-desc": "Name (Z–A)"
+      "name-desc": "Name (Z–A)",
+      "pages-desc": "페이지 많은순",
+      "progress-desc": "진행률순"
+    },
+    "importHint": "파일이나 폴더를 가져오거나 이 화면에 끌어다 놓으세요. 이름이 비어 있으면 가져온 항목 이름으로 지정됩니다.",
+    "modified": "수정됨 {{time}}",
+    "modifiedJustNow": "방금 수정됨",
+    "filter": {
+      "label": "프로젝트 필터",
+      "all": "모든 프로젝트",
+      "inProgress": "진행 중",
+      "completed": "완료됨",
+      "notProcessed": "미처리",
+      "notExported": "미내보내기",
+      "exported": "내보냄"
+    },
+    "status": {
+      "notProcessed": "미처리",
+      "inProgress": "번역 {{done}} / {{total}}",
+      "allDone": "{{count}}페이지 모두 완료",
+      "allDone_one": "{{count}}페이지 완료",
+      "allDone_other": "{{count}}페이지 모두 완료",
+      "exported": "내보냄",
+      "notExported": "미내보내기"
     }
   },
   "startup": {

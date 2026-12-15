@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
 use serde_json::{Value, json};
 use strum::VariantArray;
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, oneshot};
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::info_span;
 
@@ -34,15 +34,26 @@ use crate::{
     Event, PipelineConfig, ResourceSample, RunId, Stage, TokenUsage,
     event::{Events, now_ms},
     gpu::{Gpu, Key, Models, Turn},
-    scheduler::Priority,
+    scheduler::{Priority, StepDone},
 };
 
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Splits a batch's wall-clock duration evenly across its `count` pages so the
+/// per-page durations sum back to `total_ms` without rounding drift.
+pub(crate) fn amortize(total_ms: u64, count: usize, index: usize) -> u64 {
+    let count = count.max(1) as u64;
+    total_ms / count + u64::from((index as u64) < (total_ms % count))
+}
 
 /// Per-member timing and token telemetry accumulated while a stage runs.
 #[derive(Default)]
 pub(crate) struct MemberMetrics {
     pub(crate) started_at: Mutex<Option<Instant>>,
+    /// Explicit per-page duration (e.g. amortized batch share), overriding
+    /// `started_at.elapsed()` once set.
+    pub(crate) elapsed_ms: AtomicU64,
+    pub(crate) elapsed_set: AtomicBool,
     pub(crate) queue_wait_ms: AtomicU64,
     pub(crate) inference_ms: AtomicU64,
     pub(crate) batch_id: AtomicU64,
@@ -51,9 +62,17 @@ pub(crate) struct MemberMetrics {
 
 impl MemberMetrics {
     pub(crate) fn elapsed_ms(&self) -> u64 {
+        if self.elapsed_set.load(Ordering::Relaxed) {
+            return self.elapsed_ms.load(Ordering::Relaxed);
+        }
         self.started_at
             .lock()
             .map_or(0, |instant| instant.elapsed().as_millis() as u64)
+    }
+
+    pub(crate) fn set_elapsed_ms(&self, ms: u64) {
+        self.elapsed_ms.store(ms, Ordering::Relaxed);
+        self.elapsed_set.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn batch_id(&self) -> Option<u64> {
@@ -82,6 +101,10 @@ impl MemberMetrics {
         self.inference_ms.fetch_add(ms, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_inference_ms(&self, ms: u64) {
+        self.inference_ms.store(ms, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_tokens(&self, usage: TokenUsage) {
         *self.tokens.lock() = Some(usage);
     }
@@ -98,6 +121,9 @@ pub(crate) struct Member {
     /// The blocks a run on blocks works on; every block of the page when
     /// `None`.
     pub(crate) blocks: Option<Arc<[LayerId]>>,
+    /// When inpainting follows translation in the same run, skip blocks that
+    /// weren't translated.
+    pub(crate) translated_only: bool,
     pub(crate) session: Arc<Mutex<Session>>,
     pub(crate) cancel: CancellationToken,
     /// Whether the app was told the stage started on the page, which it's
@@ -194,6 +220,9 @@ pub(crate) struct Task {
     pub(crate) priority: Priority,
     pub(crate) gpu: Gpu,
     pub(crate) events: Events,
+    /// Reports individual completed or failed members back to the scheduler
+    /// before a multi-chunk task finishes.
+    pub(crate) progress: mpsc::UnboundedSender<StepDone>,
     /// Optional local-stage permit that can be released early once off the GPU thread.
     pub(crate) permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
@@ -202,11 +231,6 @@ pub(crate) struct Task {
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub(crate) struct Failed(pub(crate) anyhow::Error);
-
-/// Per-job page failures from a multi-page task whose other pages succeeded.
-#[derive(Debug, thiserror::Error)]
-#[error("{} page(s) failed", .0.len())]
-pub(crate) struct PartialFailed(pub(crate) std::collections::HashMap<(RunId, NodeIndex), String>);
 
 /// A stage's end once its run stopped, which isn't a failure.
 #[derive(Debug, thiserror::Error)]
@@ -218,6 +242,18 @@ impl Task {
     /// LLM has cloned its engine handle and moved off the GPU thread).
     pub(crate) fn release_permit(&self) {
         self.permit.lock().take();
+    }
+
+    /// Marks `member` finished (or failed with `reason`) immediately in the
+    /// scheduler so UI progress updates and dependent stages (such as inpaint)
+    /// can start before the rest of a multi-chunk task completes.
+    pub(crate) fn complete_member(&self, member: &Member, reason: Option<String>) {
+        let _ = self.progress.send(StepDone {
+            run: member.run,
+            job: member.job,
+            metrics: Arc::clone(&member.metrics),
+            reason,
+        });
     }
 
     pub(crate) fn next_batch_id() -> u64 {

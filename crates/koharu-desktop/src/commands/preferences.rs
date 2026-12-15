@@ -42,6 +42,20 @@ pub fn get_preferences() -> Result<Preferences> {
     Ok(preferences()?)
 }
 
+/// Built-in default values for every preferences section so the UI can show
+/// which settings were customized and reset individual settings or all of them
+/// without touching OS keyring API keys or sign-ins.
+#[tauri::command]
+#[specta::specta]
+pub fn get_default_preferences() -> Preferences {
+    Preferences {
+        pipeline: PipelineConfig::default(),
+        renderer: RendererConfig::default(),
+        agent: AgentConfig::default(),
+        providers: Providers::default(),
+    }
+}
+
 /// Saves every section, hands each to its owner, and answers them as the
 /// file holds them now.
 #[tauri::command]

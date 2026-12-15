@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use koharu_pipeline::ResourceSample;
@@ -107,9 +107,15 @@ impl ResourceMonitor {
     }
 }
 
+/// How often to scan the full OS process table to discover new helper
+/// children; between scans only the known Koharu process tree is refreshed.
+const TREE_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+
 pub struct Collector {
     system: System,
     self_pid: Pid,
+    tracked_pids: Vec<Pid>,
+    last_tree_scan: Option<Instant>,
     fallback_adapter: Option<(String, String)>,
 }
 
@@ -126,6 +132,8 @@ impl Collector {
         Self {
             system,
             self_pid,
+            tracked_pids: vec![self_pid],
+            last_tree_scan: None,
             fallback_adapter,
         }
     }
@@ -135,37 +143,52 @@ impl Collector {
             .refresh_cpu_specifics(CpuRefreshKind::nothing().with_cpu_usage());
         self.system
             .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
-        );
+
+        let rescan = self
+            .last_tree_scan
+            .is_none_or(|at| at.elapsed() >= TREE_SCAN_INTERVAL);
+        if rescan {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            );
+            // Collect self + all descendant processes (CEF renderer/GPU/utility helpers).
+            let mut tree = HashSet::new();
+            tree.insert(self.self_pid);
+            let mut expanded = true;
+            while expanded {
+                expanded = false;
+                for (&pid, proc_) in self.system.processes() {
+                    if !tree.contains(&pid)
+                        && proc_.parent().is_some_and(|parent| tree.contains(&parent))
+                    {
+                        tree.insert(pid);
+                        expanded = true;
+                    }
+                }
+            }
+            self.tracked_pids = tree.into_iter().collect();
+            self.last_tree_scan = Some(Instant::now());
+        } else {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&self.tracked_pids),
+                true,
+                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            );
+            self.tracked_pids
+                .retain(|pid| *pid == self.self_pid || self.system.process(*pid).is_some());
+        }
 
         let cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or_else(|_| self.system.cpus().len().max(1) as u32)
             .max(1);
 
-        // Collect self + all descendant processes (CEF renderer/GPU/utility helpers).
-        let mut tree = HashSet::new();
-        tree.insert(self.self_pid);
-        let mut expanded = true;
-        while expanded {
-            expanded = false;
-            for (&pid, proc_) in self.system.processes() {
-                if !tree.contains(&pid)
-                    && proc_.parent().is_some_and(|parent| tree.contains(&parent))
-                {
-                    tree.insert(pid);
-                    expanded = true;
-                }
-            }
-        }
-
         let mut total_cpu = 0.0f32;
         let mut total_mem = 0u64;
         let mut main_mem = 0u64;
-        for &pid in &tree {
+        for &pid in &self.tracked_pids {
             if let Some(proc_) = self.system.process(pid) {
                 total_cpu += proc_.cpu_usage();
                 let mem = if pid == self.self_pid {
@@ -181,7 +204,7 @@ impl Collector {
         }
         let process_cpu_percent = (total_cpu / cores as f32).clamp(0.0, 100.0);
         let system_cpu_percent = self.system.global_cpu_usage().clamp(0.0, 100.0);
-        let helper_process_count = tree.len().saturating_sub(1) as u32;
+        let helper_process_count = self.tracked_pids.len().saturating_sub(1) as u32;
 
         let system_memory_total_bytes = self.system.total_memory();
         let system_memory_used_bytes = self.system.used_memory();

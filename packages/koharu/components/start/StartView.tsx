@@ -4,29 +4,31 @@ import { useMutation } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AppWindow,
-  ArrowUpDown,
+  Check,
+  ChevronDown,
   Copy,
   ExternalLink,
   Folder,
   FolderOpen,
   FolderPlus,
+  ImageUp,
   Library,
-  MoreHorizontal,
+  Minus,
   Pencil,
   Plus,
   Settings,
   Trash2,
-  Upload,
 } from 'lucide-react'
 import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Choice } from '@/components/controls/Choice'
 import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ListSearch } from '@/components/controls/PickerSearch'
 import { Gallery } from '@/components/start/Gallery'
 import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands } from '@koharu/ipc/protocol'
+import { commands, type ProjectSummary, type StartImportSource } from '@koharu/ipc/protocol'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -58,7 +60,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@koharu/ui/components/dropdown-menu'
 import { Input } from '@koharu/ui/components/input'
@@ -66,10 +67,70 @@ import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
-const emptyProjects: string[] = []
+type ProjectStatus = 'not-processed' | 'in-progress' | 'completed'
+type ProjectFilter =
+  | 'all'
+  | 'in-progress'
+  | 'completed'
+  | 'not-processed'
+  | 'not-exported'
+  | 'exported'
+type ProjectSort = 'recent' | 'name-asc' | 'name-desc' | 'pages-desc' | 'progress-desc'
+
+const emptyProjects: ProjectSummary[] = []
+
+function projectStatus(project: ProjectSummary): ProjectStatus {
+  if (
+    project.pages === 0 ||
+    (project.processedPages === 0 && project.totalTexts === 0 && project.translatedTexts === 0)
+  ) {
+    return 'not-processed'
+  }
+  if (
+    project.pages > 0 &&
+    project.completedPages >= project.pages &&
+    (project.totalTexts === 0
+      ? project.processedPages >= project.pages
+      : project.translatedTexts >= project.totalTexts)
+  ) {
+    return 'completed'
+  }
+  return 'in-progress'
+}
+
+function projectProgressRatio(project: ProjectSummary): number {
+  if (project.pages <= 0) return -1
+  if (project.totalTexts > 0) return project.translatedTexts / project.totalTexts
+  return project.completedPages / project.pages
+}
+
+function formatModifiedTime(
+  modifiedMs: number,
+  locale: string,
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string | null {
+  if (!Number.isFinite(modifiedMs) || modifiedMs <= 0) return null
+  const diffSeconds = Math.round((modifiedMs - Date.now()) / 1000)
+  const absSeconds = Math.abs(diffSeconds)
+  if (absSeconds < 45) return t('start.modifiedJustNow')
+  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
+  let relative: string
+  if (absSeconds < 3600) {
+    relative = rtf.format(Math.round(diffSeconds / 60), 'minute')
+  } else if (absSeconds < 86400) {
+    relative = rtf.format(Math.round(diffSeconds / 3600), 'hour')
+  } else if (absSeconds < 86400 * 30) {
+    relative = rtf.format(Math.round(diffSeconds / 86400), 'day')
+  } else if (absSeconds < 86400 * 365) {
+    relative = rtf.format(Math.round(diffSeconds / (86400 * 30)), 'month')
+  } else {
+    relative = rtf.format(Math.round(diffSeconds / (86400 * 365)), 'year')
+  }
+  return t('start.modified', { time: relative })
+}
 
 export function StartView() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const setSettingsOpen = useKoharuStore((state) => state.setSettingsOpen)
   const galleryOpen = useKoharuStore((state) => state.galleryOpen)
   const setGalleryOpen = useKoharuStore((state) => state.setGalleryOpen)
@@ -77,17 +138,54 @@ export function StartView() {
   const list = useProjects()
   const projects = list.data ?? emptyProjects
   const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<'recent' | 'name-asc' | 'name-desc'>('recent')
+  const [statusFilter, setStatusFilter] = useState<ProjectFilter>('all')
+  const [sort, setSort] = useState<ProjectSort>('recent')
   const filter = useComboboxFilter()
   const matches = useMemo(() => {
-    const filtered = projects.filter((project) => filter.contains(project, query))
-    if (sort === 'recent') return filtered
-    return [...filtered].sort((a, b) =>
-      sort === 'name-asc'
-        ? a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
-        : b.localeCompare(a, undefined, { numeric: true, sensitivity: 'base' }),
-    )
-  }, [filter, projects, query, sort])
+    const filtered = projects.filter((project) => {
+      if (!filter.contains(project.name, query)) return false
+      const status = projectStatus(project)
+      switch (statusFilter) {
+        case 'all':
+          return true
+        case 'in-progress':
+          return status === 'in-progress'
+        case 'completed':
+          return status === 'completed'
+        case 'not-processed':
+          return status === 'not-processed'
+        case 'not-exported':
+          return !project.exported
+        case 'exported':
+          return project.exported
+      }
+    })
+    return [...filtered].sort((a, b) => {
+      switch (sort) {
+        case 'recent':
+          return (
+            b.modifiedMs - a.modifiedMs ||
+            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+          )
+        case 'name-asc':
+          return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        case 'name-desc':
+          return b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' })
+        case 'pages-desc':
+          return (
+            b.pages - a.pages ||
+            b.modifiedMs - a.modifiedMs ||
+            a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+          )
+        case 'progress-desc':
+          return (
+            projectProgressRatio(b) - projectProgressRatio(a) ||
+            b.completedPages - a.completedPages ||
+            b.modifiedMs - a.modifiedMs
+          )
+      }
+    })
+  }, [filter, projects, query, sort, statusFilter])
   const [name, setName] = useState('')
   const [projectToDelete, setProjectToDelete] = useState<string | null>(null)
   const [projectToRename, setProjectToRename] = useState<string | null>(null)
@@ -105,6 +203,16 @@ export function StartView() {
     onMutate: () => setReading(false),
     onSuccess: async () => {
       await refresh(projectKey, pageKey)
+      setName('')
+    },
+  })
+  const importing = useMutation({
+    mutationFn: (source: StartImportSource) =>
+      commands.createFromImport(source, name.trim() || null),
+    onMutate: () => setReading(false),
+    onSuccess: async (imported) => {
+      if (!imported) return
+      await refresh(projectsKey, projectKey, pageKey)
       setName('')
     },
   })
@@ -153,6 +261,7 @@ export function StartView() {
   const busy =
     list.isFetching ||
     creation.isPending ||
+    importing.isPending ||
     opening.isPending ||
     openingInNewWindow.isPending ||
     deletion.isPending ||
@@ -165,6 +274,23 @@ export function StartView() {
     const projectName = name.trim()
     if (projectName && !busy) creation.mutate(projectName)
   }
+
+  const filterChoices: Record<ProjectFilter, string> = {
+    all: t('start.filter.all'),
+    'in-progress': t('start.filter.inProgress'),
+    completed: t('start.filter.completed'),
+    'not-processed': t('start.filter.notProcessed'),
+    'not-exported': t('start.filter.notExported'),
+    exported: t('start.filter.exported'),
+  }
+  const sortChoices: Record<ProjectSort, string> = {
+    recent: t('start.sort.recent'),
+    'name-asc': t('start.sort.name-asc'),
+    'name-desc': t('start.sort.name-desc'),
+    'pages-desc': t('start.sort.pages-desc'),
+    'progress-desc': t('start.sort.progress-desc'),
+  }
+  const hasFilters = query.trim().length > 0 || statusFilter !== 'all'
 
   return (
     <>
@@ -272,92 +398,99 @@ export function StartView() {
                   <Plus className='size-3.5' />
                   {t('start.create')}
                 </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        className='h-9 w-full justify-center gap-1.5 text-[11px]'
+                        disabled={busy}
+                      />
+                    }
+                  >
+                    <ImageUp className='size-3.5' />
+                    {importing.isPending
+                      ? t('navigator.importingAction')
+                      : t('navigator.importAction')}
+                    <ChevronDown className='size-3.5 opacity-70' />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align='start' className='w-(--anchor-width) min-w-44'>
+                    <DropdownMenuItem onClick={() => !busy && importing.mutate('files')}>
+                      {t('navigator.importFiles')}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => !busy && importing.mutate('folder')}>
+                      {t('navigator.importFolder')}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <p className='text-[10px] leading-4 text-muted-foreground'>
+                  {t('start.importHint')}
+                </p>
               </form>
 
-              <div className='mt-auto space-y-2 pt-8'>
-                <div className='flex items-center gap-2 rounded-xl border border-dashed border-border/80 bg-background/40 px-3 py-2 text-[10px] text-muted-foreground'>
-                  <Upload className='size-3.5 shrink-0 text-primary/80' />
-                  <span>{t('drop.startHint')}</span>
-                </div>
-                <p className='text-[10px] leading-4 text-muted-foreground'>
-                  {t('start.storageHint')}
-                </p>
-              </div>
+              <p className='mt-auto pt-8 text-[10px] leading-4 text-muted-foreground'>
+                {t('start.storageHint')}
+              </p>
             </aside>
 
             <section
               className='flex min-h-[320px] min-w-0 flex-col'
               aria-labelledby='project-list-title'
             >
-              <header className='flex h-14 shrink-0 items-center border-b border-border/70 px-5'>
-                <h2 id='project-list-title' className='text-[12px] font-semibold'>
-                  {t('start.yourProjects')}
-                </h2>
-                <span className='ml-2 rounded-full bg-muted px-2 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
-                  {projects.length}
-                </span>
-                <div className='ml-auto flex items-center gap-1.5'>
-                  {projects.length > 0 && (
-                    <>
-                      <ListSearch
-                        query={query}
-                        label={t('start.search')}
-                        className='w-44'
-                        onChange={setQuery}
-                      />
-                      <DropdownMenu>
-                        <Tooltip>
-                          <TooltipTrigger
-                            render={
-                              <DropdownMenuTrigger
-                                render={
-                                  <Button
-                                    type='button'
-                                    variant='ghost'
-                                    size='icon-sm'
-                                    className='size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
-                                    aria-label={t('start.sort.label')}
-                                  />
-                                }
-                              >
-                                <ArrowUpDown className='size-3.5' />
-                              </DropdownMenuTrigger>
-                            }
+              <header className='shrink-0 space-y-3 border-b border-border/70 px-5 py-3.5'>
+                <div className='flex items-center'>
+                  <h2 id='project-list-title' className='text-[12px] font-semibold'>
+                    {t('start.yourProjects')}
+                  </h2>
+                  <span className='ml-2 rounded-full bg-muted px-2 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
+                    {hasFilters ? `${matches.length} / ${projects.length}` : projects.length}
+                  </span>
+                  <div className='ml-auto flex items-center gap-1'>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <Button
+                            type='button'
+                            variant='ghost'
+                            size='icon-sm'
+                            className='size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
+                            aria-label={t('start.openFolder')}
+                            onClick={() => reveal(null)}
                           />
-                          <TooltipContent side='bottom'>{t('start.sort.label')}</TooltipContent>
-                        </Tooltip>
-                        <DropdownMenuContent align='end' className='w-36'>
-                          {(['recent', 'name-asc', 'name-desc'] as const).map((option) => (
-                            <DropdownMenuItem
-                              key={option}
-                              className={sort === option ? 'font-medium text-primary' : undefined}
-                              onClick={() => setSort(option)}
-                            >
-                              {t(`start.sort.${option}`)}
-                            </DropdownMenuItem>
-                          ))}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </>
-                  )}
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          type='button'
-                          variant='ghost'
-                          size='icon-sm'
-                          className='size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
-                          aria-label={t('start.openFolder')}
-                          onClick={() => reveal(null)}
-                        />
-                      }
-                    >
-                      <FolderOpen className='size-3.5' />
-                    </TooltipTrigger>
-                    <TooltipContent side='bottom'>{t('start.openFolder')}</TooltipContent>
-                  </Tooltip>
+                        }
+                      >
+                        <FolderOpen className='size-3.5' />
+                      </TooltipTrigger>
+                      <TooltipContent side='bottom'>{t('start.openFolder')}</TooltipContent>
+                    </Tooltip>
+                  </div>
                 </div>
+                {projects.length > 0 && (
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <ListSearch
+                      query={query}
+                      label={t('start.search')}
+                      className='h-8 min-w-[140px] flex-1 border border-input/70 bg-background/60'
+                      onChange={setQuery}
+                    />
+                    <Choice
+                      value={statusFilter}
+                      choices={filterChoices}
+                      label={t('start.filter.label')}
+                      className='h-8 w-36 shrink-0 bg-background/60 text-[11px]'
+                      onChange={setStatusFilter}
+                    />
+                    <Choice
+                      value={sort}
+                      choices={sortChoices}
+                      label={t('start.sort.label')}
+                      className='h-8 w-36 shrink-0 bg-background/60 text-[11px]'
+                      onChange={setSort}
+                    />
+                  </div>
+                )}
               </header>
 
               {/* Outside the scroll area, whose content takes only its children's
@@ -386,17 +519,31 @@ export function StartView() {
                   </div>
                 </div>
               ) : matches.length === 0 ? (
-                <p
-                  className='grid flex-1 place-items-center px-6 pb-14 text-center text-[11px] text-muted-foreground'
+                <div
+                  className='flex flex-1 flex-col items-center justify-center gap-2 px-6 pb-14 text-center text-[11px] text-muted-foreground'
                   role='status'
                 >
-                  {t('start.noResults')}
-                </p>
+                  <p>{t('start.noResults')}</p>
+                  {hasFilters && (
+                    <Button
+                      type='button'
+                      variant='ghost'
+                      size='xs'
+                      onClick={() => {
+                        setQuery('')
+                        setStatusFilter('all')
+                      }}
+                    >
+                      {t('navigator.clearFilter')}
+                    </Button>
+                  )}
+                </div>
               ) : (
-                // Anew for each query, so a filtered list starts at its top.
+                // Anew for each query/filter/sort, so a filtered list starts at its top.
                 <ProjectList
-                  key={query}
+                  key={`${query}|${statusFilter}|${sort}`}
                   projects={matches}
+                  locale={i18n.language}
                   fetching={list.isFetching}
                   busy={busy}
                   onOpen={(project) => !busy && opening.mutate(project)}
@@ -482,12 +629,13 @@ export function StartView() {
   )
 }
 
-const rowHeight = 52
+const rowHeight = 56
 
 /** The projects, each opening on a click. Only the rows in view exist, as a library can hold
  * thousands of projects. */
 function ProjectList({
   projects,
+  locale,
   fetching,
   busy,
   onOpen,
@@ -497,7 +645,8 @@ function ProjectList({
   onReveal,
   onDelete,
 }: {
-  projects: string[]
+  projects: ProjectSummary[]
+  locale: string
   fetching: boolean
   busy: boolean
   onOpen: (project: string) => void
@@ -512,7 +661,7 @@ function ProjectList({
   const virtualizer = useVirtualizer({
     count: projects.length,
     getScrollElement: () => viewport.current,
-    getItemKey: (index) => projects[index] ?? index,
+    getItemKey: (index) => projects[index]?.name ?? index,
     estimateSize: () => rowHeight,
     gap: 2,
     paddingStart: 8,
@@ -535,12 +684,29 @@ function ProjectList({
         {virtualizer.getVirtualItems().map((row) => {
           const project = projects[row.index]
           if (project === undefined) return null
+          const status = projectStatus(project)
+          const modified = formatModifiedTime(project.modifiedMs, locale, t as never)
+          const progressText =
+            status === 'not-processed'
+              ? t('start.status.notProcessed')
+              : status === 'completed'
+                ? t('start.status.allDone', { count: project.pages })
+                : t('start.status.inProgress', {
+                    done: project.completedPages,
+                    total: project.pages,
+                  })
+          const exportText = project.exported
+            ? t('start.status.exported')
+            : status !== 'not-processed'
+              ? t('start.status.notExported')
+              : null
+          const subtitle = [modified, progressText, exportText].filter(Boolean).join(' · ')
           return (
             <li
               key={row.key}
               aria-setsize={projects.length}
               aria-posinset={row.index + 1}
-              className='group absolute inset-x-0 top-0 flex h-13 min-w-0 items-center rounded-lg hover:bg-foreground/[0.045]'
+              className='group absolute inset-x-0 top-0 flex h-14 min-w-0 items-center rounded-lg hover:bg-foreground/[0.045]'
               style={{ transform: `translateY(${row.start}px)` }}
             >
               <ContextMenu>
@@ -548,70 +714,85 @@ function ProjectList({
                   <button
                     type='button'
                     className='flex h-full min-w-0 flex-1 items-center gap-3 rounded-lg px-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset'
-                    onClick={() => onOpen(project)}
+                    onClick={() => onOpen(project.name)}
                     disabled={busy}
                   >
-                    <span className='grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground'>
+                    <span className='relative grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground'>
                       <Folder className='size-4' />
+                      {status === 'completed' && (
+                        <span
+                          aria-label={t('start.filter.completed')}
+                          className='absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full bg-emerald-500 text-white ring-2 ring-[var(--surface-panel)]'
+                        >
+                          <Check className='size-2.5' strokeWidth={3} />
+                        </span>
+                      )}
+                      {status === 'in-progress' && (
+                        <span
+                          aria-label={t('start.filter.inProgress')}
+                          className='absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full bg-amber-400 text-black ring-2 ring-[var(--surface-panel)]'
+                        >
+                          <Minus className='size-2.5' strokeWidth={3} />
+                        </span>
+                      )}
                     </span>
-                    <span className='min-w-0'>
-                      <span className='block truncate text-[11px] font-medium'>{project}</span>
-                      <span className='mt-0.5 block text-[9px] text-muted-foreground'>
-                        {t('start.projectKind')}
+                    <span className='min-w-0 flex-1'>
+                      <span className='block truncate text-[11px] font-medium'>{project.name}</span>
+                      <span className='mt-0.5 block truncate text-[9px] text-muted-foreground tabular-nums'>
+                        {subtitle || t('start.projectKind')}
                       </span>
                     </span>
                   </button>
                 </ContextMenuTrigger>
                 <ContextMenuContent className='w-auto min-w-36'>
                   <ProjectActions
-                    Item={ContextMenuItem}
-                    Separator={ContextMenuSeparator}
-                    onOpenInNewWindow={() => onOpenInNewWindow(project)}
-                    onRename={() => onRename(project)}
-                    onDuplicate={() => onDuplicate(project)}
-                    onReveal={() => onReveal(project)}
-                    onDelete={() => onDelete(project)}
+                    onOpenInNewWindow={() => onOpenInNewWindow(project.name)}
+                    onRename={() => onRename(project.name)}
+                    onDuplicate={() => onDuplicate(project.name)}
+                    onReveal={() => onReveal(project.name)}
+                    onDelete={() => onDelete(project.name)}
                   />
                 </ContextMenuContent>
               </ContextMenu>
-              <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <Button
-                      type='button'
-                      size='icon-sm'
-                      variant='ghost'
-                      className='size-7 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100 aria-expanded:opacity-100'
-                      aria-label={t('navigator.actionsFor', { page: project })}
-                      disabled={busy}
-                    />
-                  }
+              <div className='mr-2 flex shrink-0 items-center gap-0.5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'>
+                <RowActionButton
+                  label={t('start.openInNewWindow')}
+                  disabled={busy}
+                  onClick={() => onOpenInNewWindow(project.name)}
                 >
-                  <MoreHorizontal strokeWidth={1.5} className='size-3.5' />
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align='end' className='w-auto min-w-36'>
-                  <ProjectActions
-                    Item={DropdownMenuItem}
-                    Separator={DropdownMenuSeparator}
-                    onOpenInNewWindow={() => onOpenInNewWindow(project)}
-                    onRename={() => onRename(project)}
-                    onDuplicate={() => onDuplicate(project)}
-                    onReveal={() => onReveal(project)}
-                    onDelete={() => onDelete(project)}
-                  />
-                </DropdownMenuContent>
-              </DropdownMenu>
-              <Button
-                type='button'
-                size='icon-sm'
-                variant='ghost'
-                className='mr-2 size-7 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-foreground focus-visible:opacity-100'
-                aria-label={t('start.deleteLabel', { name: project })}
-                onClick={() => onDelete(project)}
-                disabled={busy}
-              >
-                <Trash2 strokeWidth={1.5} className='size-3.5' />
-              </Button>
+                  <AppWindow strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.renameAction')}
+                  disabled={busy}
+                  onClick={() => onRename(project.name)}
+                >
+                  <Pencil strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.duplicateAction')}
+                  disabled={busy}
+                  onClick={() => onDuplicate(project.name)}
+                >
+                  <Copy strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.revealAction')}
+                  disabled={busy}
+                  onClick={() => onReveal(project.name)}
+                >
+                  <ExternalLink strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.deleteLabel', { name: project.name })}
+                  tooltip={t('start.deleteAction')}
+                  destructive
+                  disabled={busy}
+                  onClick={() => onDelete(project.name)}
+                >
+                  <Trash2 strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+              </div>
             </li>
           )
         })}
@@ -620,17 +801,54 @@ function ProjectList({
   )
 }
 
+function RowActionButton({
+  label,
+  tooltip,
+  destructive = false,
+  disabled,
+  onClick,
+  children,
+}: {
+  label: string
+  tooltip?: string
+  destructive?: boolean
+  disabled: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type='button'
+            size='icon-sm'
+            variant='ghost'
+            className={
+              destructive
+                ? 'size-7 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
+                : 'size-7 shrink-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+            }
+            aria-label={label}
+            disabled={disabled}
+            onClick={onClick}
+          />
+        }
+      >
+        {children}
+      </TooltipTrigger>
+      <TooltipContent side='top'>{tooltip ?? label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 function ProjectActions({
-  Item,
-  Separator,
   onOpenInNewWindow,
   onRename,
   onDuplicate,
   onReveal,
   onDelete,
 }: {
-  Item: typeof DropdownMenuItem | typeof ContextMenuItem
-  Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator
   onOpenInNewWindow: () => void
   onRename: () => void
   onDuplicate: () => void
@@ -640,28 +858,28 @@ function ProjectActions({
   const { t } = useTranslation()
   return (
     <>
-      <Item onClick={onOpenInNewWindow}>
+      <ContextMenuItem onClick={onOpenInNewWindow}>
         <AppWindow className='size-3.5' />
         {t('start.openInNewWindow')}
-      </Item>
-      <Separator />
-      <Item onClick={onRename}>
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onClick={onRename}>
         <Pencil className='size-3.5' />
         {t('start.renameAction')}
-      </Item>
-      <Item onClick={onDuplicate}>
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onDuplicate}>
         <Copy className='size-3.5' />
         {t('start.duplicateAction')}
-      </Item>
-      <Item onClick={onReveal}>
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onReveal}>
         <ExternalLink className='size-3.5' />
         {t('start.revealAction')}
-      </Item>
-      <Separator />
-      <Item variant='destructive' onClick={onDelete}>
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem variant='destructive' onClick={onDelete}>
         <Trash2 className='size-3.5' />
         {t('start.deleteAction')}
-      </Item>
+      </ContextMenuItem>
     </>
   )
 }
