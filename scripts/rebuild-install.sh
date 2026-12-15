@@ -88,6 +88,8 @@ if [[ "$SYNC_UPSTREAM" -eq 1 ]]; then
         echo "Error: merge conflict while updating from upstream/main. Resolve conflicts and re-run." >&2
         exit 1
       fi
+      echo "==> Syncing JavaScript dependencies..."
+      bun install
     else
       echo "==> Already up to date with upstream/main ($(git rev-parse --short=7 upstream/main))."
     fi
@@ -145,6 +147,7 @@ echo "==> Regenerating IPC bindings..."
 cargo run -p koharu-desktop --bin ipc
 
 echo "==> Building macOS .app bundle..."
+rm -rf "$REPO_ROOT/packages/koharu/.next"
 cargo tauri build --bundles app
 
 BUILT_APP="$REPO_ROOT/target/release/bundle/macos/Koharu.app"
