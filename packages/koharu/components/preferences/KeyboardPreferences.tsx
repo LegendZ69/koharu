@@ -13,16 +13,6 @@ import {
 import { keyOf, toolKeys, useKeyboard, type Shortcut } from '@/lib/shortcuts'
 import { useKoharuStore } from '@/lib/store'
 import type { Tool } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { cn } from '@koharu/ui/lib/utils'
 
@@ -105,17 +95,9 @@ const groups: [ParseKeys, Shortcut[]][] = [
   ['settings.keyboard.tools', [...tools, 'smallerBrush', 'biggerBrush']],
 ]
 
-/** A key, named as `label`, and the shortcut it moves to from `holder`. */
-interface Move {
-  shortcut: Shortcut
-  hotkey: string
-  label?: string
-  holder: Shortcut
-}
-
 /** Settings → Keyboard, Photoshop's Keyboard Shortcuts and Clip Studio Paint's Shortcut Settings:
- * each command's and tool's key. A click on a key records the next one pressed, and a key another
- * shortcut has moves after asking, as Photoshop asks. */
+ * each command's and tool's key. A click on a key records the next one pressed, reassigning it
+ * immediately if another shortcut held it. */
 export function KeyboardPreferences() {
   const { t } = useTranslation()
   const keyboard = useKeyboard()
@@ -123,17 +105,16 @@ export function KeyboardPreferences() {
   const setShortcuts = useKoharuStore((state) => state.setShortcuts)
   const [query, setQuery] = useState('')
   const [recording, setRecording] = useState<Shortcut | null>(null)
-  // Kept once asked for, so the dialog closes in place.
-  const [move, setMove] = useState<Move>()
-  const [asking, setAsking] = useState(false)
 
   const assign = (shortcut: Shortcut, hotkey: string) => {
     const holder = (Object.keys(names) as Shortcut[]).find(
       (other) => other !== shortcut && keyOf(keys, other) === hotkey,
     )
-    if (holder === undefined) return setShortcuts({ ...keys, [shortcut]: hotkey })
-    setMove({ shortcut, hotkey, label: keyboard.label(holder), holder })
-    setAsking(true)
+    setShortcuts(
+      holder === undefined
+        ? { ...keys, [shortcut]: hotkey }
+        : { ...keys, [shortcut]: hotkey, [holder]: null },
+    )
   }
   const search = query.trim().toLocaleLowerCase()
   const shown = groups
@@ -221,37 +202,6 @@ export function KeyboardPreferences() {
       {shown.length === 0 && (
         <p className='text-[12px] text-muted-foreground'>{t('settings.keyboard.noMatch')}</p>
       )}
-      <AlertDialog open={asking} onOpenChange={setAsking}>
-        {move && (
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>
-                {t('settings.keyboard.moveTitle', {
-                  key: move.label,
-                  command: t(names[move.shortcut]),
-                })}
-              </AlertDialogTitle>
-              <AlertDialogDescription>
-                {t('settings.keyboard.moveDescription', {
-                  key: move.label,
-                  holder: t(names[move.holder]),
-                })}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-              <AlertDialogAction
-                onClick={() => {
-                  setAsking(false)
-                  setShortcuts({ ...keys, [move.shortcut]: move.hotkey, [move.holder]: null })
-                }}
-              >
-                {t('settings.keyboard.move')}
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        )}
-      </AlertDialog>
     </PreferencePage>
   )
 }

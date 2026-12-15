@@ -18,7 +18,7 @@ import {
   Type,
 } from 'lucide-react'
 import { useTheme } from 'next-themes'
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -58,16 +58,6 @@ import {
   type SettingsTab,
 } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Switch } from '@koharu/ui/components/switch'
@@ -99,7 +89,6 @@ export function SettingsPage() {
   const models = modelsQuery.data ?? []
   const { edit, flush } = useEditPreferences()
   const savePreferences = useSavePreferences()
-  const [confirmResetAll, setConfirmResetAll] = useState(false)
 
   // What the file holds as the page opens, which a save under way would answer itself.
   useEffect(() => {
@@ -108,7 +97,6 @@ export function SettingsPage() {
   }, [])
 
   const resetAllSettings = async () => {
-    setConfirmResetAll(false)
     setTheme('system')
     void i18n.changeLanguage('en-US')
     resetAllWorkspaceSettings()
@@ -156,7 +144,7 @@ export function SettingsPage() {
             variant='ghost'
             size='sm'
             className='h-9 w-full justify-start gap-2 rounded-lg px-3 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
-            onClick={() => setConfirmResetAll(true)}
+            onClick={() => void resetAllSettings()}
           >
             <RotateCcw className='size-3.5' />
             {t('settings.resetAll')}
@@ -253,20 +241,6 @@ export function SettingsPage() {
           </div>
         </ScrollArea>
       </main>
-      <AlertDialog open={confirmResetAll} onOpenChange={setConfirmResetAll}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('settings.resetAllTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>{t('settings.resetAllDescription')}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction variant='destructive' onClick={() => void resetAllSettings()}>
-              {t('settings.resetAllAction')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Tabs>
   )
 }

@@ -29,17 +29,6 @@ import { Gallery } from '@/components/start/Gallery'
 import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { commands, type ProjectSummary, type StartImportSource } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogMedia,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { useComboboxFilter } from '@koharu/ui/components/combobox'
 import {
@@ -187,7 +176,6 @@ export function StartView() {
     })
   }, [filter, projects, query, sort, statusFilter])
   const [name, setName] = useState('')
-  const [projectToDelete, setProjectToDelete] = useState<string | null>(null)
   const [projectToRename, setProjectToRename] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const dropping = useMutation({
@@ -226,10 +214,7 @@ export function StartView() {
   })
   const deletion = useMutation({
     mutationFn: (projectName: string) => commands.deleteProject(projectName),
-    onSuccess: async () => {
-      await refresh(projectsKey)
-      setProjectToDelete(null)
-    },
+    onSuccess: () => refresh(projectsKey),
   })
   const renaming = useMutation({
     mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
@@ -551,43 +536,13 @@ export function StartView() {
                   onRename={beginRename}
                   onDuplicate={(project) => !busy && duplicating.mutate(project)}
                   onReveal={(project) => reveal(project)}
-                  onDelete={setProjectToDelete}
+                  onDelete={(project) => !busy && deletion.mutate(project)}
                 />
               )}
             </section>
           </div>
         </section>
       </main>
-
-      <AlertDialog
-        open={projectToDelete !== null}
-        onOpenChange={(open) => {
-          if (!open && !busy) setProjectToDelete(null)
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogMedia className='bg-destructive/10 text-destructive'>
-              <Trash2 className='size-5' />
-            </AlertDialogMedia>
-            <AlertDialogTitle>{t('start.deleteTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('start.deleteDescription', { name: projectToDelete })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant='destructive'
-              disabled={busy}
-              aria-busy={busy}
-              onClick={() => projectToDelete && !busy && deletion.mutate(projectToDelete)}
-            >
-              {busy ? t('start.deleting') : t('start.deleteAction')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
 
       <Dialog
         open={projectToRename !== null}

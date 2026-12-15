@@ -296,8 +296,6 @@ describe('updater', () => {
     expect(await screen.findByText('Upstream release notes')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Reinstall' }))
-    expect(await screen.findByRole('heading', { name: 'Install 0.117.0?' })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Install' }))
 
     await waitFor(() =>
       expect(installSpy).toHaveBeenCalledWith('upstream', '0.117.0', expect.anything()),
@@ -369,9 +367,14 @@ describe('updater', () => {
     expect(screen.getByText('Upstream 0.122.1 notes')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'You’re up to date' })).not.toBeInTheDocument()
 
-    // Clicking Update on an upstream release asks for confirmation first.
+    // Clicking Update on an upstream release installs immediately without confirmation.
+    const install = vi
+      .spyOn(commands, 'installUpdate')
+      .mockImplementation(() => new Promise(() => undefined))
     await user.click(screen.getByRole('button', { name: 'Update' }))
-    expect(await screen.findByRole('heading', { name: 'Install 0.122.1?' })).toBeInTheDocument()
+    await waitFor(() =>
+      expect(install).toHaveBeenCalledWith('upstream', '0.122.1', expect.anything()),
+    )
   })
 
   it('opens commit diffs in-app and supports in-app download and local git sync for unpackaged builds', async () => {

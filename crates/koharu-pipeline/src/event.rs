@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use koharu_scene::PageId;
+use koharu_scene::{PageId, ProjectId};
 use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,7 @@ pub(crate) struct Events {
 }
 
 struct Record {
+    project: Option<ProjectId>,
     events: Vec<Event>,
     /// Whether the run ended, which a waiting history watches.
     ended: watch::Sender<bool>,
@@ -185,6 +186,7 @@ struct Record {
 impl Record {
     fn new() -> Self {
         Self {
+            project: None,
             events: Vec::new(),
             ended: watch::channel(false).0,
             span: None,
@@ -358,10 +360,36 @@ impl Events {
         let _ = self.sender.send(event);
     }
 
+    /// Records which project owns `run` before emitting its `Event::Queued`
+    /// so broadcast listeners always see the owning project immediately.
+    pub(crate) fn register_project(&self, run: RunId, project: ProjectId) {
+        let mut runs = self.runs.lock();
+        runs.entry(run).or_insert_with(Record::new).project = Some(project);
+    }
+
+    pub(crate) fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        self.runs.lock().get(&run)?.project
+    }
+
     /// What every run told so far, run by run.
     pub(crate) fn told(&self) -> Vec<Event> {
         let runs = self.runs.lock();
         let mut ids: Vec<RunId> = runs.keys().copied().collect();
+        ids.sort();
+        ids.into_iter()
+            .flat_map(|run| runs[&run].events.clone())
+            .collect()
+    }
+
+    /// What runs belonging to `project` started at or after `since` told so far.
+    pub(crate) fn told_for(&self, project: ProjectId, since: RunId) -> Vec<Event> {
+        let runs = self.runs.lock();
+        let mut ids: Vec<RunId> = runs
+            .iter()
+            .filter_map(|(&id, record)| {
+                (id >= since && record.project == Some(project)).then_some(id)
+            })
+            .collect();
         ids.sort();
         ids.into_iter()
             .flat_map(|run| runs[&run].events.clone())

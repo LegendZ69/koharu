@@ -32,16 +32,6 @@ import { send, thumbnailKey, useImportPages, usePage, useProject } from '@/lib/q
 import { deletePages, movePage } from '@/lib/scene'
 import { pipelineStages, useKoharuStore } from '@/lib/store'
 import { commands, type ImportSource, type PageSummary, type Stage } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import {
   ContextMenu,
@@ -99,11 +89,6 @@ export function PageRail() {
   // A page being dragged, and the place of the page it's over.
   const [dragged, setDragged] = useState<{ page: string; target: number | null } | null>(null)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
-  // The page(s) Delete asks about, kept while its dialog closes so the dialog still names them.
-  const [pagesToDelete, setPagesToDelete] = useState<{ pages: string[]; number: number } | null>(
-    null,
-  )
-  const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<PageStatusFilter>('all')
   const [sortBy, setSortBy] = useState<PageSortBy>('order')
@@ -247,367 +232,328 @@ export function PageRail() {
   }
 
   return (
-    <>
-      <aside className='flex h-full min-h-0 flex-col bg-[var(--surface-sidebar)]'>
-        <header className='flex h-10 shrink-0 items-center px-2.5'>
-          <div className='flex min-w-0 items-center gap-2'>
-            <h2 className='text-[11px] font-semibold'>{t('navigator.pages')}</h2>
-            <span className='rounded-full bg-primary/[0.07] px-1.5 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
-              {isFiltered ? `${visibleEntries.length} / ${pages.length}` : pages.length}
-            </span>
-          </div>
-          {/* One selected page behaves exactly like acting on the active
+    <aside className='flex h-full min-h-0 flex-col bg-[var(--surface-sidebar)]'>
+      <header className='flex h-10 shrink-0 items-center px-2.5'>
+        <div className='flex min-w-0 items-center gap-2'>
+          <h2 className='text-[11px] font-semibold'>{t('navigator.pages')}</h2>
+          <span className='rounded-full bg-primary/[0.07] px-1.5 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
+            {isFiltered ? `${visibleEntries.length} / ${pages.length}` : pages.length}
+          </span>
+        </div>
+        {/* One selected page behaves exactly like acting on the active
               page, so saying so would be noise. */}
-          {selected.length > 1 && (
-            <span
-              role='status'
-              aria-live='polite'
-              className='ml-auto text-[9px] text-muted-foreground tabular-nums'
-            >
-              {t('navigator.selected', { count: selected.length })}
-            </span>
-          )}
-          {pages.length > 0 && (
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='icon-xs'
-                    aria-label={t('navigator.selectMenu')}
-                    className={cn(
-                      'size-6 shrink-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                      selected.length <= 1 ? 'ml-auto' : 'ml-1',
-                    )}
-                  />
-                }
-              >
-                <MoreHorizontal className='size-3.5' />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align='end' className={pageMenu}>
-                <DropdownMenuItem
-                  className={pageMenuItem}
-                  onClick={() => selectPages(visibleEntries.map((entry) => entry.page.id))}
-                >
-                  {t('navigator.selectAll')}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className={pageMenuItem}
-                  disabled={untranslatedIds.length === 0}
-                  onClick={() => selectPages(untranslatedIds)}
-                >
-                  {t('navigator.selectUntranslated', { count: untranslatedIds.length })}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  className={pageMenuItem}
-                  disabled={failedIds.length === 0}
-                  onClick={() => selectPages(failedIds)}
-                >
-                  {t('navigator.selectFailed', { count: failedIds.length })}
-                </DropdownMenuItem>
-                {selected.length > 1 && active && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      className={pageMenuItem}
-                      onClick={() => selectPages([active])}
-                    >
-                      {t('navigator.clearSelection')}
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-        </header>
-
-        {pages.length > 0 && (
-          <div className='flex shrink-0 items-center gap-1 px-2 pb-1.5'>
-            <div className='relative flex min-w-0 flex-1 items-center'>
-              <Search
-                className='pointer-events-none absolute left-2 size-3 text-muted-foreground'
-                aria-hidden='true'
-              />
-              <input
-                type='text'
-                value={query}
-                onChange={(event) => {
-                  setQuery(event.target.value)
-                  anchor.current = null
-                }}
-                placeholder={t('navigator.filterPages')}
-                aria-label={t('navigator.filterPages')}
-                className='h-7 w-full rounded-lg border border-border/50 bg-[var(--surface-well)] pr-6 pl-6.5 text-[11px] text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none'
-              />
-              {query && (
-                <button
-                  type='button'
-                  aria-label={t('navigator.clearFilter')}
-                  onClick={() => {
-                    setQuery('')
-                    anchor.current = null
-                  }}
-                  className='absolute right-1.5 flex size-4 items-center justify-center rounded text-muted-foreground hover:text-foreground'
-                >
-                  <X className='size-3' />
-                </button>
-              )}
-            </div>
-            <Popover>
-              <PopoverTrigger
-                render={
-                  <Button
-                    type='button'
-                    variant='ghost'
-                    size='icon-xs'
-                    aria-label={t('navigator.filterAndSort')}
-                    className={cn(
-                      'size-7 shrink-0 rounded-lg border border-border/50 bg-[var(--surface-well)] text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                      hasFilterOrSort && 'border-primary/40 bg-primary/10 text-primary',
-                    )}
-                  />
-                }
-              >
-                <ListFilter className='size-3.5' />
-              </PopoverTrigger>
-              <PopoverContent
-                align='end'
-                sideOffset={4}
-                className='w-52 gap-0 overflow-hidden rounded-xl border border-border/60 bg-[var(--surface-floating)] p-2 shadow-[var(--shadow-panel)]'
-              >
-                <div className='space-y-2.5 text-[11px]'>
-                  <div>
-                    <div className='mb-1 flex items-center justify-between'>
-                      <span className='text-[10px] font-medium text-muted-foreground'>
-                        {t('navigator.filterByStatus')}
-                      </span>
-                      {hasFilterOrSort && (
-                        <button
-                          type='button'
-                          onClick={() => {
-                            setStatusFilter('all')
-                            setSortBy('order')
-                            anchor.current = null
-                          }}
-                          className='text-[10px] text-primary hover:underline'
-                        >
-                          {t('navigator.resetFilters')}
-                        </button>
-                      )}
-                    </div>
-                    <div className='grid grid-cols-2 gap-1'>
-                      {PAGE_FILTERS.map((filter) => {
-                        const activeFilter = statusFilter === filter
-                        return (
-                          <button
-                            key={filter}
-                            type='button'
-                            onClick={() => {
-                              setStatusFilter(filter)
-                              anchor.current = null
-                            }}
-                            className={cn(
-                              'flex items-center justify-between rounded-md px-2 py-1 text-left text-[10px] transition-colors',
-                              activeFilter
-                                ? 'bg-primary/15 font-medium text-primary'
-                                : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                            )}
-                          >
-                            <span className='truncate'>{t(`navigator.filter.${filter}`)}</span>
-                            {filter === 'failed' && failedIds.length > 0 && (
-                              <span className='ml-1 text-[9px] tabular-nums'>
-                                {failedIds.length}
-                              </span>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                  <div className='border-t border-border/50 pt-2'>
-                    <span className='mb-1 block text-[10px] font-medium text-muted-foreground'>
-                      {t('navigator.sortBy')}
-                    </span>
-                    <div className='space-y-0.5'>
-                      {PAGE_SORTS.map((sort) => (
-                        <button
-                          key={sort}
-                          type='button'
-                          onClick={() => {
-                            setSortBy(sort)
-                            anchor.current = null
-                          }}
-                          className={cn(
-                            'flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[10px] transition-colors',
-                            sortBy === sort
-                              ? 'bg-primary/15 font-medium text-primary'
-                              : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
-                          )}
-                        >
-                          <span>{t(`navigator.sort.${sort}`)}</span>
-                          {sortBy === sort && <Check className='size-3 shrink-0' />}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
-        )}
-
-        {pages.length === 0 ? (
-          <div className='flex min-h-0 flex-1 flex-col items-center justify-center px-4 text-center'>
-            <p className='text-[11px] font-medium'>{t('navigator.emptyTitle')}</p>
-            <p className='mt-1 text-[10px] leading-4 text-muted-foreground'>
-              {t('navigator.emptyDescription')}
-            </p>
-            <div className='mt-3'>
-              <PageImportMenu importing={importing} onImport={importPages} />
-            </div>
-          </div>
-        ) : visibleEntries.length === 0 ? (
-          <div className='flex min-h-0 flex-1 flex-col items-center justify-center px-4 text-center'>
-            <p className='text-[11px] font-medium text-muted-foreground'>
-              {t('navigator.noMatchingPages')}
-            </p>
-            <Button
-              type='button'
-              size='xs'
-              variant='outline'
-              className='mt-2 text-[10px]'
-              onClick={() => {
-                setQuery('')
-                setStatusFilter('all')
-                setSortBy('order')
-                anchor.current = null
-              }}
-            >
-              {t('navigator.resetFilters')}
-            </Button>
-          </div>
-        ) : (
-          <DndContext
-            sensors={sensors}
-            collisionDetection={pointerWithin}
-            onDragStart={({ active }) => {
-              if (!isCustomOrder) setDragged({ page: String(active.id), target: null })
-            }}
-            onDragOver={({ over }) =>
-              setDragged(
-                (current) =>
-                  current && {
-                    ...current,
-                    target: over ? pages.findIndex((page) => page.id === over.id) : null,
-                  },
-              )
-            }
-            onDragCancel={() => setDragged(null)}
-            onDragEnd={({ over }) =>
-              drop(over ? pages.findIndex((page) => page.id === over.id) : null)
-            }
+        {selected.length > 1 && (
+          <span
+            role='status'
+            aria-live='polite'
+            className='ml-auto text-[9px] text-muted-foreground tabular-nums'
           >
-            <ScrollArea
-              className='min-h-0 flex-1'
-              viewportClassName='px-1.5 py-1.5'
-              viewportRef={pageList}
-            >
-              <div
-                className='relative w-full touch-none'
-                style={{ height: pageVirtualizer.getTotalSize() }}
-              >
-                {pageVirtualizer.getVirtualItems().map((virtualRow) => {
-                  const entry = visibleEntries[virtualRow.index]
-                  if (!entry) return null
-                  const { page, originalIndex } = entry
-                  return (
-                    <div
-                      key={virtualRow.key}
-                      data-index={virtualRow.index}
-                      className='absolute top-0 left-0 w-full'
-                      style={{ transform: `translateY(${virtualRow.start}px)` }}
-                    >
-                      <PageItem
-                        page={page}
-                        index={originalIndex}
-                        revision={project?.revisions[page.id]}
-                        active={active === page.id}
-                        selected={selected.includes(page.id)}
-                        failed={failedSet.has(page.id)}
-                        reorderDisabled={isCustomOrder}
-                        dragged={dragged?.page === page.id}
-                        target={dragged !== null && dragged.target === originalIndex}
-                        onSelect={(additive, range) => select(virtualRow.index, additive, range)}
-                        actionCount={targetPagesFor(page.id).length}
-                        onRun={(stage) =>
-                          send(commands.runPipeline, { pages: targetPagesFor(page.id) }, [stage])
-                        }
-                        onDelete={() => {
-                          setPagesToDelete({
-                            pages: targetPagesFor(page.id),
-                            number: originalIndex + 1,
-                          })
-                          setConfirmingDelete(true)
-                        }}
-                      />
-                    </div>
-                  )
-                })}
-              </div>
-            </ScrollArea>
-          </DndContext>
+            {t('navigator.selected', { count: selected.length })}
+          </span>
         )}
-
-        <div className='mt-auto flex shrink-0 items-center gap-1.5 border-t border-border/40 px-1.5 py-1.5'>
-          <Tooltip>
-            <TooltipTrigger
+        {pages.length > 0 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger
               render={
                 <Button
                   type='button'
                   variant='ghost'
-                  size='icon'
-                  className='size-6 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
-                  aria-label={t('menu.settings')}
-                  onClick={() => setSettingsOpen(true)}
+                  size='icon-xs'
+                  aria-label={t('navigator.selectMenu')}
+                  className={cn(
+                    'size-6 shrink-0 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                    selected.length <= 1 ? 'ml-auto' : 'ml-1',
+                  )}
                 />
               }
             >
-              <Settings className='size-3.5' />
-            </TooltipTrigger>
-            <TooltipContent side='right'>{t('menu.settings')}</TooltipContent>
-          </Tooltip>
-          <HardwareStatus />
-          <ResourceMonitor />
-        </div>
-      </aside>
-      <AlertDialog open={confirmingDelete} onOpenChange={setConfirmingDelete}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('navigator.deleteTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {pagesToDelete && pagesToDelete.pages.length > 1
-                ? t('navigator.deleteManyDescription', { count: pagesToDelete.pages.length })
-                : t('navigator.deleteDescription', {
-                    page: t('navigator.pageNumber', { number: pagesToDelete?.number }),
-                  })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant='destructive'
-              onClick={() => {
-                setConfirmingDelete(false)
-                if (pagesToDelete !== null) deletion.mutate(pagesToDelete.pages)
+              <MoreHorizontal className='size-3.5' />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align='end' className={pageMenu}>
+              <DropdownMenuItem
+                className={pageMenuItem}
+                onClick={() => selectPages(visibleEntries.map((entry) => entry.page.id))}
+              >
+                {t('navigator.selectAll')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className={pageMenuItem}
+                disabled={untranslatedIds.length === 0}
+                onClick={() => selectPages(untranslatedIds)}
+              >
+                {t('navigator.selectUntranslated', { count: untranslatedIds.length })}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className={pageMenuItem}
+                disabled={failedIds.length === 0}
+                onClick={() => selectPages(failedIds)}
+              >
+                {t('navigator.selectFailed', { count: failedIds.length })}
+              </DropdownMenuItem>
+              {selected.length > 1 && active && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem className={pageMenuItem} onClick={() => selectPages([active])}>
+                    {t('navigator.clearSelection')}
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+      </header>
+
+      {pages.length > 0 && (
+        <div className='flex shrink-0 items-center gap-1 px-2 pb-1.5'>
+          <div className='relative flex min-w-0 flex-1 items-center'>
+            <Search
+              className='pointer-events-none absolute left-2 size-3 text-muted-foreground'
+              aria-hidden='true'
+            />
+            <input
+              type='text'
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value)
+                anchor.current = null
               }}
+              placeholder={t('navigator.filterPages')}
+              aria-label={t('navigator.filterPages')}
+              className='h-7 w-full rounded-lg border border-border/50 bg-[var(--surface-well)] pr-6 pl-6.5 text-[11px] text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none'
+            />
+            {query && (
+              <button
+                type='button'
+                aria-label={t('navigator.clearFilter')}
+                onClick={() => {
+                  setQuery('')
+                  anchor.current = null
+                }}
+                className='absolute right-1.5 flex size-4 items-center justify-center rounded text-muted-foreground hover:text-foreground'
+              >
+                <X className='size-3' />
+              </button>
+            )}
+          </div>
+          <Popover>
+            <PopoverTrigger
+              render={
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon-xs'
+                  aria-label={t('navigator.filterAndSort')}
+                  className={cn(
+                    'size-7 shrink-0 rounded-lg border border-border/50 bg-[var(--surface-well)] text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                    hasFilterOrSort && 'border-primary/40 bg-primary/10 text-primary',
+                  )}
+                />
+              }
             >
-              {t('navigator.delete')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
+              <ListFilter className='size-3.5' />
+            </PopoverTrigger>
+            <PopoverContent
+              align='end'
+              sideOffset={4}
+              className='w-52 gap-0 overflow-hidden rounded-xl border border-border/60 bg-[var(--surface-floating)] p-2 shadow-[var(--shadow-panel)]'
+            >
+              <div className='space-y-2.5 text-[11px]'>
+                <div>
+                  <div className='mb-1 flex items-center justify-between'>
+                    <span className='text-[10px] font-medium text-muted-foreground'>
+                      {t('navigator.filterByStatus')}
+                    </span>
+                    {hasFilterOrSort && (
+                      <button
+                        type='button'
+                        onClick={() => {
+                          setStatusFilter('all')
+                          setSortBy('order')
+                          anchor.current = null
+                        }}
+                        className='text-[10px] text-primary hover:underline'
+                      >
+                        {t('navigator.resetFilters')}
+                      </button>
+                    )}
+                  </div>
+                  <div className='grid grid-cols-2 gap-1'>
+                    {PAGE_FILTERS.map((filter) => {
+                      const activeFilter = statusFilter === filter
+                      return (
+                        <button
+                          key={filter}
+                          type='button'
+                          onClick={() => {
+                            setStatusFilter(filter)
+                            anchor.current = null
+                          }}
+                          className={cn(
+                            'flex items-center justify-between rounded-md px-2 py-1 text-left text-[10px] transition-colors',
+                            activeFilter
+                              ? 'bg-primary/15 font-medium text-primary'
+                              : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                          )}
+                        >
+                          <span className='truncate'>{t(`navigator.filter.${filter}`)}</span>
+                          {filter === 'failed' && failedIds.length > 0 && (
+                            <span className='ml-1 text-[9px] tabular-nums'>{failedIds.length}</span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+                <div className='border-t border-border/50 pt-2'>
+                  <span className='mb-1 block text-[10px] font-medium text-muted-foreground'>
+                    {t('navigator.sortBy')}
+                  </span>
+                  <div className='space-y-0.5'>
+                    {PAGE_SORTS.map((sort) => (
+                      <button
+                        key={sort}
+                        type='button'
+                        onClick={() => {
+                          setSortBy(sort)
+                          anchor.current = null
+                        }}
+                        className={cn(
+                          'flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[10px] transition-colors',
+                          sortBy === sort
+                            ? 'bg-primary/15 font-medium text-primary'
+                            : 'text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground',
+                        )}
+                      >
+                        <span>{t(`navigator.sort.${sort}`)}</span>
+                        {sortBy === sort && <Check className='size-3 shrink-0' />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+      )}
+
+      {pages.length === 0 ? (
+        <div className='flex min-h-0 flex-1 flex-col items-center justify-center px-4 text-center'>
+          <p className='text-[11px] font-medium'>{t('navigator.emptyTitle')}</p>
+          <p className='mt-1 text-[10px] leading-4 text-muted-foreground'>
+            {t('navigator.emptyDescription')}
+          </p>
+          <div className='mt-3'>
+            <PageImportMenu importing={importing} onImport={importPages} />
+          </div>
+        </div>
+      ) : visibleEntries.length === 0 ? (
+        <div className='flex min-h-0 flex-1 flex-col items-center justify-center px-4 text-center'>
+          <p className='text-[11px] font-medium text-muted-foreground'>
+            {t('navigator.noMatchingPages')}
+          </p>
+          <Button
+            type='button'
+            size='xs'
+            variant='outline'
+            className='mt-2 text-[10px]'
+            onClick={() => {
+              setQuery('')
+              setStatusFilter('all')
+              setSortBy('order')
+              anchor.current = null
+            }}
+          >
+            {t('navigator.resetFilters')}
+          </Button>
+        </div>
+      ) : (
+        <DndContext
+          sensors={sensors}
+          collisionDetection={pointerWithin}
+          onDragStart={({ active }) => {
+            if (!isCustomOrder) setDragged({ page: String(active.id), target: null })
+          }}
+          onDragOver={({ over }) =>
+            setDragged(
+              (current) =>
+                current && {
+                  ...current,
+                  target: over ? pages.findIndex((page) => page.id === over.id) : null,
+                },
+            )
+          }
+          onDragCancel={() => setDragged(null)}
+          onDragEnd={({ over }) =>
+            drop(over ? pages.findIndex((page) => page.id === over.id) : null)
+          }
+        >
+          <ScrollArea
+            className='min-h-0 flex-1'
+            viewportClassName='px-1.5 py-1.5'
+            viewportRef={pageList}
+          >
+            <div
+              className='relative w-full touch-none'
+              style={{ height: pageVirtualizer.getTotalSize() }}
+            >
+              {pageVirtualizer.getVirtualItems().map((virtualRow) => {
+                const entry = visibleEntries[virtualRow.index]
+                if (!entry) return null
+                const { page, originalIndex } = entry
+                return (
+                  <div
+                    key={virtualRow.key}
+                    data-index={virtualRow.index}
+                    className='absolute top-0 left-0 w-full'
+                    style={{ transform: `translateY(${virtualRow.start}px)` }}
+                  >
+                    <PageItem
+                      page={page}
+                      index={originalIndex}
+                      revision={project?.revisions[page.id]}
+                      active={active === page.id}
+                      selected={selected.includes(page.id)}
+                      failed={failedSet.has(page.id)}
+                      reorderDisabled={isCustomOrder}
+                      dragged={dragged?.page === page.id}
+                      target={dragged !== null && dragged.target === originalIndex}
+                      onSelect={(additive, range) => select(virtualRow.index, additive, range)}
+                      actionCount={targetPagesFor(page.id).length}
+                      onRun={(stage) =>
+                        send(commands.runPipeline, { pages: targetPagesFor(page.id) }, [stage])
+                      }
+                      onDelete={() => deletion.mutate(targetPagesFor(page.id))}
+                    />
+                  </div>
+                )
+              })}
+            </div>
+          </ScrollArea>
+        </DndContext>
+      )}
+
+      <div className='mt-auto flex shrink-0 items-center gap-1.5 border-t border-border/40 px-1.5 py-1.5'>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type='button'
+                variant='ghost'
+                size='icon'
+                className='size-6 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                aria-label={t('menu.settings')}
+                onClick={() => setSettingsOpen(true)}
+              />
+            }
+          >
+            <Settings className='size-3.5' />
+          </TooltipTrigger>
+          <TooltipContent side='right'>{t('menu.settings')}</TooltipContent>
+        </Tooltip>
+        <HardwareStatus />
+        <ResourceMonitor />
+      </div>
+    </aside>
   )
 }
 

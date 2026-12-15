@@ -217,10 +217,7 @@ fn opaque(image: RgbaImage) -> DynamicImage {
 }
 
 /// Picks where the open project's pages go, and writes them there: `pages`
-/// alone, or every page when it's `None`, in the project's order. A picked
-/// folder already holding files of the kind the export writes is answered,
-/// with nothing written, as Lightroom's export asks before replacing one;
-/// given back as `destination`, the export writes into it.
+/// alone, or every page when it's `None`, in the project's order.
 #[tauri::command]
 #[specta::specta]
 pub async fn export(
@@ -228,8 +225,7 @@ pub async fn export(
     window: Window<CefRuntime>,
     pages: Option<Vec<PageId>>,
     format: ExportFormat,
-    destination: Option<PathBuf>,
-) -> Result<Option<PathBuf>> {
+) -> Result<()> {
     let label = window.label().to_owned();
     let name = app
         .workspace(&label)
@@ -239,10 +235,7 @@ pub async fn export(
         .map(|project| project.name.clone())
         .context("no project is open")?;
     let dialog = rfd::AsyncFileDialog::new().set_parent(&window);
-    // Given back once the user agreed to export into it.
-    let agreed = destination.is_some();
     let picked = match format.extension() {
-        _ if agreed => None,
         None => dialog.pick_folder().await,
         Some(e) => {
             // Both cases on Linux, as import's Pages filter.
@@ -257,27 +250,9 @@ pub async fn export(
                 .await
         }
     };
-    let Some(destination) = destination.or(picked.map(|picked| picked.path().to_owned())) else {
-        return Ok(None);
+    let Some(destination) = picked.map(|picked| picked.path().to_owned()) else {
+        return Ok(());
     };
-    // A folder already holding files of the kind the export writes is asked
-    // about first.
-    let kind = match &format {
-        ExportFormat::Images(format) => Some(format.extension()),
-        ExportFormat::Psd(_) => Some("psd"),
-        ExportFormat::Cbz(_) | ExportFormat::Pdf => None,
-    };
-    if let Some(kind) = kind
-        && !agreed
-        && fs_err::read_dir(&destination)?.flatten().any(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|its| its.eq_ignore_ascii_case(kind))
-        })
-    {
-        return Ok(Some(destination));
-    }
     // What's being typed is exported too.
     app.screen(&label).finish_typing(Arc::clone(&app)).await;
     let app = Arc::clone(&app);
@@ -292,7 +267,7 @@ pub async fn export(
         )
     })
     .await??;
-    Ok(None)
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]

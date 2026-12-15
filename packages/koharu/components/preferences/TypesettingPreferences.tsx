@@ -10,16 +10,6 @@ import { scriptNames } from '@/lib/i18n'
 import { useFonts } from '@/lib/queries'
 import { SCRIPTS, type Faces } from '@/lib/styles'
 import type { RendererConfig } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 
 /** A letter or two of each script, which its menu shows before its name, as Font Book's languages. */
 const SAMPLES: Partial<Record<string, string>> = {
@@ -54,14 +44,13 @@ export function TypesettingPreferences({
   const { t, i18n } = useTranslation()
   const fonts = useFonts()
   const [script, setScript] = useState(SCRIPTS[0])
-  const [restoring, setRestoring] = useState(false)
   const names = scriptNames(i18n.language)
   const faces: Faces = value.styles ?? {}
   return (
     <PreferencePage
       title={t('settings.typesetting.title')}
       description={t('settings.typesetting.description')}
-      onReset={() => setRestoring(true)}
+      onReset={() => onChange({ ...value, styles: undefined })}
       resetLabel={t('settings.typesetting.restore')}
     >
       <PreferenceSection
@@ -107,28 +96,6 @@ export function TypesettingPreferences({
           }}
         />
       </PreferenceSection>
-      <AlertDialog open={restoring} onOpenChange={setRestoring}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('settings.typesetting.restoreTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('settings.typesetting.restoreDescription')}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                setRestoring(false)
-                // With no styles, the section saves Koharu's own, which the save answers with.
-                onChange({ ...value, styles: undefined })
-              }}
-            >
-              {t('settings.typesetting.restore')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
       {fonts.isError && (
         <p role='status' className='-mt-6 text-[10px] leading-4 text-destructive'>
           {t('settings.typesetting.loadError')}

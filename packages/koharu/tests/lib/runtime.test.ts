@@ -119,6 +119,30 @@ describe('Tauri runtime', () => {
     view.unmount()
   })
 
+  it('clears prior project pipeline jobs when switching to another project', async () => {
+    let open: string | null = 'Draft'
+    desktop(() => open)
+    const view = render(createElement(Providers, null, createElement(ProjectProbe)))
+    expect(await screen.findByText('Draft')).toBeInTheDocument()
+
+    act(() => {
+      tell('pipeline', { kind: 'queued', run: 3, steps: 2 })
+      tell('pipeline', { kind: 'started', run: 3, page: 'p1', stage: 'detect' })
+    })
+    expect(useKoharuStore.getState().jobs['3']).toMatchObject({ state: 'running' })
+
+    // Re-announcing the same project (e.g. after lagged changes) keeps its jobs.
+    act(() => tell('project', 'Draft'))
+    expect(useKoharuStore.getState().jobs['3']).toMatchObject({ state: 'running' })
+
+    // Switching to another project clears the previous project's jobs.
+    open = 'Completed'
+    act(() => tell('project', 'Completed'))
+    expect(await screen.findByText('Completed')).toBeInTheDocument()
+    expect(useKoharuStore.getState().jobs).toEqual({})
+    view.unmount()
+  })
+
   it("drops a page's first Story read that started before a change named the page", async () => {
     desktop(() => 'Book')
     const page = (width: number): Page => ({

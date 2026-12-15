@@ -28,6 +28,7 @@ vi.mock('@tauri-apps/api/window', () => {
   const window = {
     close: vi.fn(async () => undefined),
     isMaximized: vi.fn(async () => false),
+    listen: vi.fn(async () => () => undefined),
     minimize: vi.fn(async () => undefined),
     onDragDropEvent: vi.fn(async () => () => undefined),
     onResized: vi.fn(async () => () => undefined),

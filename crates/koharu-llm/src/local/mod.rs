@@ -15,7 +15,7 @@ mod wire;
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -273,10 +273,22 @@ pub(crate) async fn load(loading: Loading, size: Size) -> Result<DynModel<Comple
             projector,
             device,
         };
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(format!("llm {}", spec.id))
             .spawn(move || engine::serve(files, size, ready, queue))?;
-        let loaded = loaded.recv().context("the model's thread stopped")??;
+        let loaded = match loaded.recv().context("the model's thread stopped") {
+            Ok(Ok(loaded)) => loaded,
+            Ok(Err(error)) => {
+                drop(jobs);
+                let _ = thread.join();
+                return Err(error);
+            }
+            Err(error) => {
+                drop(jobs);
+                let _ = thread.join();
+                return Err(error);
+            }
+        };
         // An answer, reasoning included, may take the quarter of the context
         // a conversation's `Context` keeps free for it.
         defaults
@@ -298,7 +310,7 @@ pub(crate) async fn load(loading: Loading, size: Size) -> Result<DynModel<Comple
         };
         // A reply says nothing while its prompt decodes or it writes a call,
         // which can take longer than rig waits for a stream's next part.
-        Ok(Model::new(wire, Queue(jobs))
+        Ok(Model::new(wire, Queue::new(jobs, thread))
             .with_idle_timeout(None)
             .erase())
     })
@@ -306,15 +318,53 @@ pub(crate) async fn load(loading: Loading, size: Size) -> Result<DynModel<Comple
 }
 
 /// The transport: the queue of the thread that owns the model, and the reply's
-/// markup read as it comes back. The thread ends when the last handle is
-/// dropped.
+/// markup read as it comes back. The thread ends and is joined when the last
+/// handle is dropped so llama.cpp/Metal teardown never races process exit.
 #[derive(Clone)]
-pub(crate) struct Queue(mpsc::Sender<Job>);
+pub(crate) struct Queue(Arc<QueueInner>);
+
+struct QueueInner {
+    jobs: Mutex<Option<mpsc::Sender<Job>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Queue {
+    fn new(jobs: mpsc::Sender<Job>, thread: std::thread::JoinHandle<()>) -> Self {
+        Self(Arc::new(QueueInner {
+            jobs: Mutex::new(Some(jobs)),
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+}
+
+impl Drop for QueueInner {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.take();
+        }
+        if let Ok(mut thread) = self.thread.lock()
+            && let Some(handle) = thread.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
 
 impl Transport<Gguf> for Queue {
     fn send(&self, prompt: Prompt, _exchange: Exchange) -> Opening<Part> {
-        let jobs = self.0.clone();
+        let jobs = self
+            .0
+            .jobs
+            .lock()
+            .ok()
+            .and_then(|sender| sender.as_ref().cloned());
         Opening::new(async move {
+            let Some(jobs) = jobs else {
+                return Err(ProviderError::Provider(
+                    "the local model stopped".to_owned(),
+                ));
+            };
             let (frames, replies) = tokio::sync::mpsc::unbounded_channel();
             jobs.send(Job {
                 prompt: prompt.text,

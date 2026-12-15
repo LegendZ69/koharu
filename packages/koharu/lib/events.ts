@@ -131,8 +131,8 @@ function receiveProject(name: string | null): void {
   if (previous?.name !== name) {
     store.selectLayers([])
     useConversation.setState(useConversation.getInitialState())
-    // A chapter loads only into the project that's open.
-    useKoharuStore.setState({ loading: null })
+    // A chapter load and pipeline runs belong only to the open project.
+    useKoharuStore.setState({ loading: null, jobs: {} })
     queryClient.removeQueries({ queryKey: thumbnailKey })
     queryClient.removeQueries({ queryKey: readerImageKey })
   }

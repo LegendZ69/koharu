@@ -20,7 +20,7 @@ use koharu_pipeline::{
     Area, Event as PipelineEvent, Pipeline, PipelineConfig, Request, RunId, Stage, Target,
 };
 use koharu_renderer::{Gpu, Renderer};
-use koharu_scene::{Change, EXTENSION, Edit, PageId, Session};
+use koharu_scene::{Change, EXTENSION, Edit, PageId, ProjectId, Session};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _};
@@ -70,9 +70,6 @@ pub struct App {
     focused: Mutex<String>,
     /// Counter for secondary window labels (`workspace-1`, `workspace-2`, ...).
     next_window: AtomicU64,
-    /// Which window started each pipeline run, so pipeline events stay scoped
-    /// to the window that owns that run.
-    run_owners: Mutex<HashMap<RunId, String>>,
     /// Held while it opens what the system asked, one request at a time.
     opening: Mutex<()>,
     /// Set once the app starts, before anything is told.
@@ -101,8 +98,12 @@ type Shown = (Arc<Mutex<Session>>, Option<PageId>, Option<FacingPage>);
 
 /// The open project in a window, and what runs on it, which go when it closes.
 pub struct Project {
+    pub id: ProjectId,
     pub name: String,
     pub session: Arc<Mutex<Session>>,
+    /// First `RunId` that can belong to this open session; older runs (even on
+    /// the same project from before it was closed) are never routed here.
+    since_run: RunId,
     /// The page the canvas shows; `None` when the project has none.
     pub page: Option<PageId>,
     /// The page facing it, while the reader shows a two-page spread.
@@ -137,7 +138,6 @@ impl App {
             workspaces: Mutex::new(workspaces),
             focused: Mutex::new(screen::MAIN.to_owned()),
             next_window: AtomicU64::new(1),
-            run_owners: Mutex::new(HashMap::new()),
             opening: Mutex::new(()),
             handle: OnceLock::new(),
             graphics: OnceLock::new(),
@@ -199,6 +199,17 @@ impl App {
     /// Lets the clipboard go as Koharu quits.
     pub fn let_go_of_clipboard(&self) {
         self.clipboard.lock().take();
+    }
+
+    /// Releases native resources and stops/joins ML worker threads before
+    /// process exit tears down C++ static allocators (libtorch MPS / llama.cpp).
+    pub fn shutdown(&self) {
+        self.let_go_of_clipboard();
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        for ws in workspaces {
+            drop(ws.project.lock().take());
+        }
+        self.pipeline.shutdown();
     }
 
     /// Captures a screenshot of the currently focused window for Sentry.
@@ -266,10 +277,9 @@ impl App {
                             }
                             _ => {}
                         }
-                        let owner = app.run_owners.lock().get(&event_run(&event)).cloned();
-                        match owner {
-                            Some(label) => app.emit_to(&label, events::PIPELINE, event),
-                            None => app.emit(events::PIPELINE, event),
+                        let run = event_run(&event);
+                        if let Some(label) = app.find_run_window(run) {
+                            app.emit_to(&label, events::PIPELINE, event);
                         }
                     }
                     Err(RecvError::Lagged(_)) => {}
@@ -347,7 +357,6 @@ impl App {
     pub fn window_closed(&self, label: &str) {
         self.close(label);
         self.workspaces.lock().remove(label);
-        self.run_owners.lock().retain(|_, owner| owner != label);
         self.sync_mcp();
     }
 
@@ -363,6 +372,20 @@ impl App {
         if let Some(handle) = self.handle.get() {
             event.tell_window(handle, label, payload);
         }
+    }
+
+    /// Window label currently holding the open project session that owns `run`,
+    /// or `None` if that project or window has since closed.
+    fn find_run_window(&self, run: RunId) -> Option<String> {
+        let project_id = self.pipeline.run_project(run)?;
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces.into_iter().find_map(|ws| {
+            ws.project
+                .lock()
+                .as_ref()
+                .is_some_and(|project| project.id == project_id && run >= project.since_run)
+                .then_some(ws.label.clone())
+        })
     }
 
     /// Window label that currently has managed project `name` open, if any.
@@ -569,6 +592,8 @@ impl App {
     pub fn open(self: &Arc<Self>, label: &str, name: String, session: Session) -> Result<()> {
         self.close(label);
         let ws = self.workspace(label);
+        let project_id = session.id();
+        let since_run = self.pipeline.next_run_id();
         let page = session.project().pages().next().map(|page| page.id);
         let relay = self.relay(label.to_owned(), session.subscribe());
         let session = Arc::new(Mutex::new(session));
@@ -579,8 +604,10 @@ impl App {
         {
             let mut project = ws.project.lock();
             *project = Some(Project {
+                id: project_id,
                 name: name.clone(),
                 session,
+                since_run,
                 page,
                 facing: None,
                 conversation: None,
@@ -608,7 +635,7 @@ impl App {
         let project = ws.project.lock().take();
         ws.screen.set_canvas(None);
         if let Some(project) = project {
-            let project_id = project.session.lock().id();
+            let project_id = project.id;
             self.pipeline.stop_project(project_id);
             self.pipeline.close(project_id);
             self.emit_to(label, events::PROJECT, None);
@@ -645,19 +672,14 @@ impl App {
         config: Option<PipelineConfig>,
     ) -> Result<RunId> {
         let session = self.session(label)?;
-        // Hold `run_owners` across `pipeline.run` so `Event::Queued` is always
-        // routed to `label` before the broadcast relay inspects the map.
-        let mut owners = self.run_owners.lock();
-        let id = self.pipeline.run(
+        Ok(self.pipeline.run(
             session,
             Request {
                 target,
                 stages,
                 config,
             },
-        )?;
-        owners.insert(id, label.to_owned());
-        Ok(id)
+        )?)
     }
 
     /// Stops all runs of window `label`'s open project (or all runs if none is open).
@@ -667,26 +689,26 @@ impl App {
             .project
             .lock()
             .as_ref()
-            .map(|project| project.session.lock().id());
+            .map(|project| project.id);
         match project_id {
             Some(id) => self.pipeline.stop_project(id),
             None => self.pipeline.stop(),
         }
     }
 
-    /// Pipeline events belonging to runs owned by window `label` (plus any
-    /// external/MCP runs with no window owner).
+    /// Pipeline events belonging to the project currently open in window `label`
+    /// since it was opened there.
     pub fn pipeline_events_for(&self, label: &str) -> Vec<PipelineEvent> {
-        let owners = self.run_owners.lock();
-        self.pipeline
-            .told()
-            .into_iter()
-            .filter(|event| {
-                owners
-                    .get(&event_run(event))
-                    .is_none_or(|owner| owner == label)
-            })
-            .collect()
+        let open = self.workspaces.lock().get(label).cloned().and_then(|ws| {
+            ws.project
+                .lock()
+                .as_ref()
+                .map(|project| (project.id, project.since_run))
+        });
+        match open {
+            Some((project_id, since_run)) => self.pipeline.told_for(project_id, since_run),
+            None => Vec::new(),
+        }
     }
 
     /// Runs `edit` on window `label`'s open project as one undo step.

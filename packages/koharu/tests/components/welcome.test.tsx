@@ -105,7 +105,7 @@ describe('StartView', () => {
     expect(await screen.findByText('Opened Blue Archive')).toBeInTheDocument()
   })
 
-  it('confirms before deleting a managed project', async () => {
+  it('deletes a managed project immediately without confirmation', async () => {
     vi.spyOn(commands, 'listProjects')
       .mockResolvedValueOnce([makeSummary({ name: 'Blue Archive' })])
       .mockResolvedValueOnce([])
@@ -116,12 +116,7 @@ describe('StartView', () => {
     await waitFor(() => expect(deleteButton).toBeEnabled())
     fireEvent.click(deleteButton)
 
-    expect(screen.getByRole('alertdialog')).toHaveTextContent(
-      'This permanently deletes “Blue Archive” and all of its pages.',
-    )
-    expect(remove).not.toHaveBeenCalled()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete project' }))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     await waitFor(() => expect(remove).toHaveBeenCalledWith('Blue Archive'))
   })
 

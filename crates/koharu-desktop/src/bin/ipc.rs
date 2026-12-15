@@ -28,7 +28,8 @@ fn main() -> Result<()> {
         .framework_runtime(move |mut exporter| {
             let mut out = String::from(indoc! {r#"
                 import { Channel, invoke, type InvokeOptions } from '@tauri-apps/api/core'
-                import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+                import { type UnlistenFn } from '@tauri-apps/api/event'
+                import { getCurrentWindow } from '@tauri-apps/api/window'
 
                 export { Channel }
 
@@ -139,7 +140,7 @@ fn listeners(
         let payload = exporter.reference(dt)?;
         let _ = writeln!(
             entries,
-            r#"{}: (handler: (payload: {payload}) => void): Promise<UnlistenFn> => listen<{payload}>("{name}", (event) => handler(event.payload)),"#,
+            r#"{}: (handler: (payload: {payload}) => void): Promise<UnlistenFn> => getCurrentWindow().listen<{payload}>("{name}", (event) => handler(event.payload)),"#,
             name.to_lower_camel_case(),
         );
     }

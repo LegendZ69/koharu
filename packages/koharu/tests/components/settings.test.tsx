@@ -112,7 +112,7 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     expect(screen.getByText('Reasoning')).toBeInTheDocument()
   })
 
-  it('resets a modified canvas setting individually and resets all settings with confirmation', async () => {
+  it('resets a modified canvas setting individually and resets all settings without confirmation', async () => {
     const user = userEvent.setup()
     const defaults = makeDefaults()
     const customized: Preferences = {
@@ -140,11 +140,9 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     expect(useKoharuStore.getState().canvasColor).toBe(DEFAULT_CANVAS_SETTINGS.canvasColor)
     expect(useKoharuStore.getState().editFitWidth).toBe(true)
 
-    // Sidebar Reset all settings confirms and resets both store & backend preferences
+    // Sidebar Reset all settings resets both store & backend preferences immediately
     await user.click(screen.getByRole('button', { name: 'Reset all settings' }))
-    const dialog = await screen.findByRole('alertdialog')
-    expect(dialog).toHaveTextContent('Saved API keys and account sign-ins are kept.')
-    await user.click(screen.getAllByRole('button', { name: 'Reset all settings' }).at(-1)!)
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
 
     await waitFor(() => expect(savePreferences).toHaveBeenCalledWith(defaults))
     expect(useKoharuStore.getState().editFitWidth).toBe(DEFAULT_CANVAS_SETTINGS.editFitWidth)

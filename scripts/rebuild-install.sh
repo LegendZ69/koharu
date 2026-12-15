@@ -131,6 +131,7 @@ if is_dirty; then
 fi
 
 echo "==> Building ${APP_NAME}"
+echo "    Bundle ID:     ${BUNDLE_ID}"
 echo "    Version:       ${VERSION}"
 echo "    Commit:        ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"
 if [[ -n "$UPSTREAM_BASE" ]]; then
@@ -146,11 +147,22 @@ fi
 echo "==> Regenerating IPC bindings..."
 cargo run -p koharu-desktop --bin ipc
 
-echo "==> Building macOS .app bundle..."
-rm -rf "$REPO_ROOT/packages/koharu/.next"
-cargo tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
+BUILT_APP="$REPO_ROOT/target/release/bundle/macos/${APP_NAME}.app"
+TAURI_BUILD_CONFIG="$(
+  bun -e '
+    const [productName, identifier] = process.argv.slice(1);
+    console.log(JSON.stringify({
+      productName,
+      identifier,
+      bundle: { createUpdaterArtifacts: false },
+    }));
+  ' "$APP_NAME" "$BUNDLE_ID"
+)"
 
-BUILT_APP="$REPO_ROOT/target/release/bundle/macos/Koharu.app"
+echo "==> Building macOS .app bundle..."
+rm -rf "$REPO_ROOT/packages/koharu/.next" "$BUILT_APP"
+cargo tauri build --bundles app --config "$TAURI_BUILD_CONFIG"
+
 if [[ ! -d "$BUILT_APP" ]]; then
   echo "Error: expected built app bundle at $BUILT_APP" >&2
   exit 1
@@ -188,6 +200,8 @@ ditto "$STAGED_APP" "$DEST_APP"
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
 
 INSTALLED_VERSION="$(defaults read "${DEST_APP}/Contents/Info" CFBundleShortVersionString)"
+INSTALLED_BUNDLE_ID="$(defaults read "${DEST_APP}/Contents/Info" CFBundleIdentifier)"
 echo "==> Installed ${DEST_APP}"
+echo "    CFBundleIdentifier:         ${INSTALLED_BUNDLE_ID}"
 echo "    CFBundleShortVersionString: ${INSTALLED_VERSION}"
 echo "    Commit:                     ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"

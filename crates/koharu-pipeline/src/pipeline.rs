@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::{
     Error, Event, LoadedModel, PipelineConfig, Request, ResourceSample, Result, RunId, Stage,
     event::{Events, ResourceSampler, now_ms},
+    gpu::Gpu,
     scheduler::{Command, Plan, Run, Scheduler},
 };
 
@@ -26,6 +27,7 @@ struct Shared {
     config: Arc<RwLock<PipelineConfig>>,
     events: Events,
     commands: mpsc::UnboundedSender<Command>,
+    gpu: Gpu,
     loaded: Arc<RwLock<Vec<LoadedModel>>>,
     next: AtomicU64,
 }
@@ -45,11 +47,13 @@ impl Pipeline {
         let config = Arc::new(RwLock::new(config));
         let events = Events::new(sampler);
         let loaded = Arc::new(RwLock::new(Vec::new()));
-        let commands = Scheduler::spawn(Arc::clone(&config), events.clone(), Arc::clone(&loaded));
+        let (commands, gpu) =
+            Scheduler::spawn(Arc::clone(&config), events.clone(), Arc::clone(&loaded));
         Self(Arc::new(Shared {
             config,
             events,
             commands,
+            gpu,
             loaded,
             next: AtomicU64::new(0),
         }))
@@ -83,7 +87,10 @@ impl Pipeline {
         let project = session.lock().project();
         let plan = Plan::new(&project, &request.target, &request.stages)?;
         let id = RunId(self.0.next.fetch_add(1, Ordering::Relaxed));
-        // Told before the scheduler can tell anything of the run.
+        let project_id = project.id();
+        // Register project ownership before emitting `Event::Queued` so
+        // listeners can route every event of the run to the right window.
+        self.0.events.register_project(id, project_id);
         let pages = plan.page_ids();
         let stages: Vec<Stage> = request.stages.iter().copied().collect();
         self.0.events.send(Event::Queued {
@@ -93,7 +100,7 @@ impl Pipeline {
             stages,
             started_at_ms: now_ms(),
         });
-        let run = Run::new(id, session, project.id(), config, plan, &request.stages);
+        let run = Run::new(id, session, project_id, config, plan, &request.stages);
         self.send(Command::Run(run));
         Ok(id)
     }
@@ -114,6 +121,31 @@ impl Pipeline {
     #[must_use]
     pub fn told(&self) -> Vec<Event> {
         self.0.events.told()
+    }
+
+    /// What runs on `project` started at or after `since` told so far.
+    #[must_use]
+    pub fn told_for(&self, project: ProjectId, since: RunId) -> Vec<Event> {
+        self.0.events.told_for(project, since)
+    }
+
+    /// The `RunId` that will be assigned to the next queued run.
+    #[must_use]
+    pub fn next_run_id(&self) -> RunId {
+        RunId(self.0.next.load(Ordering::Relaxed))
+    }
+
+    /// The project that owns `run`, if known.
+    #[must_use]
+    pub fn run_project(&self, run: RunId) -> Option<ProjectId> {
+        self.0.events.project_of(run)
+    }
+
+    /// Stops every run and synchronously unloads and joins the GPU thread so
+    /// native ML allocators (MPS/CUDA/llama.cpp) tear down before process exit.
+    pub fn shutdown(&self) {
+        self.stop();
+        self.0.gpu.shutdown();
     }
 
     /// Stops every run, running and queued. What they finished stays, and
@@ -253,5 +285,53 @@ mod tests {
                 ..
             }) if *run == run_b
         ));
+    }
+
+    #[tokio::test]
+    async fn told_for_isolates_runs_by_project_and_open_session() {
+        let (_dir_a, session_a) = project().expect("project a");
+        let (_dir_b, session_b) = project().expect("project b");
+        let id_a = session_a.lock().id();
+        let id_b = session_b.lock().id();
+        let pipeline = Pipeline::new(PipelineConfig::default());
+        let req = || Request {
+            target: Target::Project,
+            stages: BTreeSet::from([Stage::Detect]),
+            config: None,
+        };
+
+        let first_a = pipeline.run(Arc::clone(&session_a), req()).expect("run a1");
+        let _ = pipeline.history(first_a, Duration::from_secs(5)).await;
+        assert_eq!(pipeline.run_project(first_a), Some(id_a));
+
+        // Opening project B after project A's run must see none of A's events.
+        let b_since = pipeline.next_run_id();
+        assert!(pipeline.told_for(id_b, b_since).is_empty());
+
+        // Reopening project A later must not resurface runs from before it reopened.
+        let a_reopened = pipeline.next_run_id();
+        assert!(pipeline.told_for(id_a, a_reopened).is_empty());
+
+        let run_b = pipeline.run(session_b, req()).expect("run b");
+        let _ = pipeline.history(run_b, Duration::from_secs(5)).await;
+        assert_eq!(pipeline.run_project(run_b), Some(id_b));
+        let events_b = pipeline.told_for(id_b, b_since);
+        assert!(!events_b.is_empty());
+        assert!(events_b.iter().all(|event| match event {
+            Event::Queued { run, .. }
+            | Event::BatchStarted { run, .. }
+            | Event::BatchFinished { run, .. }
+            | Event::Started { run, .. }
+            | Event::Finished { run, .. }
+            | Event::Failed { run, .. }
+            | Event::Ended { run, .. } => *run == run_b,
+        }));
+        assert!(matches!(
+            events_b.last(),
+            Some(Event::Ended { run, .. }) if *run == run_b
+        ));
+        assert!(pipeline.told_for(id_a, a_reopened).is_empty());
+
+        pipeline.shutdown();
     }
 }

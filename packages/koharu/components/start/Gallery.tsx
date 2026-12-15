@@ -16,17 +16,6 @@ import {
   type SeriesLink,
   type Site,
 } from '@koharu/ipc/protocol'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogMedia,
-  AlertDialogTitle,
-} from '@koharu/ui/components/alert-dialog'
 import { Button } from '@koharu/ui/components/button'
 import { Input } from '@koharu/ui/components/input'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
@@ -75,7 +64,6 @@ export function Gallery() {
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Shown | null>(null)
   const [opened, setOpened] = useState<Opened | null>(null)
-  const [removing, setRemoving] = useState<SeriesLink | null>(null)
   const setReading = useKoharuStore((state) => state.setReading)
   const sites = useQuery({ queryKey: sitesKey, queryFn: () => commands.listSites() }).data ?? []
   const shelf = useGallery((state) => state.shelf)
@@ -187,7 +175,7 @@ export function Gallery() {
                       series={kept}
                       busy={busy}
                       onOpen={() => open(kept.url)}
-                      onRemove={() => setRemoving(kept)}
+                      onRemove={() => forget(kept.url)}
                     />
                   ))}
                 </Row>
@@ -205,32 +193,6 @@ export function Gallery() {
           )}
         </ScrollArea>
       )}
-
-      <AlertDialog open={removing !== null} onOpenChange={(open) => !open && setRemoving(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogMedia className='bg-destructive/10 text-destructive'>
-              <X className='size-5' />
-            </AlertDialogMedia>
-            <AlertDialogTitle>{t('gallery.removeTitle')}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('gallery.removeDescription', { title: removing?.title })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant='destructive'
-              onClick={() => {
-                if (removing) forget(removing.url)
-                setRemoving(null)
-              }}
-            >
-              {t('gallery.removeAction')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </div>
   )
 }

@@ -44,10 +44,34 @@ pub(crate) enum Turn {
     Stage(Priority),
 }
 
-/// The way to the GPU thread. It ends, unloading the models, once every
-/// handle drops and its queue is empty.
+/// The way to the GPU thread. It ends, unloading the models and joining its
+/// thread, once `shutdown` is called or every handle drops.
 #[derive(Clone)]
-pub(crate) struct Gpu(mpsc::Sender<(Turn, Work)>);
+pub(crate) struct Gpu(Arc<GpuInner>);
+
+struct GpuInner {
+    sender: Mutex<Option<mpsc::Sender<(Turn, Work)>>>,
+    shutdown: CancellationToken,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl GpuInner {
+    fn stop_and_join(&self) {
+        self.shutdown.cancel();
+        self.sender.lock().take();
+        if let Some(handle) = self.thread.lock().take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for GpuInner {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
 
 impl Gpu {
     pub(crate) fn spawn(runtime: Handle, mirror: Arc<RwLock<Vec<LoadedModel>>>) -> Self {
@@ -62,12 +86,13 @@ impl Gpu {
             let _guard = guard;
             std::future::pending::<()>().await;
         });
-        std::thread::Builder::new()
+        let worker_shutdown = shutdown.clone();
+        let thread = std::thread::Builder::new()
             .name("koharu-pipeline-gpu".to_owned())
             .spawn(move || {
                 let mut models = Models {
                     runtime,
-                    shutdown,
+                    shutdown: worker_shutdown,
                     loading,
                     loaded: HashMap::new(),
                     device: None,
@@ -78,6 +103,9 @@ impl Gpu {
                 const CACHE_FLUSH_INTERVAL: u32 = 16;
                 let mut calls_since_flush: u32 = 0;
                 loop {
+                    if models.shutdown.is_cancelled() {
+                        break;
+                    }
                     // Waits only when nothing is queued; release libtorch's
                     // allocator cache during idle gaps so unified memory stays
                     // lean between translation batches.
@@ -89,7 +117,7 @@ impl Gpu {
                             }
                             match receiver.recv() {
                                 Ok(call) => Some(call),
-                                Err(_) => return,
+                                Err(_) => break,
                             }
                         }
                         false => None,
@@ -97,6 +125,9 @@ impl Gpu {
                     for (turn, work) in first.into_iter().chain(receiver.try_iter()) {
                         queue.push(Call { turn, sent, work });
                         sent += 1;
+                    }
+                    if models.shutdown.is_cancelled() {
+                        break;
                     }
                     if let Some(call) = queue.pop() {
                         let is_stage = matches!(call.turn, Turn::Stage(_));
@@ -110,15 +141,36 @@ impl Gpu {
                         }
                     }
                 }
+                // Drop every loaded model and flush libtorch's caching allocator
+                // before the thread exits so MPS/CUDA tensors are never freed
+                // concurrently with C++ static destructors at process exit.
+                if !models.loaded.is_empty() {
+                    models.loaded.clear();
+                    models.empty_cache();
+                    models.sync_mirror();
+                } else if calls_since_flush > 0 {
+                    models.empty_cache();
+                }
             })
             .expect("the OS starts a thread");
-        Self(sender)
+        Self(Arc::new(GpuInner {
+            sender: Mutex::new(Some(sender)),
+            shutdown,
+            thread: Mutex::new(Some(thread)),
+        }))
     }
 
     /// Queues `work` at `turn`.
     pub(crate) fn run(&self, turn: Turn, work: impl FnOnce(&mut Models) + Send + 'static) {
-        // The thread ends only once every handle has dropped.
-        let _ = self.0.send((turn, Box::new(work)));
+        if let Some(sender) = self.0.sender.lock().as_ref() {
+            let _ = sender.send((turn, Box::new(work)));
+        }
+    }
+
+    /// Stops any in-flight model load, drops all resident models, and waits for
+    /// the GPU thread to exit cleanly.
+    pub(crate) fn shutdown(&self) {
+        self.0.stop_and_join();
     }
 
     /// Gives back to the device what libtorch's caching allocator keeps of

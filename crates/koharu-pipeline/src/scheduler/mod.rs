@@ -123,21 +123,22 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    /// Starts the scheduler and the GPU thread. They end when every sender
-    /// the pipeline holds drops.
+    /// Starts the scheduler and the GPU thread. They end when `shutdown` is
+    /// called or every sender the pipeline holds drops.
     pub(crate) fn spawn(
         config: Arc<RwLock<PipelineConfig>>,
         events: Events,
         loaded: Arc<RwLock<Vec<LoadedModel>>>,
-    ) -> mpsc::UnboundedSender<Command> {
+    ) -> (mpsc::UnboundedSender<Command>, Gpu) {
         let (sender, commands) = mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let gpu = Gpu::spawn(Handle::current(), loaded);
         let scheduler = Self {
             commands,
             progress_tx,
             progress_rx,
             events,
-            gpu: Gpu::spawn(Handle::current(), loaded),
+            gpu: gpu.clone(),
             config,
             runs: Vec::new(),
             ahead: Arc::new(Semaphore::new(AHEAD)),
@@ -147,7 +148,7 @@ impl Scheduler {
             idle: None,
         };
         tokio::spawn(scheduler.run());
-        sender
+        (sender, gpu)
     }
 
     async fn run(mut self) {

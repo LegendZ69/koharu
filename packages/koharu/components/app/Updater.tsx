@@ -5,7 +5,6 @@ import { Channel } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { relaunch } from '@tauri-apps/plugin-process'
 import {
-  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -72,7 +71,6 @@ type DialogState =
   | { kind: 'checkError'; message: string }
   | { kind: 'latest'; version: string; overview: UpdateOverview | null }
   | { kind: 'available'; release: ReleaseEntry; overview: UpdateOverview }
-  | { kind: 'confirm'; release: ReleaseEntry; overview: UpdateOverview | null }
   | {
       kind: 'downloading'
       release: ReleaseEntry
@@ -427,14 +425,6 @@ function startSyncLocalRepo(repo: RepoKind): void {
     })
 }
 
-function requestInstall(release: ReleaseEntry, overview: UpdateOverview | null): void {
-  if (release.repo === 'fork' && release.isUpdateCandidate) {
-    startInstall(release)
-  } else {
-    setDialog({ kind: 'confirm', release, overview })
-  }
-}
-
 export function Updater() {
   const { t, i18n } = useTranslation()
   const dialog = useUpdater((state) => state.dialog)
@@ -477,8 +467,6 @@ export function Updater() {
                   dialog.kind === 'downloaded' ||
                   dialog.kind === 'localSynced' ? (
                   <CircleCheck className='size-5' />
-                ) : dialog.kind === 'confirm' ? (
-                  <AlertTriangle className='size-5' />
                 ) : dialog.kind === 'error' || dialog.kind === 'checkError' ? (
                   <RefreshCw className='size-5' />
                 ) : (
@@ -491,17 +479,13 @@ export function Updater() {
                     ? t('updater.checking.title')
                     : dialog.kind === 'checkError'
                       ? t('updater.checkError.title')
-                      : dialog.kind === 'confirm'
-                        ? t('updater.confirm.title', {
-                            version: releaseVersionLabel(dialog.release),
-                          })
-                        : dialog.kind === 'downloaded'
-                          ? t('updater.downloaded.title')
-                          : dialog.kind === 'localSyncing'
-                            ? t('updater.localSync.syncingTitle')
-                            : dialog.kind === 'localSynced'
-                              ? t('updater.localSync.doneTitle')
-                              : t(`updater.${dialog.kind}.title`)}
+                      : dialog.kind === 'downloaded'
+                        ? t('updater.downloaded.title')
+                        : dialog.kind === 'localSyncing'
+                          ? t('updater.localSync.syncingTitle')
+                          : dialog.kind === 'localSynced'
+                            ? t('updater.localSync.doneTitle')
+                            : t(`updater.${dialog.kind}.title`)}
                 </AlertDialogTitle>
                 <AlertDialogDescription className='text-xs'>
                   {dialog.kind === 'latest' || dialog.kind === 'available' ? (
@@ -538,12 +522,6 @@ export function Updater() {
                     t('updater.checking.description')
                   ) : dialog.kind === 'checkError' ? (
                     t('updater.checkError.description')
-                  ) : dialog.kind === 'confirm' ? (
-                    t('updater.confirm.description', {
-                      name: dialog.release.name,
-                      repo:
-                        dialog.release.repo === 'fork' ? 'LegendZ69/koharu' : 'koharu-rs/koharu',
-                    })
                   ) : (
                     t('updater.error.description')
                   )}
@@ -622,22 +600,6 @@ export function Updater() {
               </div>
             )}
 
-            {dialog.kind === 'confirm' && (
-              <div className='space-y-2 rounded-lg border border-border/70 bg-muted/40 p-3 text-xs leading-5 text-muted-foreground'>
-                {dialog.release.repo === 'upstream' && (
-                  <p>{t('updater.confirm.upstreamWarning')}</p>
-                )}
-                {!dialog.release.isUpdateCandidate && (
-                  <p>
-                    {t('updater.confirm.downgrade', {
-                      version: releaseVersionLabel(dialog.release),
-                      current: dialog.overview?.build.version ?? '',
-                    })}
-                  </p>
-                )}
-              </div>
-            )}
-
             {dialog.kind === 'downloading' && (
               <Progress
                 value={
@@ -667,7 +629,7 @@ export function Updater() {
               dialog.kind !== 'checking' &&
               dialog.kind !== 'localSyncing' && (
                 <AlertDialogFooter className='m-0 shrink-0 flex-wrap items-center justify-between gap-2 border-0 bg-transparent p-0'>
-                  {dialog.kind !== 'confirm' && dialog.kind !== 'error' && (
+                  {dialog.kind !== 'error' && (
                     <div className='mr-auto flex items-center gap-1'>
                       <Button
                         type='button'
@@ -701,17 +663,11 @@ export function Updater() {
                     </div>
                   )}
                   <AlertDialogCancel>
-                    {dialog.kind === 'available'
-                      ? t('updater.later')
-                      : dialog.kind === 'confirm'
-                        ? t('common.cancel')
-                        : t('updater.close')}
+                    {dialog.kind === 'available' ? t('updater.later') : t('updater.close')}
                   </AlertDialogCancel>
                   {dialog.kind === 'available' &&
                     (dialog.overview.build.canInstallInApp && dialog.release.installMethod ? (
-                      <AlertDialogAction
-                        onClick={() => requestInstall(dialog.release, dialog.overview)}
-                      >
+                      <AlertDialogAction onClick={() => startInstall(dialog.release)}>
                         {t('updater.update')}
                       </AlertDialogAction>
                     ) : dialog.release.asset ? (
@@ -727,11 +683,6 @@ export function Updater() {
                         {t('updater.fullChangelog')}
                       </AlertDialogAction>
                     ))}
-                  {dialog.kind === 'confirm' && (
-                    <AlertDialogAction onClick={() => startInstall(dialog.release)}>
-                      {t('updater.confirm.action')}
-                    </AlertDialogAction>
-                  )}
                   {dialog.kind === 'error' && (
                     <AlertDialogAction
                       onClick={() =>
@@ -1184,7 +1135,7 @@ function VersionHistoryDialog({ overview }: { overview: UpdateOverview | null })
                               }
                               onInstall={() => {
                                 useUpdater.setState({ historyOpen: false })
-                                requestInstall(release, overview)
+                                startInstall(release)
                               }}
                               onDownloadInApp={() => {
                                 useUpdater.setState({ historyOpen: false })
