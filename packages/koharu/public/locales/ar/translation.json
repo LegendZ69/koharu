@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "تحديثات متوفرة",
       "description": "يتوفر {{count}} إيداع جديد",
+      "description_one": "يتوفر {{count}} إيداع جديد",
+      "description_other": "يتوفر {{count}} إيداع جديد",
       "localAheadDescription": "النسخة المحلية ({{local}}) أحدث من هذا الإصدار ({{current}}). أعد البناء للتطبيق.",
       "localMismatch": "يتم تشغيل البناء {{built}} بينما النسخة المحلية عند {{local}}."
     },

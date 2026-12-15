@@ -234,9 +234,7 @@ export function PageRail() {
       const kept = store.selectedPages.filter((selectedPage) => !ids.includes(selectedPage))
       if (kept.length !== store.selectedPages.length) {
         const shown = queryClient.getQueryData<ProjectView | null>(projectKey)?.page ?? null
-        store.selectPages(
-          kept.length > 0 ? kept : shown && !ids.includes(shown) ? [shown] : [],
-        )
+        store.selectPages(kept.length > 0 ? kept : shown && !ids.includes(shown) ? [shown] : [])
       }
       if (anchor.current !== null && ids.includes(anchor.current)) anchor.current = null
       if (active && ids.includes(active)) store.selectLayers([])

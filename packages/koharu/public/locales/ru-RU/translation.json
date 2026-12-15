@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "Доступны обновления",
       "description": "Доступно новых коммитов: {{count}}",
+      "description_one": "Доступен {{count}} новый коммит",
+      "description_other": "Доступно новых коммитов: {{count}}",
       "localAheadDescription": "Локальный репозиторий ({{local}}) опережает текущую сборку ({{current}}). Пересоберите приложение, чтобы применить изменения.",
       "localMismatch": "Запущена сборка {{built}}, а локальный репозиторий на {{local}}."
     },

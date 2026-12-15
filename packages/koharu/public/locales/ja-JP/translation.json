@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "利用可能な更新があります",
       "description": "{{count}} 件の新しいコミットがあります",
+      "description_one": "{{count}} 件の新しいコミットがあります",
+      "description_other": "{{count}} 件の新しいコミットがあります",
       "localAheadDescription": "ローカルチェックアウト（{{local}}）が現在のビルド（{{current}}）より進んでいます。反映するには再ビルドしてください。",
       "localMismatch": "実行中のビルドは {{built}} ですが、ローカルチェックアウトは {{local}} です。"
     },

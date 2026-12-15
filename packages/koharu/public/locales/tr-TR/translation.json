@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "Güncellemeler mevcut",
       "description": "{{count}} yeni commit mevcut",
+      "description_one": "{{count}} yeni commit mevcut",
+      "description_other": "{{count}} yeni commit mevcut",
       "localAheadDescription": "Yerel depo ({{local}}) bu derlemeden ({{current}}) ileride. Uygulamak için yeniden derleyin.",
       "localMismatch": "Çalışan derleme {{built}}, yerel depo ise {{local}}."
     },

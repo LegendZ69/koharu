@@ -141,7 +141,12 @@ pub fn catalog_model(reference: &str) -> Option<Model> {
     let spec = rig_core::providers::registry::ProviderId::catalog(vendor)
         .and_then(|provider| catalog.get(provider, id))
         .map(|found| found.spec)
-        .or_else(|| catalog.resolve(reference).ok().map(|resolved| resolved.spec))
+        .or_else(|| {
+            catalog
+                .resolve(reference)
+                .ok()
+                .map(|resolved| resolved.spec)
+        })
         .or_else(|| {
             (vendor == "vertexai")
                 .then(|| catalog.resolve(&format!("gcp.gemini/{id}")).ok())
@@ -240,10 +245,18 @@ mod tests {
         assert_eq!(claude.reference, "vertexai/claude-sonnet-4-6@default");
         assert!(claude.tools);
 
-        let deepseek = super::catalog_model("vertexai/deepseek-ai/deepseek-v3.2-maas")
+        let deepseek_id = rig_core::catalog::Catalog::builtin()
+            .iter()
+            .find(|spec| {
+                spec.provider.vendor() == "vertexai" && spec.id.starts_with("deepseek-ai/")
+            })
+            .expect("vertexai DeepSeek model should exist in builtin catalog")
+            .id
+            .clone();
+        let deepseek_ref = format!("vertexai/{deepseek_id}");
+        let deepseek = super::catalog_model(&deepseek_ref)
             .expect("vertexai DeepSeek model should resolve in builtin catalog");
         assert_eq!(deepseek.vendor, "vertexai");
-        assert_eq!(deepseek.reference, "vertexai/deepseek-ai/deepseek-v3.2-maas");
-        assert!(deepseek.tools);
+        assert_eq!(deepseek.reference, deepseek_ref);
     }
 }

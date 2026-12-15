@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "有可用更新",
       "description": "有 {{count}} 個新提交可用",
+      "description_one": "有 {{count}} 個新提交可用",
+      "description_other": "有 {{count}} 個新提交可用",
       "localAheadDescription": "本機儲存庫（{{local}}）領先於目前建置（{{current}}）。請重新建置以套用更新。",
       "localMismatch": "目前執行建置為 {{built}}，而本機儲存庫位於 {{local}}。"
     },

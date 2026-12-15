@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "Có bản cập nhật mới",
       "description": "Có {{count}} commit mới khả dụng",
+      "description_one": "Có {{count}} commit mới khả dụng",
+      "description_other": "Có {{count}} commit mới khả dụng",
       "localAheadDescription": "Kho cục bộ ({{local}}) mới hơn bản dựng hiện tại ({{current}}). Hãy biên dịch lại để áp dụng.",
       "localMismatch": "Đang chạy bản dựng {{built}}, trong khi kho cục bộ ở {{local}}."
     },

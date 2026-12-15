@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "업데이트 가능",
       "description": "새 커밋 {{count}}개가 있습니다",
+      "description_one": "새 커밋 {{count}}개가 있습니다",
+      "description_other": "새 커밋 {{count}}개가 있습니다",
       "localAheadDescription": "로컬 체크아웃({{local}})이 현재 빌드({{current}})보다 앞서 있습니다. 적용하려면 다시 빌드하세요.",
       "localMismatch": "실행 중인 빌드는 {{built}}이며 로컬 체크아웃은 {{local}}입니다."
     },

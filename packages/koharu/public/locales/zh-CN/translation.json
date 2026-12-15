@@ -1043,6 +1043,8 @@
     "commitsAvailable": {
       "title": "有可用更新",
       "description": "有 {{count}} 个新提交可用",
+      "description_one": "有 {{count}} 个新提交可用",
+      "description_other": "有 {{count}} 个新提交可用",
       "localAheadDescription": "本地仓库（{{local}}）领先于当前构建（{{current}}）。请重新构建以应用更新。",
       "localMismatch": "当前运行构建为 {{built}}，而本地仓库位于 {{local}}。"
     },
