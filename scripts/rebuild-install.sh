@@ -148,7 +148,7 @@ cargo run -p koharu-desktop --bin ipc
 
 echo "==> Building macOS .app bundle..."
 rm -rf "$REPO_ROOT/packages/koharu/.next"
-cargo tauri build --bundles app
+cargo tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
 BUILT_APP="$REPO_ROOT/target/release/bundle/macos/Koharu.app"
 if [[ ! -d "$BUILT_APP" ]]; then
