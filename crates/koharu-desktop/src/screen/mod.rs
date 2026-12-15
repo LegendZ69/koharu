@@ -527,6 +527,9 @@ struct Main {
     /// The browser CEF first paints for, which input reaches through its
     /// host.
     browser: Option<Browser>,
+    /// The identifier of the browser `copy_frames` closes, which can still
+    /// paint until CEF has closed it.
+    closing: Option<i32>,
     input: Input,
     /// CEF's cursor, put back when the pointer leaves the canvas; `None`
     /// hides it.
@@ -912,11 +915,15 @@ fn set_cursor(window: &dyn Window, cursor: Option<CursorIcon>) {
     }
 }
 
-/// Keeps the browser the render handler is first called with.
+/// Keeps the browser the render handler is first called with, but not one
+/// that's closing, which would take the input meant for the next.
 fn remember(label: &str, browser: Option<&mut Browser>) {
     if let Some(browser) = browser {
+        let identifier = browser.identifier();
         with(label, |main| {
-            main.browser.get_or_insert_with(|| browser.clone());
+            if main.closing != Some(identifier) {
+                main.browser.get_or_insert_with(|| browser.clone());
+            }
         });
     }
 }
@@ -1039,6 +1046,7 @@ pub fn open(
                 caret: None,
                 blink: None,
                 browser: None,
+                closing: None,
                 input: Input::default(),
                 web_cursor: Some(CursorIcon::Default),
                 compositor: None,
@@ -1156,7 +1164,7 @@ fn copy_frames(label: &str) {
     let handle = with(label, |main| {
         main.shared.take()?;
         main.painted = Painted::default();
-        main.browser = None;
+        main.closing = main.browser.take().map(|browser| browser.identifier());
         Some(main.handle.clone())
     })
     .flatten();
