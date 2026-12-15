@@ -4,6 +4,8 @@
 //! OpenAI-compatible Model-as-a-Service (DeepSeek, Llama, Qwen, GLM, Kimi,
 //! Gemma, GPT-OSS, Grok) models from rig's `vertexai` catalog.
 
+use std::collections::HashMap;
+
 use anyhow::{Context as _, Result, bail};
 use http::header::CONTENT_TYPE;
 use rig_core::{
@@ -34,10 +36,14 @@ use rig_core::{
     wire::{Descriptor, Encoded, Framing, Mode, Wire, WireFrame},
 };
 use serde_json::{Map, Value};
+use tokio::sync::Mutex;
 
 use super::{
     Endpoint, Http,
-    google_auth::{Bearer, GoogleCredential, OAuthIdentity, load_credential},
+    google_auth::{
+        Bearer, GoogleCredential, OAuthIdentity, gcloud_default_project, list_accessible_projects,
+        load_credential,
+    },
     spec, untimed,
 };
 
@@ -392,12 +398,66 @@ pub(super) fn express_gemini_models(vendor: ProviderId) -> Vec<ModelSpec> {
     listed
 }
 
+static RESOLVED_PROJECTS: Mutex<Option<HashMap<[u8; 32], String>>> = Mutex::const_new(None);
+
+fn oauth_identity(credential: &GoogleCredential) -> Option<OAuthIdentity> {
+    match credential {
+        GoogleCredential::ApiKey(_) => None,
+        GoogleCredential::ServiceAccount(sa) => Some(OAuthIdentity::ServiceAccount(sa.clone())),
+        GoogleCredential::AuthorizedUser(user) => Some(OAuthIdentity::AuthorizedUser(user.clone())),
+    }
+}
+
+async fn resolve_project(identity: &OAuthIdentity, endpoint: Option<&Endpoint>) -> Option<String> {
+    if let Ok(project) = project_of(endpoint, identity) {
+        return Some(project);
+    }
+    let fingerprint = identity.fingerprint();
+    if let Some(cached) = RESOLVED_PROJECTS
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|map| map.get(&fingerprint).cloned())
+    {
+        return Some(cached);
+    }
+    let discovered = match gcloud_default_project().await {
+        Some(project) => Some(project),
+        None => list_accessible_projects(identity).await.into_iter().next(),
+    }?;
+    RESOLVED_PROJECTS
+        .lock()
+        .await
+        .get_or_insert_with(HashMap::new)
+        .insert(fingerprint, discovered.clone());
+    Some(discovered)
+}
+
+async fn endpoint_with_project(
+    credential: &GoogleCredential,
+    endpoint: Option<&Endpoint>,
+) -> Option<Endpoint> {
+    let Some(identity) = oauth_identity(credential) else {
+        return endpoint.cloned();
+    };
+    if project_of(endpoint, &identity).is_ok() {
+        return endpoint.cloned();
+    }
+    let Some(project) = resolve_project(&identity, endpoint).await else {
+        return endpoint.cloned();
+    };
+    let mut resolved = endpoint.cloned().unwrap_or_default();
+    resolved.project = Some(project);
+    Some(resolved)
+}
+
 /// Connects to Vertex AI model `id` using the configured credential and endpoint.
 pub(super) async fn connect(id: &str, endpoint: Option<&Endpoint>) -> Result<DynModel<Completion>> {
     let credential = load_credential(PROVIDER_NAME)
         .await?
         .context("Vertex AI has no API key, service account, or Google sign-in configured")?;
-    connect_with(id, credential, endpoint)
+    let resolved = endpoint_with_project(&credential, endpoint).await;
+    connect_with(id, credential, resolved.as_ref())
 }
 
 fn connect_with(
@@ -501,7 +561,8 @@ pub(super) async fn models(endpoint: Option<&Endpoint>) -> Result<Vec<ModelSpec>
     let Some(credential) = load_credential(PROVIDER_NAME).await? else {
         return Ok(Vec::new());
     };
-    models_for(&credential, endpoint)
+    let resolved = endpoint_with_project(&credential, endpoint).await;
+    models_for(&credential, resolved.as_ref())
 }
 
 fn models_for(

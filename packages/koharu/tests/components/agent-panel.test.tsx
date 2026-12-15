@@ -275,6 +275,79 @@ describe('AgentPanel quick-connect', () => {
     )
     await waitFor(() => expect(signIn).toHaveBeenCalledWith('vertexai', expect.anything()))
   })
+
+  it('lets users start directly from already-configured providers in QuickConnectCard', async () => {
+    const user = userEvent.setup()
+    const savePreferences = vi
+      .spyOn(commands, 'savePreferences')
+      .mockImplementation(async (next) => next)
+    const models = [
+      makeModel({
+        reference: 'gcp.gemini/gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        vendor: 'gcp.gemini',
+        images: true,
+        tools: true,
+      }),
+      makeModel({
+        reference: 'vertexai/claude-sonnet-4-6@default',
+        name: 'Claude Sonnet 4.6',
+        vendor: 'vertexai',
+        images: true,
+        tools: true,
+      }),
+    ]
+    queryClient.setQueryData(preferencesKey, defaultPreferences())
+    queryClient.setQueryData(modelsKey, models)
+    queryClient.setQueryData(
+      vendorsKey,
+      defaultVendors().map((v) =>
+        v.name === 'gcp.gemini' || v.name === 'vertexai' ? { ...v, connected: true } : v,
+      ),
+    )
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <AgentPanel />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Use Gemini 3 Flash' }))
+    await waitFor(() =>
+      expect(savePreferences).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent: expect.objectContaining({ model: 'gcp.gemini/gemini-3-flash' }),
+        }),
+      ),
+    )
+  })
+
+  it('does not treat a cancelled Google sign-in as connected and shows Sign out when configured', async () => {
+    const user = userEvent.setup()
+    const deferred = Promise.withResolvers<null>()
+    vi.spyOn(commands, 'signIn').mockReturnValue(deferred.promise)
+    const stopSignIn = vi.spyOn(commands, 'stopSignIn').mockResolvedValue(null)
+    vi.spyOn(commands, 'listVendors').mockResolvedValue(defaultVendors())
+    vi.spyOn(commands, 'listModels').mockResolvedValue([])
+    const savePreferences = vi
+      .spyOn(commands, 'savePreferences')
+      .mockImplementation(async (next) => next)
+
+    renderPanel()
+
+    await user.click(screen.getByRole('button', { name: /Google Gemini/i }))
+    await user.click(screen.getByRole('button', { name: /Sign in to Google Gemini/i }))
+    await user.click(await screen.findByRole('button', { name: 'Cancel' }))
+
+    await waitFor(() => expect(stopSignIn).toHaveBeenCalled())
+    deferred.resolve(null)
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Sign in to Google Gemini/i })).toBeInTheDocument(),
+    )
+    expect(savePreferences).not.toHaveBeenCalled()
+  })
 })
 
 describe('Gemini provider settings and model search', () => {

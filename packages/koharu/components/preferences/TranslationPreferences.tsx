@@ -1,6 +1,6 @@
 'use client'
 
-import { ChevronDown, ChevronRight, ListChecks, LoaderCircle, RotateCcw } from 'lucide-react'
+import { ChevronDown, ChevronRight, ListChecks, LoaderCircle } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -134,8 +134,12 @@ export function TranslationPreferences({
 
   const numberFormatter = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language])
 
-  const defaultModelRef = defaultTranslator?.model ?? ''
-  const defaultReasoning = defaultTranslator?.reasoning ?? null
+  const defaultModelRef =
+    defaultTranslator && 'model' in defaultTranslator
+      ? (defaultTranslator.model ?? '')
+      : 'koharu/index-translate-9b'
+  const defaultGen: GenerationSettings = defaultTranslator?.generation ?? {}
+  const defaultReasoning = defaultTranslator?.reasoning || null
   const defaultSafety: SafetyFilter = defaultTranslator?.safety_filter ?? 'default'
   const defaultVision = defaultTranslator?.vision ?? false
   const defaultBatching: Batching = defaultTranslator?.batching ?? { mode: 'single' }
@@ -143,28 +147,46 @@ export function TranslationPreferences({
   const defaultInstructions = defaultTranslator?.instructions ?? ''
   const defaultAgentInstructions = defaultAgent?.instructions ?? ''
 
+  const currentReasoning = value.reasoning || null
   const samplingModified =
-    generation.temperature != null ||
-    generation.top_k != null ||
-    generation.top_p != null ||
-    generation.max_tokens != null ||
-    generation.min_p != null ||
-    generation.repeat_penalty != null ||
-    generation.frequency_penalty != null ||
-    generation.presence_penalty != null
-  const batchingModified = JSON.stringify(batching) !== JSON.stringify(defaultBatching)
+    (generation.temperature ?? null) !== (defaultGen.temperature ?? null) ||
+    (generation.top_k ?? null) !== (defaultGen.top_k ?? null) ||
+    (generation.top_p ?? null) !== (defaultGen.top_p ?? null) ||
+    (generation.max_tokens ?? null) !== (defaultGen.max_tokens ?? null) ||
+    (generation.min_p ?? null) !== (defaultGen.min_p ?? null) ||
+    (generation.repeat_penalty ?? null) !== (defaultGen.repeat_penalty ?? null) ||
+    (generation.frequency_penalty ?? null) !== (defaultGen.frequency_penalty ?? null) ||
+    (generation.presence_penalty ?? null) !== (defaultGen.presence_penalty ?? null)
+  const batchingModified =
+    batching.mode !== defaultBatching.mode ||
+    (batching.mode === 'custom' &&
+      defaultBatching.mode === 'custom' &&
+      batching.pages !== defaultBatching.pages)
+  const systemPromptModified = Boolean(
+    value.system_prompt?.trim() &&
+    value.system_prompt.trim() !== (defaults?.translate_system ?? '').trim(),
+  )
+  const batchSystemPromptModified = Boolean(
+    value.batch_system_prompt?.trim() &&
+    value.batch_system_prompt.trim() !== (defaults?.translate_batch_system ?? '').trim(),
+  )
+  const agentSystemPromptModified = Boolean(
+    agent.system_prompt?.trim() &&
+    agent.system_prompt.trim() !== (defaults?.agent_system ?? '').trim(),
+  )
+  const modelModified = modelRef !== defaultModelRef
   const translationModified =
-    modelRef !== defaultModelRef ||
+    modelModified ||
     samplingModified ||
-    (value.reasoning ?? null) !== defaultReasoning ||
+    currentReasoning !== defaultReasoning ||
     safety !== defaultSafety ||
     (value.vision ?? false) !== defaultVision ||
     batchingModified ||
     (value.target ?? 'en') !== defaultTarget ||
     (value.instructions ?? '') !== defaultInstructions ||
-    Boolean(value.system_prompt?.trim()) ||
-    Boolean(value.batch_system_prompt?.trim()) ||
-    Boolean(agent.system_prompt?.trim()) ||
+    systemPromptModified ||
+    batchSystemPromptModified ||
+    agentSystemPromptModified ||
     (agent.instructions ?? '') !== defaultAgentInstructions
 
   return (
@@ -182,9 +204,9 @@ export function TranslationPreferences({
           title={t('settings.translation.translationModel')}
           description={t('settings.translation.translationModelDescription')}
           onReset={
-            modelRef !== defaultModelRef
+            modelModified
               ? () => {
-                  onChange({ ...value, model: defaultTranslator?.model ?? undefined })
+                  onChange({ ...value, model: defaultModelRef || undefined })
                   setCheckedModel(null)
                 }
               : undefined
@@ -370,7 +392,7 @@ export function TranslationPreferences({
           }
           align='start'
           onReset={
-            (value.reasoning ?? null) !== defaultReasoning
+            currentReasoning !== defaultReasoning
               ? () => onChange({ ...value, reasoning: defaultReasoning })
               : undefined
           }
@@ -518,16 +540,12 @@ export function TranslationPreferences({
           description={t('settings.translation.systemPromptDescription')}
           align='start'
           onReset={
-            value.system_prompt?.trim()
-              ? () => onChange({ ...value, system_prompt: null })
-              : undefined
+            systemPromptModified ? () => onChange({ ...value, system_prompt: null }) : undefined
           }
         >
           <PromptEditor
             label={t('settings.translation.systemPrompt')}
             value={value.system_prompt ?? defaults?.translate_system ?? ''}
-            isCustomized={Boolean(value.system_prompt?.trim())}
-            onReset={() => onChange({ ...value, system_prompt: null })}
             onChange={(next) =>
               onChange({
                 ...value,
@@ -543,7 +561,7 @@ export function TranslationPreferences({
           description={t('settings.translation.batchSystemPromptDescription')}
           align='start'
           onReset={
-            value.batch_system_prompt?.trim()
+            batchSystemPromptModified
               ? () => onChange({ ...value, batch_system_prompt: null })
               : undefined
           }
@@ -551,8 +569,6 @@ export function TranslationPreferences({
           <PromptEditor
             label={t('settings.translation.batchSystemPrompt')}
             value={value.batch_system_prompt ?? defaults?.translate_batch_system ?? ''}
-            isCustomized={Boolean(value.batch_system_prompt?.trim())}
-            onReset={() => onChange({ ...value, batch_system_prompt: null })}
             onChange={(next) =>
               onChange({
                 ...value,
@@ -568,7 +584,7 @@ export function TranslationPreferences({
           description={t('settings.translation.agentSystemPromptDescription')}
           align='start'
           onReset={
-            agent.system_prompt?.trim()
+            agentSystemPromptModified
               ? () => onAgentChange({ ...agent, system_prompt: null })
               : undefined
           }
@@ -576,8 +592,6 @@ export function TranslationPreferences({
           <PromptEditor
             label={t('settings.translation.agentSystemPrompt')}
             value={agent.system_prompt ?? defaults?.agent_system ?? ''}
-            isCustomized={Boolean(agent.system_prompt?.trim())}
-            onReset={() => onAgentChange({ ...agent, system_prompt: null })}
             onChange={(next) =>
               onAgentChange({
                 ...agent,
@@ -617,18 +631,13 @@ function PromptEditor({
   label,
   value,
   placeholder,
-  isCustomized = false,
-  onReset,
   onChange,
 }: {
   label: string
   value: string
   placeholder?: string
-  isCustomized?: boolean
-  onReset?: () => void
   onChange: (value: string) => void
 }) {
-  const { t } = useTranslation()
   const [draft, setDraft] = useState(value)
 
   useEffect(() => {
@@ -636,31 +645,15 @@ function PromptEditor({
   }, [value])
 
   return (
-    <div className='space-y-1.5'>
-      <Textarea
-        aria-label={label}
-        value={draft}
-        placeholder={placeholder}
-        className='min-h-24 resize-y text-[11px] leading-5'
-        onChange={(event) => {
-          setDraft(event.currentTarget.value)
-          onChange(event.currentTarget.value)
-        }}
-      />
-      {isCustomized && onReset && (
-        <div className='flex justify-end'>
-          <Button
-            type='button'
-            variant='ghost'
-            size='xs'
-            className='h-5 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground'
-            onClick={onReset}
-          >
-            <RotateCcw className='size-2.5' />
-            {t('settings.translation.resetPrompt')}
-          </Button>
-        </div>
-      )}
-    </div>
+    <Textarea
+      aria-label={label}
+      value={draft}
+      placeholder={placeholder}
+      className='min-h-24 resize-y text-[11px] leading-5'
+      onChange={(event) => {
+        setDraft(event.currentTarget.value)
+        onChange(event.currentTarget.value)
+      }}
+    />
   )
 }

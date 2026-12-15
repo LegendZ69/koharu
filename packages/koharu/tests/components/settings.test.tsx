@@ -40,6 +40,7 @@ function makeDefaults(): Preferences {
 function renderSettings(
   prefs: Preferences = makeDefaults(),
   defaults: Preferences = makeDefaults(),
+  vendors: Array<{ name: string; connected: boolean }> = [],
 ) {
   vi.spyOn(commands, 'getPreferences').mockResolvedValue(prefs)
   vi.spyOn(commands, 'getDefaultPreferences').mockResolvedValue(defaults)
@@ -50,11 +51,11 @@ function renderSettings(
     agent_system: 'Assist with manga translation.',
   })
   vi.spyOn(commands, 'listModels').mockResolvedValue([])
-  vi.spyOn(commands, 'listVendors').mockResolvedValue([])
+  vi.spyOn(commands, 'listVendors').mockResolvedValue(vendors)
   queryClient.setQueryData(preferencesKey, prefs)
   queryClient.setQueryData(defaultPreferencesKey, defaults)
   queryClient.setQueryData(modelsKey, [])
-  queryClient.setQueryData(vendorsKey, [])
+  queryClient.setQueryData(vendorsKey, vendors)
 
   return render(
     <ThemeProvider
@@ -95,21 +96,56 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await waitFor(() => expect(document.documentElement.classList.contains('oled')).toBe(false))
   })
 
-  it('keeps translator batching and reasoning only under Translation and links from Pipeline', async () => {
+  it('keeps translator model, batching, and reasoning only under Translation and links from Pipeline', async () => {
     const user = userEvent.setup()
     useKoharuStore.setState({ settingsOpen: true, settingsTab: 'pipeline' })
     renderSettings()
 
     expect(await screen.findByRole('heading', { name: 'Pipeline' })).toBeInTheDocument()
-    // Pipeline should not duplicate translator Batching or Reasoning rows
+    // Pipeline should not duplicate translator Model, Batching, or Reasoning controls
+    expect(screen.queryByRole('button', { name: 'Translator model' })).not.toBeInTheDocument()
     expect(screen.queryByText('Batching')).not.toBeInTheDocument()
     expect(screen.queryByText('Reasoning')).not.toBeInTheDocument()
 
     // Link button navigates straight to the Translation tab
     await user.click(screen.getByRole('button', { name: 'More translation settings…' }))
     await waitFor(() => expect(useKoharuStore.getState().settingsTab).toBe('translation'))
-    expect(await screen.findByText('Batching mode')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Translation model' })).toBeInTheDocument()
+    expect(screen.getByText('Batching mode')).toBeInTheDocument()
     expect(screen.getByText('Reasoning')).toBeInTheDocument()
+  })
+
+  it('does not show per-provider reset for unconfigured providers with empty endpoint objects', async () => {
+    const defaults = makeDefaults()
+    const withEmptyTables: Preferences = {
+      ...defaults,
+      providers: {
+        minimax: {},
+        lmstudio: { base_url: 'http://localhost:1234/' },
+      },
+    }
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'providers' })
+    renderSettings(withEmptyTables, defaults, [
+      { name: 'minimax', connected: false },
+      { name: 'lmstudio', connected: false },
+    ])
+
+    expect(await screen.findByText('MiniMax')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reset MiniMax to default' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reset LM Studio to default' })).toBeInTheDocument()
+  })
+
+  it('disables Typesetting restore button when styles match defaults', async () => {
+    const defaults = makeDefaults()
+    defaults.renderer = {
+      styles: { antique: { Latn: { family: 'CCWildWords', weight: null, italic: null } } },
+    }
+    const current = structuredClone(defaults)
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'typesetting' })
+    renderSettings(current, defaults)
+
+    const restoreButton = await screen.findByRole('button', { name: 'Restore defaults' })
+    expect(restoreButton).toBeDisabled()
   })
 
   it('resets a modified canvas setting individually and resets all settings without confirmation', async () => {

@@ -7,8 +7,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { TitleBar } from '@/components/app/TitleBar'
 import { useUpdater } from '@/components/app/Updater'
 import { WindowControls } from '@/components/app/WindowChrome'
-import { queryClient } from '@/lib/queries'
+import { InferenceControl } from '@/components/editor/InferenceControl'
+import { modelsKey, preferencesKey, queryClient } from '@/lib/queries'
 import { commands } from '@koharu/ipc/protocol'
+import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
 const nativeWindow = vi.hoisted(() => ({
   close: vi.fn(async () => undefined),
@@ -112,6 +114,12 @@ describe('window chrome', () => {
       isDev: true,
       workspaceDir: null,
       hasLocalGit: false,
+      localCommit: null,
+      localShortCommit: null,
+      localBranch: null,
+      localUpstreamBaseCommit: null,
+      localDirty: false,
+      localAheadOfBuild: false,
     })
     const user = userEvent.setup()
     render(<TitleBar />)
@@ -129,5 +137,32 @@ describe('window chrome', () => {
 
     await user.click(screen.getByRole('button', { name: 'Version History' }))
     expect(useUpdater.getState().historyOpen).toBe(true)
+  })
+
+  it('opens Output and Batching views in InferenceControl when translator config is omitted', async () => {
+    const user = userEvent.setup()
+    queryClient.setQueryData(preferencesKey, {
+      pipeline: {},
+      renderer: {},
+      agent: { model: null, reasoning: null },
+      providers: {},
+    })
+    queryClient.setQueryData(modelsKey, [])
+    vi.spyOn(commands, 'listModels').mockResolvedValue([])
+
+    render(
+      <TooltipProvider>
+        <InferenceControl disabled={false} onRun={vi.fn()} />
+      </TooltipProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Processing settings' }))
+    await user.click(await screen.findByRole('button', { name: /Output/i }))
+    expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+    await user.click(await screen.findByRole('button', { name: /Batching/i }))
+    expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument()
+    expect(screen.getByText('Single page')).toBeInTheDocument()
   })
 })

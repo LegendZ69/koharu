@@ -5,6 +5,7 @@ import { Channel } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { relaunch } from '@tauri-apps/plugin-process'
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -17,6 +18,7 @@ import {
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
+  Hammer,
   History,
   LoaderCircle,
   RefreshCw,
@@ -34,6 +36,7 @@ import {
   type CommitDetail,
   type CommitInfo,
   type DiffFile,
+  type LocalRebuildEvent,
   type LocalUpdateResult,
   type ReleaseEntry,
   type RepoKind,
@@ -82,6 +85,8 @@ type DialogState =
   | { kind: 'downloaded'; release: ReleaseEntry; savedPath: string }
   | { kind: 'localSyncing'; repo: RepoKind }
   | { kind: 'localSynced'; repo: RepoKind; result: LocalUpdateResult }
+  | { kind: 'rebuilding'; repo: RepoKind | null; stage: string }
+  | { kind: 'rebuildError'; repo: RepoKind | null; message: string }
   | { kind: 'error'; release: ReleaseEntry; mode: 'install' | 'download'; message: string }
 
 type HistorySection = 'changelog' | 'releases' | 'commits'
@@ -166,10 +171,13 @@ export async function checkForUpdates(asked: boolean): Promise<void> {
     if (candidate) {
       setDialog({ kind: 'available', release: candidate, overview })
     } else if (asked) {
-      const releaseCheckError =
-        !overview.fork.latestRelease && !overview.upstream.latestRelease
-          ? (overview.upstream.error ?? overview.fork.error)
-          : null
+      const hasAnyData = Boolean(
+        overview.fork.latestRelease ||
+        overview.upstream.latestRelease ||
+        overview.fork.commitCheck ||
+        overview.upstream.commitCheck,
+      )
+      const releaseCheckError = !hasAnyData ? (overview.upstream.error ?? overview.fork.error) : null
       if (releaseCheckError) {
         setDialog({ kind: 'checkError', message: releaseCheckError })
         return
@@ -282,9 +290,22 @@ export function hasPendingUpdateOrCommits(overview: UpdateOverview | null): bool
   if (!overview) return false
   return Boolean(
     overview.fork.latestRelease?.isUpdateCandidate ||
-    overview.fork.commitCheck?.status === 'behind' ||
-    overview.upstream.latestRelease?.isUpdateCandidate,
+    overview.upstream.latestRelease?.isUpdateCandidate ||
+    (overview.fork.commitCheck?.behindBy ?? 0) > 0 ||
+    (overview.upstream.commitCheck?.behindBy ?? 0) > 0 ||
+    overview.build.localAheadOfBuild,
   )
+}
+
+function repoHasIncomingCommits(info: RepoUpdateInfo): boolean {
+  const status = info.commitCheck?.status
+  return status === 'behind' || (status === 'diverged' && (info.commitCheck?.behindBy ?? 0) > 0)
+}
+
+function defaultChangelogRepo(overview: UpdateOverview): RepoKind {
+  if (repoHasIncomingCommits(overview.fork)) return 'fork'
+  if (repoHasIncomingCommits(overview.upstream)) return 'upstream'
+  return overview.fork.commitCheck ? 'fork' : 'upstream'
 }
 
 function releaseVersionLabel(release: ReleaseEntry): string {
@@ -425,17 +446,83 @@ function startSyncLocalRepo(repo: RepoKind): void {
     })
 }
 
+function startRebuildLocalApp(repo: RepoKind | null, initialStage = 'Preparing local update…'): void {
+  setDialog({ kind: 'rebuilding', repo, stage: initialStage })
+  const channel = new Channel<LocalRebuildEvent>()
+  channel.onmessage = (event) => {
+    if (event.event === 'stage') {
+      setDialog({ kind: 'rebuilding', repo, stage: event.data.message })
+    }
+  }
+
+  void commands
+    .rebuildLocalApp(repo, channel)
+    .then(async (needsRelaunch) => {
+      if (needsRelaunch) {
+        await relaunch()
+      } else {
+        setDialog(null)
+      }
+    })
+    .catch((error: unknown) => {
+      setDialog({ kind: 'rebuildError', repo, message: errorMessage(error) })
+    })
+}
+
 export function Updater() {
   const { t, i18n } = useTranslation()
   const dialog = useUpdater((state) => state.dialog)
   const overview = useUpdater((state) => state.overview)
   const popup = useRef<HTMLDivElement>(null)
   const [copiedPath, setCopiedPath] = useState(false)
+  const [availableTab, setAvailableTab] = useState<'notes' | 'changelog'>('notes')
+  const [inlineChangelogRepo, setInlineChangelogRepo] = useState<RepoKind>('upstream')
+  const [showInlineChangelog, setShowInlineChangelog] = useState(false)
+
+  const availableReleaseRepo = dialog?.kind === 'available' ? dialog.release.repo : null
+  const availableReleaseTag = dialog?.kind === 'available' ? dialog.release.tagName : null
+  const latestDialogOverview = dialog?.kind === 'latest' ? dialog.overview : null
+
+  // Reset inline Check-for-Updates view state whenever the dialog transitions.
+  useEffect(() => {
+    if (availableReleaseRepo && availableReleaseTag) {
+      setAvailableTab('notes')
+      setInlineChangelogRepo(availableReleaseRepo)
+    } else if (latestDialogOverview) {
+      setInlineChangelogRepo(defaultChangelogRepo(latestDialogOverview))
+      setShowInlineChangelog(
+        repoHasIncomingCommits(latestDialogOverview.fork) ||
+          repoHasIncomingCommits(latestDialogOverview.upstream) ||
+          latestDialogOverview.build.localAheadOfBuild,
+      )
+    }
+  }, [availableReleaseRepo, availableReleaseTag, latestDialogOverview])
 
   // A dev build trails every release since its checkout, so only Help checks there.
   useEffect(() => {
     if (process.env.NODE_ENV !== 'development') void checkForUpdates(false)
   }, [])
+
+  const latestOverview = dialog?.kind === 'latest' ? dialog.overview : null
+  const forkIncoming = latestOverview ? repoHasIncomingCommits(latestOverview.fork) : false
+  const upstreamIncoming = latestOverview ? repoHasIncomingCommits(latestOverview.upstream) : false
+  const localAhead = Boolean(latestOverview?.build.localAheadOfBuild)
+  const hasCommitUpdates = forkIncoming || upstreamIncoming || localAhead
+  const syncRebuildRepo: RepoKind | null = forkIncoming
+    ? 'fork'
+    : upstreamIncoming
+      ? 'upstream'
+      : null
+  const latestInstallableRelease = latestOverview
+    ? latestOverview.fork.latestRelease?.installMethod
+      ? latestOverview.fork.latestRelease
+      : latestOverview.upstream.latestRelease?.installMethod
+        ? latestOverview.upstream.latestRelease
+        : null
+    : null
+  const localSyncWarning =
+    dialog?.kind === 'localSynced' &&
+    (dialog.result.status === 'skippedDirty' || dialog.result.status === 'conflict')
 
   return (
     <>
@@ -446,7 +533,8 @@ export function Updater() {
             const busy =
               dialog.kind === 'downloading' ||
               dialog.kind === 'checking' ||
-              dialog.kind === 'localSyncing'
+              dialog.kind === 'localSyncing' ||
+              dialog.kind === 'rebuilding'
             if (!open && !busy) {
               setDialog(null)
               setCopiedPath(false)
@@ -457,17 +545,30 @@ export function Updater() {
           <AlertDialogContent
             ref={popup}
             initialFocus={dialog.kind === 'available' ? popup : true}
-            className='flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] flex-col overflow-hidden data-[size=default]:max-w-[calc(100%-2rem)] data-[size=default]:sm:max-w-xl'
+            className={cn(
+              'flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] flex-col overflow-hidden data-[size=default]:max-w-[calc(100%-2rem)]',
+              dialog.kind === 'available' || dialog.kind === 'latest'
+                ? 'data-[size=default]:sm:max-w-2xl'
+                : 'data-[size=default]:sm:max-w-xl',
+            )}
           >
             <AlertDialogHeader className='flex shrink-0 flex-row items-start gap-4 text-left'>
               <AlertDialogMedia className='mb-0 shrink-0'>
-                {dialog.kind === 'checking' || dialog.kind === 'localSyncing' ? (
+                {dialog.kind === 'checking' ||
+                dialog.kind === 'localSyncing' ||
+                dialog.kind === 'rebuilding' ? (
                   <LoaderCircle className='size-5 animate-spin' />
+                ) : localSyncWarning ? (
+                  <AlertTriangle className='size-5 text-amber-500' />
+                ) : dialog.kind === 'latest' && hasCommitUpdates ? (
+                  <Download className='size-5' />
                 ) : dialog.kind === 'latest' ||
                   dialog.kind === 'downloaded' ||
                   dialog.kind === 'localSynced' ? (
                   <CircleCheck className='size-5' />
-                ) : dialog.kind === 'error' || dialog.kind === 'checkError' ? (
+                ) : dialog.kind === 'error' ||
+                  dialog.kind === 'checkError' ||
+                  dialog.kind === 'rebuildError' ? (
                   <RefreshCw className='size-5' />
                 ) : (
                   <Download className='size-5' />
@@ -483,12 +584,37 @@ export function Updater() {
                         ? t('updater.downloaded.title')
                         : dialog.kind === 'localSyncing'
                           ? t('updater.localSync.syncingTitle')
-                          : dialog.kind === 'localSynced'
-                            ? t('updater.localSync.doneTitle')
-                            : t(`updater.${dialog.kind}.title`)}
+                          : dialog.kind === 'rebuilding'
+                            ? t('updater.rebuild.title')
+                            : dialog.kind === 'rebuildError'
+                              ? t('updater.error.title')
+                              : dialog.kind === 'localSynced'
+                                ? dialog.result.status === 'skippedDirty'
+                                  ? t('updater.localSync.skippedTitle')
+                                  : dialog.result.status === 'conflict'
+                                    ? t('updater.localSync.conflictTitle')
+                                    : dialog.result.status === 'upToDate'
+                                      ? t('updater.localSync.upToDateTitle')
+                                      : t('updater.localSync.doneTitle')
+                                : dialog.kind === 'latest' && hasCommitUpdates
+                                  ? t('updater.commitsAvailable.title')
+                                  : t(`updater.${dialog.kind}.title`)}
                 </AlertDialogTitle>
                 <AlertDialogDescription className='text-xs'>
-                  {dialog.kind === 'latest' || dialog.kind === 'available' ? (
+                  {dialog.kind === 'latest' && hasCommitUpdates && latestOverview ? (
+                    localAhead && !forkIncoming && !upstreamIncoming ? (
+                      t('updater.commitsAvailable.localAheadDescription', {
+                        local: latestOverview.build.localShortCommit ?? '',
+                        current: latestOverview.build.shortCommit ?? dialog.version,
+                      })
+                    ) : (
+                      t('updater.commitsAvailable.description', {
+                        count:
+                          (latestOverview.fork.commitCheck?.behindBy ?? 0) +
+                          (latestOverview.upstream.commitCheck?.behindBy ?? 0),
+                      })
+                    )
+                  ) : dialog.kind === 'latest' || dialog.kind === 'available' ? (
                     <Trans
                       i18n={i18n}
                       i18nKey={`updater.${dialog.kind}.description`}
@@ -516,6 +642,8 @@ export function Updater() {
                     t('updater.localSync.syncingDescription', {
                       repo: t(`updater.repo.${dialog.repo}`),
                     })
+                  ) : dialog.kind === 'rebuilding' ? (
+                    dialog.stage
                   ) : dialog.kind === 'localSynced' ? (
                     dialog.result.summary
                   ) : dialog.kind === 'checking' ? (
@@ -531,20 +659,70 @@ export function Updater() {
 
             {dialog.kind === 'available' && (
               <>
-                <ScrollArea
-                  className='h-64 max-h-[40dvh] min-h-0 rounded-lg bg-muted/45'
-                  viewportClassName='p-3'
-                >
-                  {dialog.release.body ? (
-                    <Markdown className='text-muted-foreground' onLinkClick={handleChangelogLink}>
-                      {dialog.release.body}
-                    </Markdown>
-                  ) : (
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      {t('updater.noNotes')}
-                    </p>
-                  )}
-                </ScrollArea>
+                <div className='flex items-center justify-between gap-2'>
+                  <div className='inline-flex items-center rounded-lg bg-muted p-[3px] text-[11px]'>
+                    <button
+                      type='button'
+                      onClick={() => setAvailableTab('notes')}
+                      className={cn(
+                        'rounded-md px-2.5 py-1 font-medium transition-colors',
+                        availableTab === 'notes'
+                          ? 'bg-background text-foreground shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {t('versionHistory.releaseNotes')}
+                    </button>
+                    <button
+                      type='button'
+                      onClick={() => setAvailableTab('changelog')}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
+                        availableTab === 'changelog'
+                          ? 'bg-background text-foreground shadow-sm'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      <FileDiff className='size-3' />
+                      {t('updater.fullChangelog')}
+                    </button>
+                  </div>
+                  <Badge variant='outline' className='font-mono text-[10px]'>
+                    {t(`updater.repo.${dialog.release.repo}`)} · {dialog.release.tagName}
+                  </Badge>
+                </div>
+
+                {availableTab === 'notes' ? (
+                  <ScrollArea
+                    className='h-64 max-h-[40dvh] min-h-0 rounded-lg bg-muted/45'
+                    viewportClassName='p-3'
+                  >
+                    {dialog.release.body ? (
+                      <Markdown className='text-muted-foreground' onLinkClick={handleChangelogLink}>
+                        {dialog.release.body}
+                      </Markdown>
+                    ) : (
+                      <p className='text-xs leading-5 text-muted-foreground'>
+                        {t('updater.noNotes')}
+                      </p>
+                    )}
+                  </ScrollArea>
+                ) : (
+                  <ScrollArea
+                    className='h-64 max-h-[40dvh] min-h-0 rounded-lg border border-border/70 bg-muted/25'
+                    viewportClassName='p-3'
+                  >
+                    <FullChangelogPane
+                      repo={dialog.release.repo}
+                      baseRef={null}
+                      headRef={dialog.release.tagName}
+                      currentSha={dialog.overview.build.commit}
+                      upstreamBaseSha={dialog.overview.build.upstreamBaseCommit}
+                      onSelectCommit={(sha) => openCommitDetail(dialog.release.repo, sha)}
+                    />
+                  </ScrollArea>
+                )}
+
                 {dialog.release.repo === 'upstream' && (
                   <p className='rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-[11px] leading-4 text-muted-foreground'>
                     {t('updater.confirm.upstreamWarning')}
@@ -560,8 +738,83 @@ export function Updater() {
             )}
 
             {dialog.kind === 'latest' && dialog.overview && (
-              <div className='min-h-0 space-y-2.5'>
-                <CommitStatusPair overview={dialog.overview} />
+              <div className='flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden'>
+                {dialog.overview.build.localAheadOfBuild &&
+                  dialog.overview.build.localShortCommit && (
+                    <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px]'>
+                      <span className='text-foreground'>
+                        {t('updater.commitsAvailable.localMismatch', {
+                          built: dialog.overview.build.shortCommit ?? dialog.version,
+                          local: dialog.overview.build.localShortCommit,
+                        })}
+                      </span>
+                      <Badge variant='outline' className='font-mono text-[10px]'>
+                        {dialog.overview.build.shortCommit} →{' '}
+                        {dialog.overview.build.localShortCommit}
+                      </Badge>
+                    </div>
+                  )}
+
+                <CommitStatusPair
+                  overview={dialog.overview}
+                  onOpenFullChangelog={(targetRepo) => {
+                    setInlineChangelogRepo(targetRepo)
+                    setShowInlineChangelog(true)
+                  }}
+                />
+
+                <div className='flex min-h-0 flex-1 flex-col gap-2 overflow-hidden'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <button
+                      type='button'
+                      onClick={() => setShowInlineChangelog((prev) => !prev)}
+                      className='inline-flex items-center gap-1.5 text-xs font-medium text-foreground hover:text-primary'
+                    >
+                      {showInlineChangelog ? (
+                        <ChevronDown className='size-3.5 text-muted-foreground' />
+                      ) : (
+                        <ChevronRight className='size-3.5 text-muted-foreground' />
+                      )}
+                      <FileDiff className='size-3.5 text-primary' />
+                      {t('updater.fullChangelog')}
+                    </button>
+                    {showInlineChangelog && (
+                      <div className='inline-flex items-center rounded-md bg-muted p-0.5 text-[10px]'>
+                        {(['fork', 'upstream'] as const).map((candidateRepo) => (
+                          <button
+                            key={candidateRepo}
+                            type='button'
+                            onClick={() => setInlineChangelogRepo(candidateRepo)}
+                            className={cn(
+                              'rounded px-2 py-0.5 font-medium transition-colors',
+                              inlineChangelogRepo === candidateRepo
+                                ? 'bg-background text-foreground shadow-sm'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            {t(`updater.repo.${candidateRepo}`)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {showInlineChangelog && (
+                    <ScrollArea
+                      className='h-60 max-h-[38dvh] min-h-0 rounded-lg border border-border/75 bg-muted/25'
+                      viewportClassName='p-3'
+                    >
+                      <FullChangelogPane
+                        repo={inlineChangelogRepo}
+                        baseRef={null}
+                        headRef={null}
+                        currentSha={dialog.overview.build.commit}
+                        upstreamBaseSha={dialog.overview.build.upstreamBaseCommit}
+                        onSelectCommit={(sha) => openCommitDetail(inlineChangelogRepo, sha)}
+                      />
+                    </ScrollArea>
+                  )}
+                </div>
               </div>
             )}
 
@@ -594,10 +847,23 @@ export function Updater() {
                   <p className='font-mono text-[11px] text-foreground'>
                     {dialog.result.previousCommit.slice(0, 7)} →{' '}
                     {dialog.result.newCommit.slice(0, 7)}
+                    {dialog.result.remoteCommit &&
+                      dialog.result.remoteCommit.slice(0, 7) !==
+                        dialog.result.newCommit.slice(0, 7) && (
+                        <span className='ml-2 text-muted-foreground'>
+                          (remote {dialog.result.remoteCommit.slice(0, 7)})
+                        </span>
+                      )}
                   </p>
                 )}
                 {dialog.result.needsRebuild && <p>{t('updater.localSync.rebuildHint')}</p>}
               </div>
+            )}
+
+            {dialog.kind === 'rebuilding' && (
+              <Progress value={null} locale={i18n.language} aria-label={t('updater.rebuild.title')}>
+                <ProgressValue className='text-xs'>{() => '…'}</ProgressValue>
+              </Progress>
             )}
 
             {dialog.kind === 'downloading' && (
@@ -616,20 +882,23 @@ export function Updater() {
               </Progress>
             )}
 
-            {(dialog.kind === 'error' || dialog.kind === 'checkError') && (
+            {(dialog.kind === 'error' ||
+              dialog.kind === 'checkError' ||
+              dialog.kind === 'rebuildError') && (
               <ScrollArea
-                className='max-h-28'
+                className='max-h-36'
                 viewportClassName='text-xs leading-5 text-muted-foreground'
               >
-                <p>{dialog.message}</p>
+                <p className='whitespace-pre-wrap'>{dialog.message}</p>
               </ScrollArea>
             )}
 
             {dialog.kind !== 'downloading' &&
               dialog.kind !== 'checking' &&
-              dialog.kind !== 'localSyncing' && (
+              dialog.kind !== 'localSyncing' &&
+              dialog.kind !== 'rebuilding' && (
                 <AlertDialogFooter className='m-0 shrink-0 flex-wrap items-center justify-between gap-2 border-0 bg-transparent p-0'>
-                  {dialog.kind !== 'error' && (
+                  {dialog.kind !== 'error' && dialog.kind !== 'rebuildError' && (
                     <div className='mr-auto flex items-center gap-1'>
                       <Button
                         type='button'
@@ -639,7 +908,7 @@ export function Updater() {
                         onClick={() => {
                           setDialog(null)
                           openVersionHistory(
-                            dialog.kind === 'available' ? dialog.release.repo : undefined,
+                            dialog.kind === 'available' ? dialog.release.repo : inlineChangelogRepo,
                           )
                         }}
                       >
@@ -653,11 +922,13 @@ export function Updater() {
                           size='sm'
                           className='gap-1.5 text-xs'
                           onClick={() =>
-                            openFullChangelog(dialog.release.repo, null, dialog.release.tagName)
+                            setAvailableTab((prev) => (prev === 'notes' ? 'changelog' : 'notes'))
                           }
                         >
                           <FileDiff className='size-3.5' />
-                          {t('updater.fullChangelog')}
+                          {availableTab === 'notes'
+                            ? t('updater.fullChangelog')
+                            : t('versionHistory.releaseNotes')}
                         </Button>
                       )}
                     </div>
@@ -683,12 +954,57 @@ export function Updater() {
                         {t('updater.fullChangelog')}
                       </AlertDialogAction>
                     ))}
+                  {dialog.kind === 'latest' &&
+                    latestOverview &&
+                    (latestOverview.build.hasLocalGit && hasCommitUpdates ? (
+                      <AlertDialogAction
+                        onClick={() =>
+                          startRebuildLocalApp(
+                            syncRebuildRepo,
+                            syncRebuildRepo
+                              ? t('updater.rebuild.syncingStage')
+                              : t('updater.rebuild.buildingStage'),
+                          )
+                        }
+                      >
+                        <Hammer className='size-3.5' />
+                        {syncRebuildRepo
+                          ? t('updater.rebuild.syncAndUpdate')
+                          : t('updater.rebuild.rebuildAndRelaunch')}
+                      </AlertDialogAction>
+                    ) : latestOverview.build.canInstallInApp && latestInstallableRelease ? (
+                      <AlertDialogAction onClick={() => startInstall(latestInstallableRelease)}>
+                        <Download className='size-3.5' />
+                        {t('updater.reinstallLatest', {
+                          version: releaseVersionLabel(latestInstallableRelease),
+                        })}
+                      </AlertDialogAction>
+                    ) : null)}
+                  {dialog.kind === 'localSynced' && dialog.result.needsRebuild && (
+                    <AlertDialogAction
+                      onClick={() =>
+                        startRebuildLocalApp(null, t('updater.rebuild.buildingStage'))
+                      }
+                    >
+                      <Hammer className='size-3.5' />
+                      {t('updater.rebuild.rebuildAndRelaunch')}
+                    </AlertDialogAction>
+                  )}
                   {dialog.kind === 'error' && (
                     <AlertDialogAction
                       onClick={() =>
                         dialog.mode === 'download'
                           ? startDownloadAsset(dialog.release)
                           : startInstall(dialog.release)
+                      }
+                    >
+                      {t('updater.retry')}
+                    </AlertDialogAction>
+                  )}
+                  {dialog.kind === 'rebuildError' && (
+                    <AlertDialogAction
+                      onClick={() =>
+                        startRebuildLocalApp(dialog.repo, t('updater.rebuild.buildingStage'))
                       }
                     >
                       {t('updater.retry')}
@@ -742,9 +1058,11 @@ function CommitStatusBadge({ check }: { check: CommitCheck | null }) {
 function CommitStatusPair({
   overview,
   compact = false,
+  onOpenFullChangelog,
 }: {
   overview: UpdateOverview
   compact?: boolean
+  onOpenFullChangelog?: (repo: RepoKind) => void
 }) {
   return (
     <div className={cn('grid gap-2', compact ? 'sm:grid-cols-2' : 'grid-cols-1 sm:grid-cols-2')}>
@@ -752,11 +1070,13 @@ function CommitStatusPair({
         info={overview.fork}
         hasLocalGit={overview.build.hasLocalGit}
         compact={compact}
+        onOpenFullChangelog={onOpenFullChangelog}
       />
       <RepoStatusCard
         info={overview.upstream}
         hasLocalGit={overview.build.hasLocalGit}
         compact={compact}
+        onOpenFullChangelog={onOpenFullChangelog}
       />
     </div>
   )
@@ -766,14 +1086,16 @@ function RepoStatusCard({
   info,
   hasLocalGit,
   compact,
+  onOpenFullChangelog,
 }: {
   info: RepoUpdateInfo
   hasLocalGit: boolean
   compact: boolean
+  onOpenFullChangelog?: (repo: RepoKind) => void
 }) {
   const { t, i18n } = useTranslation()
   const latest = info.commitCheck?.latest ?? null
-  const canSyncLocal = hasLocalGit && info.commitCheck?.status === 'behind'
+  const canSyncLocal = hasLocalGit && repoHasIncomingCommits(info)
   return (
     <div className='flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/75 bg-muted/35 p-2.5 text-[11px]'>
       <div className='flex flex-wrap items-center justify-between gap-1.5'>
@@ -823,11 +1145,15 @@ function RepoStatusCard({
                     {t('updater.localSync.action')}
                   </button>
                 )}
-                {(info.commitCheck?.compareUrl || info.commitCheck?.status === 'behind') && (
+                {info.commitCheck && (
                   <button
                     type='button'
                     className='inline-flex items-center gap-1 font-medium text-primary hover:underline'
-                    onClick={() => openFullChangelog(info.repo)}
+                    onClick={() =>
+                      onOpenFullChangelog
+                        ? onOpenFullChangelog(info.repo)
+                        : openFullChangelog(info.repo)
+                    }
                   >
                     <FileDiff className='size-2.5' />
                     {t('updater.fullChangelog')}
@@ -998,6 +1324,28 @@ function VersionHistoryDialog({ overview }: { overview: UpdateOverview | null })
                     {overview.build.shortCommit}
                     {overview.build.dirty ? '*' : ''}
                   </Badge>
+                )}
+                {overview.build.localAheadOfBuild && overview.build.localShortCommit && (
+                  <Badge variant='default' className='font-mono'>
+                    {t('versionHistory.localCheckout', {
+                      commit: overview.build.localShortCommit,
+                    })}
+                  </Badge>
+                )}
+                {overview.build.localAheadOfBuild && (
+                  <Button
+                    type='button'
+                    size='xs'
+                    variant='outline'
+                    className='h-5 gap-1 px-1.5 text-[10px]'
+                    onClick={() => {
+                      useUpdater.setState({ historyOpen: false })
+                      startRebuildLocalApp(null, t('updater.rebuild.buildingStage'))
+                    }}
+                  >
+                    <Hammer className='size-2.5' />
+                    {t('updater.rebuild.rebuildAndRelaunch')}
+                  </Button>
                 )}
                 {overview.build.commitDate && (
                   <span className='ml-auto text-[10px] text-muted-foreground'>

@@ -69,7 +69,7 @@ export function ResourceMonitor() {
       : null
 
   return (
-    <div className='ml-auto shrink-0'>
+    <div className='ml-auto min-w-0 shrink-0'>
       <Popover
         open={open}
         onOpenChange={(next) => {
@@ -90,11 +90,11 @@ export function ResourceMonitor() {
                   />
                 }
               >
-                <span className='flex h-6 min-w-12 items-center justify-between gap-1 rounded-md bg-primary/[0.07] px-1.5 hover:bg-primary/[0.12] hover:text-foreground'>
+                <span className='flex h-6 min-w-10 items-center justify-between gap-0.5 rounded-md bg-primary/[0.07] px-1 hover:bg-primary/[0.12] hover:text-foreground'>
                   <MemoryStick className='size-3 shrink-0' />
                   {ram}
                 </span>
-                <span className='flex h-6 min-w-12 items-center justify-between gap-1 rounded-md bg-primary/[0.07] px-1.5 hover:bg-primary/[0.12] hover:text-foreground'>
+                <span className='flex h-6 min-w-10 items-center justify-between gap-0.5 rounded-md bg-primary/[0.07] px-1 hover:bg-primary/[0.12] hover:text-foreground'>
                   <Cpu className='size-3 shrink-0' />
                   {cpu}
                 </span>

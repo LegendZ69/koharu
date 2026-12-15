@@ -13,7 +13,7 @@ import {
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
 import { modelsKey, refresh, send, useVendors, vendorsKey } from '@/lib/queries'
-import { vendorName, vendorTraits } from '@/lib/vendors'
+import { vendorName, vendorTraits, type VendorTraits } from '@/lib/vendors'
 import {
   Channel,
   commands,
@@ -40,14 +40,28 @@ export function patchProviderEndpoint(
   patch: Endpoint,
 ): Providers {
   const endpoint: Endpoint = { ...value[vendor], ...patch }
-  if (!endpoint.base_url) delete endpoint.base_url
-  if (!endpoint.context_window) delete endpoint.context_window
-  if (!endpoint.project) delete endpoint.project
-  if (!endpoint.location) delete endpoint.location
+  if (!endpoint.base_url?.trim()) delete endpoint.base_url
+  if (endpoint.context_window == null) delete endpoint.context_window
+  if (!endpoint.project?.trim()) delete endpoint.project
+  if (!endpoint.location?.trim()) delete endpoint.location
   const next = { ...value }
   if (Object.keys(endpoint).length > 0) next[vendor] = endpoint
   else delete next[vendor]
   return next
+}
+
+/** True only when `endpoint` holds an active override for a field this vendor actually exposes. */
+export function hasProviderEndpointOverrides(
+  endpoint: Endpoint | undefined,
+  traits: VendorTraits,
+): boolean {
+  if (!endpoint) return false
+  if (traits.server && Boolean(endpoint.base_url?.trim())) return true
+  if (traits.contextWindow && endpoint.context_window != null) return true
+  if (traits.vertex && (Boolean(endpoint.project?.trim()) || Boolean(endpoint.location?.trim()))) {
+    return true
+  }
+  return false
 }
 
 type GoogleJsonKind =
@@ -104,12 +118,16 @@ export function ProviderPreferences({
   const update = (vendor: string, patch: Endpoint) =>
     onChange(patchProviderEndpoint(value, vendor, patch))
 
+  const anyEndpointOverrides = (vendors.data ?? []).some((vendor) =>
+    hasProviderEndpointOverrides(value[vendor.name], vendorTraits[vendor.name] ?? {}),
+  )
+
   return (
     <PreferencePage
       title={t('settings.providers.title')}
       description={t('settings.providers.description')}
       onReset={() => onChange({})}
-      resetDisabled={Object.keys(value).length === 0}
+      resetDisabled={!anyEndpointOverrides}
     >
       <PreferenceSection
         title={t('settings.providers.connections')}
@@ -117,7 +135,7 @@ export function ProviderPreferences({
       >
         {(vendors.data ?? []).map((vendor) => {
           const traits = vendorTraits[vendor.name] ?? {}
-          const hasEndpointOverrides = Boolean(value[vendor.name])
+          const hasEndpointOverrides = hasProviderEndpointOverrides(value[vendor.name], traits)
           return (
             <PreferenceRow
               key={vendor.name}
@@ -308,12 +326,14 @@ export function GoogleFields({
   const { t } = useTranslation()
   const inputId = useId()
   const fileRef = useRef<HTMLInputElement>(null)
+  const cancelled = useRef(false)
   const [draft, setDraft] = useState('')
   const [prompt, setPrompt] = useState<SignInPrompt | null>(null)
   const name = vendorName(vendor.name, t)
 
   const signIn = useMutation({
     mutationFn: async () => {
+      cancelled.current = false
       const channel = new Channel<SignInPrompt>()
       channel.onmessage = (asked) => {
         setPrompt(asked)
@@ -321,9 +341,10 @@ export function GoogleFields({
       }
       await commands.signIn(vendor.name, channel)
       await vendorsChanged()
+      return !cancelled.current
     },
-    onSuccess: () => {
-      onConnected?.()
+    onSuccess: (completed) => {
+      if (completed) onConnected?.()
     },
     onSettled: () => setPrompt(null),
   })
@@ -500,7 +521,10 @@ export function GoogleFields({
               type='button'
               variant='ghost'
               size='sm'
-              onClick={() => send(commands.stopSignIn)}
+              onClick={() => {
+                cancelled.current = true
+                send(commands.stopSignIn)
+              }}
             >
               {t('common.cancel')}
             </Button>
@@ -520,6 +544,19 @@ export function GoogleFields({
             <LogIn className='size-3.5' />
             {t('settings.providers.signInWithGoogle')}
           </Button>
+          {vendor.connected && (
+            <Button
+              type='button'
+              variant='destructive'
+              size='sm'
+              className={compact ? 'h-7 text-[11px]' : undefined}
+              aria-label={t('settings.providers.signOutLabel', { provider: name })}
+              disabled={busy}
+              onClick={() => clear.mutate()}
+            >
+              {t('settings.providers.signOut')}
+            </Button>
+          )}
         </div>
       )}
 
@@ -563,10 +600,12 @@ export function SignInField({
   onConnected?: () => void
 }) {
   const { t } = useTranslation()
+  const cancelled = useRef(false)
   const [prompt, setPrompt] = useState<SignInPrompt | null>(null)
   const name = vendorName(vendor.name, t)
   const signIn = useMutation({
     mutationFn: async () => {
+      cancelled.current = false
       const channel = new Channel<SignInPrompt>()
       channel.onmessage = (asked) => {
         setPrompt(asked)
@@ -574,9 +613,10 @@ export function SignInField({
       }
       await commands.signIn(vendor.name, channel)
       await vendorsChanged()
+      return !cancelled.current
     },
-    onSuccess: () => {
-      onConnected?.()
+    onSuccess: (completed) => {
+      if (completed) onConnected?.()
     },
     onSettled: () => setPrompt(null),
   })
@@ -623,7 +663,10 @@ export function SignInField({
               type='button'
               variant='ghost'
               size='sm'
-              onClick={() => send(commands.stopSignIn)}
+              onClick={() => {
+                cancelled.current = true
+                send(commands.stopSignIn)
+              }}
             >
               {t('common.cancel')}
             </Button>

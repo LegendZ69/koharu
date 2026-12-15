@@ -343,6 +343,10 @@ function ContinuousReader({
       if (readerFit === 'width' && scrollRef.current) {
         scrollRef.current.scrollTop *= ratio
       }
+    } else if (activeIndexRef.current >= pages.length) {
+      const clamped = pages.length - 1
+      activeIndexRef.current = clamped
+      setCurrentIndex(clamped)
     }
   }, [virtualizer, pages.length, viewport.width, viewport.height, readerFit, initialIndex])
 

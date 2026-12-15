@@ -32,13 +32,56 @@ const SAMPLES: Partial<Record<string, string>> = {
   Hans: '汉',
 }
 
+/** Normalizes a styles map by stripping empty face/script/kernel records so equality checks
+ * don't misfire on `{}` vs `undefined`. */
+function normalizeFaces(faces: Faces | undefined): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = {}
+  if (!faces) return out
+  for (const [kernel, byScript] of Object.entries(faces)) {
+    if (!byScript) continue
+    const scripts: Record<string, string> = {}
+    for (const [script, face] of Object.entries(byScript)) {
+      if (!face) continue
+      const family = face.family ?? null
+      const weight = face.weight ?? null
+      const italic = face.italic ?? null
+      if (family == null && weight == null && italic == null) continue
+      scripts[script] = JSON.stringify([family, weight, italic])
+    }
+    if (Object.keys(scripts).length > 0) out[kernel] = scripts
+  }
+  return out
+}
+
+function facesEqual(a: Faces | undefined, b: Faces | undefined): boolean {
+  const left = normalizeFaces(a)
+  const right = normalizeFaces(b)
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  if (leftKeys.length !== rightKeys.length) return false
+  for (const kernel of leftKeys) {
+    const lScripts = left[kernel]
+    const rScripts = right[kernel]
+    if (!rScripts) return false
+    const lScriptKeys = Object.keys(lScripts)
+    const rScriptKeys = Object.keys(rScripts)
+    if (lScriptKeys.length !== rScriptKeys.length) return false
+    for (const script of lScriptKeys) {
+      if (lScripts[script] !== rScripts[script]) return false
+    }
+  }
+  return true
+}
+
 /** The styles each new project starts with, a script at a time, which a project keeps as its own
  * from then on. */
 export function TypesettingPreferences({
   value,
+  defaults,
   onChange,
 }: {
   value: RendererConfig
+  defaults?: RendererConfig
   onChange: (value: RendererConfig) => void
 }) {
   const { t, i18n } = useTranslation()
@@ -46,11 +89,13 @@ export function TypesettingPreferences({
   const [script, setScript] = useState(SCRIPTS[0])
   const names = scriptNames(i18n.language)
   const faces: Faces = value.styles ?? {}
+  const stylesModified = defaults !== undefined && !facesEqual(value.styles, defaults.styles)
   return (
     <PreferencePage
       title={t('settings.typesetting.title')}
       description={t('settings.typesetting.description')}
       onReset={() => onChange({ ...value, styles: undefined })}
+      resetDisabled={!stylesModified}
       resetLabel={t('settings.typesetting.restore')}
     >
       <PreferenceSection

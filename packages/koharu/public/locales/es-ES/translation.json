@@ -9,7 +9,8 @@
     "commit": "Commit",
     "dirty": "modificado",
     "upstreamBase": "Base upstream",
-    "versionHistory": "Historial de versiones"
+    "versionHistory": "Historial de versiones",
+    "localCheckout": "Copia local"
   },
   "activity": {
     "dismiss": "Descartar",
@@ -74,7 +75,8 @@
     "allProviders": "Todos los proveedores…",
     "connect": "Conectar",
     "connectProviders": "Conectar proveedores",
-    "connectTitle": "Conectar un proveedor"
+    "connectTitle": "Conectar un proveedor",
+    "useModel": "Usar {{model}}"
   },
   "canvas": {
     "empty": "Selecciona una página para empezar.",
@@ -683,7 +685,7 @@
         "batchingDescription": "Agrupa varias páginas en una sola solicitud de traducción. Cada página conserva su propio paso de deshacer.",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "Opciones de traducción",
-        "moreSettingsDescription": "Configura idioma de destino, visión, razonamiento, lotes, muestreo, filtros de seguridad y prompts en los ajustes de Traducción."
+        "moreSettingsDescription": "Configura el modelo de traducción, idioma de destino, visión, razonamiento, lotes, muestreo, filtros de seguridad y prompts en los ajustes de Traducción."
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "Las {{count}} páginas listas",
       "exported": "Exportado",
       "notExported": "Sin exportar"
-    }
+    },
+    "locateInMangayomi": "Ubicar en Mangayomi",
+    "readInMangayomi": "Leer en Mangayomi"
   },
   "startup": {
     "description": "Cargando los entornos locales de IA y preparando el espacio de trabajo. El primer inicio puede tardar un momento.",
@@ -1030,7 +1034,26 @@
       "syncingTitle": "Sincronizando repositorio local…",
       "syncingDescription": "Obteniendo y actualizando {{repo}} en tu copia local…",
       "doneTitle": "Repositorio local sincronizado",
-      "rebuildHint": "Vuelve a compilar la aplicación para ejecutar los nuevos commits."
+      "rebuildHint": "Vuelve a compilar la aplicación para ejecutar los nuevos commits.",
+      "upToDateTitle": "El repositorio está actualizado",
+      "skippedTitle": "Sincronización local omitida",
+      "conflictTitle": "Conflicto de sincronización local"
+    },
+    "reinstallLatest": "Reinstalar {{version}}",
+    "commitsAvailable": {
+      "title": "Actualizaciones disponibles",
+      "description": "Hay {{count}} nuevos commits disponibles",
+      "description_one": "Hay {{count}} nuevo commit disponible",
+      "description_other": "Hay {{count}} nuevos commits disponibles",
+      "localAheadDescription": "La copia local ({{local}}) está por delante de esta compilación ({{current}}). Recompila para aplicar.",
+      "localMismatch": "Ejecutando la compilación {{built}}, mientras la copia local está en {{local}}."
+    },
+    "rebuild": {
+      "title": "Actualizando la aplicación desde la copia local…",
+      "syncingStage": "Sincronizando el repositorio local…",
+      "buildingStage": "Compilando e instalando la aplicación…",
+      "syncAndUpdate": "Sincronizar y actualizar",
+      "rebuildAndRelaunch": "Recompilar y reiniciar"
     }
   },
   "window": {
@@ -1069,7 +1092,8 @@
     "loadMore": "Cargar más",
     "loadingChangelog": "Cargando registro completo…",
     "noFileChanges": "No hay cambios de archivos en este rango.",
-    "viewDiff": "Diff"
+    "viewDiff": "Diff",
+    "localCheckout": "Local {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

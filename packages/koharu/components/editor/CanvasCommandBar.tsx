@@ -28,8 +28,11 @@ export function CanvasCommandBar() {
       if (pending.length === 0) return
       target = { pages: pending }
     } else {
-      if (selectedPages.length === 0) return
-      target = { pages: selectedPages }
+      const orderedSelected = pages
+        .map((entry) => entry.id)
+        .filter((id) => selectedPages.includes(id))
+      if (orderedSelected.length === 0) return
+      target = { pages: orderedSelected }
     }
     send(commands.runPipeline, target, ordered)
   }

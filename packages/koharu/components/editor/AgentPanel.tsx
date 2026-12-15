@@ -77,9 +77,10 @@ function pickDefaultModel(models: Model[], vendor: string): Model | undefined {
   if (candidates.length === 0) return undefined
   const preferred: Record<string, RegExp[]> = {
     anthropic: [/claude-sonnet-4-6/, /claude-sonnet-5/, /claude-opus-4-6/, /claude-sonnet/],
-    'gcp.gemini': [/gemini-3/, /gemini-2\.5-pro/, /gemini-2\.5-flash/],
-    vertexai: [/gemini-3/, /gemini-2\.5-flash/, /claude-sonnet-4-6/],
+    'gcp.gemini': [/gemini-4/, /gemini-3/, /gemini-2\.5-pro/, /gemini-2\.5-flash/],
+    vertexai: [/gemini-4/, /gemini-3/, /gemini-2\.5-flash/, /claude-sonnet-4-6/],
     deepseek: [/deepseek-chat/, /deepseek-v4-flash/, /deepseek-flash/],
+    chatgpt: [/gpt-6/, /gpt-5/],
   }
   for (const pattern of preferred[vendor] ?? []) {
     const match = candidates.find((candidate) => pattern.test(candidate.reference))
@@ -176,9 +177,15 @@ export function AgentPanel() {
             {showQuickConnect ? (
               <QuickConnectCard
                 vendors={vendors}
+                models={models}
+                activeModel={model}
                 preferences={preferences}
                 closable={Boolean(model)}
                 onClose={() => setShowConnect(false)}
+                onSelectModel={(reference) => {
+                  saveConfig({ ...config, model: reference })
+                  setShowConnect(false)
+                }}
                 onEndpointChange={(vendor, patch) => {
                   const latest =
                     queryClient.getQueryData<Preferences>(preferencesKey) ?? preferences
@@ -440,17 +447,23 @@ export function AgentPanel() {
  * Vertex AI, DeepSeek, or ChatGPT directly without leaving the editor, or jump to all providers. */
 function QuickConnectCard({
   vendors,
+  models,
+  activeModel,
   preferences,
   closable,
   onClose,
+  onSelectModel,
   onEndpointChange,
   onConnected,
   onOpenAllProviders,
 }: {
   vendors: Vendor[]
+  models: Model[]
+  activeModel: string | null
   preferences: Preferences
   closable: boolean
   onClose: () => void
+  onSelectModel: (reference: string) => void
   onEndpointChange: (vendor: string, patch: Endpoint) => void
   onConnected: (vendor: string) => void
   onOpenAllProviders: () => void
@@ -458,6 +471,15 @@ function QuickConnectCard({
   const { t } = useTranslation()
   const [expanded, setExpanded] = useState<string | null>(null)
   const statusByName = new Map(vendors.map((vendor) => [vendor.name, vendor]))
+  const readyModel = !activeModel
+    ? (QUICK_PROVIDERS.map(({ name }) =>
+        statusByName.get(name)?.connected ? pickDefaultModel(models, name) : undefined,
+      ).find((candidate): candidate is Model => Boolean(candidate)) ??
+      vendors
+        .filter((vendor) => vendor.connected)
+        .map((vendor) => pickDefaultModel(models, vendor.name))
+        .find((candidate): candidate is Model => Boolean(candidate)))
+    : undefined
 
   return (
     <div className='min-w-0 rounded-xl border border-border/80 bg-background/70 text-left'>
@@ -476,12 +498,26 @@ function QuickConnectCard({
           </Button>
         )}
       </div>
+      {readyModel && (
+        <div className='border-b border-border/60 bg-muted/20 px-3 py-2'>
+          <Button
+            type='button'
+            size='sm'
+            className='h-7 w-full gap-1.5 text-[11px]'
+            onClick={() => onSelectModel(readyModel.reference)}
+          >
+            <Bot className='size-3.5 shrink-0' />
+            <span className='truncate'>{t('agent.useModel', { model: readyModel.name })}</span>
+          </Button>
+        </div>
+      )}
       <div className='divide-y divide-border/60'>
         {QUICK_PROVIDERS.map(({ name, subtitle }) => {
           const vendor = statusByName.get(name) ?? { name, connected: false }
           const traits = vendorTraits[name] ?? {}
           const open = expanded === name
           const title = vendorName(name, t)
+          const defaultModel = vendor.connected ? pickDefaultModel(models, name) : undefined
           return (
             <div key={name} className='min-w-0'>
               <button
@@ -511,6 +547,20 @@ function QuickConnectCard({
               </button>
               {open && (
                 <div className='border-t border-border/40 bg-muted/25 px-3 py-2.5'>
+                  {defaultModel && defaultModel.reference !== activeModel && (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='secondary'
+                      className='mb-2 h-7 w-full gap-1.5 text-[11px]'
+                      onClick={() => onSelectModel(defaultModel.reference)}
+                    >
+                      <Bot className='size-3.5 shrink-0' />
+                      <span className='truncate'>
+                        {t('agent.useModel', { model: defaultModel.name })}
+                      </span>
+                    </Button>
+                  )}
                   {traits.signsIn ? (
                     <SignInField
                       vendor={vendor}

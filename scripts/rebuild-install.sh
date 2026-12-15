@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Ensure Homebrew, Cargo, and Bun toolchains are discoverable when invoked from
+# a packaged macOS .app bundle with a minimal GUI PATH.
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin:${HOME}/.bun/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+
 usage() {
   cat <<'EOF'
 Usage: scripts/rebuild-install.sh [options]
@@ -124,6 +128,8 @@ fi
 COMMIT="$(git rev-parse HEAD)"
 SHORT_COMMIT="$(git rev-parse --short=7 HEAD)"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+COMMIT_DATE="$(git log -1 --format=%cI)"
+COMMIT_MESSAGE="$(git log -1 --format=%s)"
 UPSTREAM_BASE="$(git merge-base HEAD upstream/main 2>/dev/null || true)"
 DIRTY_FLAG="false"
 if is_dirty; then
@@ -140,6 +146,10 @@ fi
 
 export KOHARU_GIT_COMMIT="$COMMIT"
 export KOHARU_GIT_BRANCH="$BRANCH"
+export KOHARU_GIT_COMMIT_DATE="$COMMIT_DATE"
+export KOHARU_GIT_COMMIT_MESSAGE="$COMMIT_MESSAGE"
+export KOHARU_GIT_DIRTY="$DIRTY_FLAG"
+export KOHARU_WORKSPACE_DIR="$REPO_ROOT"
 if [[ -n "$UPSTREAM_BASE" ]]; then
   export KOHARU_UPSTREAM_BASE_COMMIT="$UPSTREAM_BASE"
 fi

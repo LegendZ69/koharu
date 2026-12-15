@@ -28,7 +28,16 @@ import { useDebounce } from 'use-debounce'
 
 import { HardwareStatus } from '@/components/editor/HardwareStatus'
 import { ResourceMonitor } from '@/components/editor/ResourceMonitor'
-import { send, thumbnailKey, useImportPages, usePage, useProject } from '@/lib/queries'
+import {
+  projectKey,
+  queryClient,
+  send,
+  thumbnailKey,
+  useImportPages,
+  usePage,
+  useProject,
+  type ProjectView,
+} from '@/lib/queries'
 import { deletePages, movePage } from '@/lib/scene'
 import { pipelineStages, useKoharuStore } from '@/lib/store'
 import { commands, type ImportSource, type PageSummary, type Stage } from '@koharu/ipc/protocol'
@@ -72,7 +81,8 @@ export function PageRail() {
   const { t } = useTranslation()
   const project = useProject().data
   const pages = project?.pages ?? emptyPages
-  const active = usePage().data?.id ?? null
+  const pageData = usePage().data
+  const active = project?.page ?? pageData?.id ?? null
   const selected = useKoharuStore((state) => state.selectedPages)
   const selectPages = useKoharuStore((state) => state.selectPages)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
@@ -85,7 +95,7 @@ export function PageRail() {
     return ids.join('\0')
   })
   const { importPages, importing } = useImportPages()
-  const anchor = useRef<number | null>(null)
+  const anchor = useRef<string | null>(null)
   // A page being dragged, and the place of the page it's over.
   const [dragged, setDragged] = useState<{ page: string; target: number | null } | null>(null)
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }))
@@ -192,19 +202,23 @@ export function PageRail() {
     if (!entry) return
     const { page } = entry
     let next: string[]
-    if (range && anchor.current !== null) {
-      const start = Math.min(anchor.current, visibleIndex)
-      const end = Math.max(anchor.current, visibleIndex)
+    const anchorIndex =
+      anchor.current !== null
+        ? visibleEntries.findIndex((item) => item.page.id === anchor.current)
+        : -1
+    if (range && anchorIndex >= 0) {
+      const start = Math.min(anchorIndex, visibleIndex)
+      const end = Math.max(anchorIndex, visibleIndex)
       const rangeIds = visibleEntries.slice(start, end + 1).map((item) => item.page.id)
       next = additive ? [...new Set([...selected, ...rangeIds])] : rangeIds
     } else if (additive) {
       next = selected.includes(page.id)
         ? selected.filter((id) => id !== page.id)
         : [...selected, page.id]
-      anchor.current = visibleIndex
+      anchor.current = page.id
     } else {
       next = [page.id]
-      anchor.current = visibleIndex
+      anchor.current = page.id
     }
     selectPages(next)
     if (page.id !== active) {
@@ -216,8 +230,16 @@ export function PageRail() {
   const deletion = useMutation({
     mutationFn: (ids: string[]) => deletePages(ids),
     onSuccess: (_, ids) => {
-      selectPages(selected.filter((selectedPage) => !ids.includes(selectedPage)))
-      if (active && ids.includes(active)) selectLayers([])
+      const store = useKoharuStore.getState()
+      const kept = store.selectedPages.filter((selectedPage) => !ids.includes(selectedPage))
+      if (kept.length !== store.selectedPages.length) {
+        const shown = queryClient.getQueryData<ProjectView | null>(projectKey)?.page ?? null
+        store.selectPages(
+          kept.length > 0 ? kept : shown && !ids.includes(shown) ? [shown] : [],
+        )
+      }
+      if (anchor.current !== null && ids.includes(anchor.current)) anchor.current = null
+      if (active && ids.includes(active)) store.selectLayers([])
     },
   })
 
@@ -532,7 +554,7 @@ export function PageRail() {
         </DndContext>
       )}
 
-      <div className='mt-auto flex shrink-0 items-center gap-1.5 border-t border-border/40 px-1.5 py-1.5'>
+      <div className='mt-auto flex shrink-0 items-center gap-1 border-t border-border/40 px-1.5 py-1.5'>
         <Tooltip>
           <TooltipTrigger
             render={

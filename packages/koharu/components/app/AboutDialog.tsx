@@ -72,6 +72,15 @@ export function AboutDialog({
               </dd>
             </>
           )}
+          {buildInfo?.localAheadOfBuild && buildInfo.localShortCommit && (
+            <>
+              <dt className='text-muted-foreground'>{t('about.localCheckout')}</dt>
+              <dd className='text-right font-mono font-medium'>
+                {buildInfo.localShortCommit}
+                {buildInfo.localDirty ? ` (${t('about.dirty')})` : ''}
+              </dd>
+            </>
+          )}
           {buildInfo?.upstreamBaseCommit && (
             <>
               <dt className='text-muted-foreground'>{t('about.upstreamBase')}</dt>

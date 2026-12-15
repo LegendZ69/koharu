@@ -7,8 +7,8 @@ use tauri_runtime_cef::CefRuntime;
 
 use super::Result;
 use crate::updates::{
-    BuildInfo, ChangelogDetails, CommitDetail, CommitInfo, LocalUpdateResult, ReleaseEntry,
-    RepoKind, UpdateDownloadEvent, UpdateManager, UpdateOverview,
+    BuildInfo, ChangelogDetails, CommitDetail, CommitInfo, LocalRebuildEvent, LocalUpdateResult,
+    ReleaseEntry, RepoKind, UpdateDownloadEvent, UpdateManager, UpdateOverview,
 };
 
 /// Returns compile-time version, git commit, branch, and bundle capabilities.
@@ -109,7 +109,7 @@ pub async fn load_more_commits(
     Ok(updates.load_more_commits(repo, page).await?)
 }
 
-/// Fetches and (when clean and fast-forwardable) pulls the selected remote in a local git checkout.
+/// Fetches and fast-forwards or merges the selected remote in a local git checkout.
 #[tauri::command]
 #[specta::specta]
 pub async fn sync_local_repo(
@@ -118,4 +118,17 @@ pub async fn sync_local_repo(
     repo: RepoKind,
 ) -> Result<LocalUpdateResult> {
     Ok(updates.sync_local_repo(&handle, repo).await?)
+}
+
+/// Optionally syncs `repo` in the local checkout and rebuilds/reinstalls the macOS app in-app,
+/// streaming build stage updates. Returns whether the app should relaunch afterward.
+#[tauri::command]
+#[specta::specta]
+pub async fn rebuild_local_app(
+    handle: AppHandle<CefRuntime>,
+    updates: State<'_, Arc<UpdateManager>>,
+    repo: Option<RepoKind>,
+    on_event: Channel<LocalRebuildEvent>,
+) -> Result<bool> {
+    Ok(updates.rebuild_local_app(&handle, repo, on_event).await?)
 }

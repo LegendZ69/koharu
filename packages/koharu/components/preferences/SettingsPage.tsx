@@ -174,9 +174,6 @@ export function SettingsPage() {
                 <PipelinePreferences
                   value={preferences.pipeline}
                   defaults={defaultPreferences?.pipeline}
-                  models={models}
-                  modelsLoading={modelsQuery.isFetching}
-                  onRefreshModels={() => void modelsQuery.refetch()}
                   onChange={(pipeline) => edit({ ...preferences, pipeline })}
                 />
               ) : (
@@ -232,6 +229,7 @@ export function SettingsPage() {
               {preferences ? (
                 <TypesettingPreferences
                   value={preferences.renderer}
+                  defaults={defaultPreferences?.renderer}
                   onChange={(renderer) => edit({ ...preferences, renderer })}
                 />
               ) : (
@@ -255,7 +253,7 @@ function AppearancePreferences() {
     ['system', Monitor],
   ] as const
   const themeModified = (theme ?? 'system') !== 'system'
-  const languageModified = i18n.language !== 'en-US'
+  const languageModified = (i18n.resolvedLanguage ?? i18n.language) !== 'en-US'
 
   return (
     <PreferencePage

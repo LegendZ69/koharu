@@ -9,7 +9,8 @@
     "commit": "Commit",
     "dirty": "değiştirildi",
     "upstreamBase": "Upstream tabanı",
-    "versionHistory": "Sürüm Geçmişi"
+    "versionHistory": "Sürüm Geçmişi",
+    "localCheckout": "Yerel depo"
   },
   "activity": {
     "dismiss": "Kapat",
@@ -74,7 +75,8 @@
     "allProviders": "Tüm sağlayıcılar…",
     "connect": "Bağla",
     "connectProviders": "Sağlayıcıları bağla",
-    "connectTitle": "Bir sağlayıcı bağla"
+    "connectTitle": "Bir sağlayıcı bağla",
+    "useModel": "{{model}} kullan"
   },
   "canvas": {
     "empty": "Başlamak için bir sayfa seçin.",
@@ -683,7 +685,7 @@
         "batchingDescription": "Birden fazla sayfayı tek çeviri isteğinde gruplar. Her sayfa kendi geri alma adımı olarak kaydedilir.",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "Çeviri seçenekleri",
-        "moreSettingsDescription": "Hedef dil, görsel algılama, akıl yürütme, toplu işleme, örnekleme, güvenlik filtreleri ve istemleri Çeviri ayarlarında yapılandırın."
+        "moreSettingsDescription": "Çeviri ayarlarında çeviri modelini, hedef dili, görsel analizi, akıl yürütmeyi, toplu işlemeyi, örneklemeyi, güvenlik filtrelerini ve istemleri yapılandırın."
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "{{count}} sayfanın tümü tamamlandı",
       "exported": "Dışa aktarıldı",
       "notExported": "Dışa aktarılmadı"
-    }
+    },
+    "locateInMangayomi": "Mangayomi'de Bul",
+    "readInMangayomi": "Mangayomi'de Oku"
   },
   "startup": {
     "description": "Yerel yapay zekâ çalışma zamanları yükleniyor ve çalışma alanı hazırlanıyor. İlk açılış biraz sürebilir.",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "Yerel depo eşitleniyor…",
       "syncingDescription": "Yerel kopyada {{repo}} alınıyor ve güncelleniyor…",
       "doneTitle": "Yerel depo eşitlendi",
-      "rebuildHint": "Yeni alınan commit’leri çalıştırmak için uygulamayı yeniden derleyin."
+      "rebuildHint": "Yeni alınan commit’leri çalıştırmak için uygulamayı yeniden derleyin.",
+      "upToDateTitle": "Depo güncel",
+      "skippedTitle": "Yerel senkronizasyon atlandı",
+      "conflictTitle": "Yerel senkronizasyon çakışması"
+    },
+    "reinstallLatest": "{{version}} sürümünü yeniden yükle",
+    "commitsAvailable": {
+      "title": "Güncellemeler mevcut",
+      "description": "{{count}} yeni commit mevcut",
+      "localAheadDescription": "Yerel depo ({{local}}) bu derlemeden ({{current}}) ileride. Uygulamak için yeniden derleyin.",
+      "localMismatch": "Çalışan derleme {{built}}, yerel depo ise {{local}}."
+    },
+    "rebuild": {
+      "title": "Uygulama yerel depodan güncelleniyor…",
+      "syncingStage": "Yerel depo senkronize ediliyor…",
+      "buildingStage": "Uygulama derleniyor ve yükleniyor…",
+      "syncAndUpdate": "Senkronize Et ve Güncelle",
+      "rebuildAndRelaunch": "Yeniden Derle ve Başlat"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "Daha fazla yükle",
     "loadingChangelog": "Tam değişiklik günlüğü yükleniyor…",
     "noFileChanges": "Bu aralıkta dosya değişikliği yok.",
-    "viewDiff": "Fark"
+    "viewDiff": "Fark",
+    "localCheckout": "Yerel {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

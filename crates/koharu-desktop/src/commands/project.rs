@@ -19,6 +19,13 @@ pub enum StartImportSource {
     Folder,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum MangayomiAction {
+    Locate,
+    Read,
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn list_projects(app: State<'_, Arc<App>>) -> Result<Vec<ProjectSummary>> {
@@ -212,6 +219,70 @@ pub fn reveal_project(
                 .map_err(anyhow::Error::from)?;
         }
     }
+    Ok(())
+}
+
+/// Opens a managed project in Better Mangayomi (falling back to Mangayomi or the
+/// system `mangayomi://` URL handler): `locate` jumps to the linked manga or
+/// Koharu Hub entry, while `read` opens the `.khr` project directly in
+/// Mangayomi's native reader (optionally at 0-based `page`).
+#[tauri::command]
+#[specta::specta]
+pub fn open_in_mangayomi(
+    handle: AppHandle<CefRuntime>,
+    app: State<'_, Arc<App>>,
+    name: String,
+    action: MangayomiAction,
+    page: Option<u32>,
+) -> Result<()> {
+    let path = app.library.file_path(&name)?;
+    let endpoint = match action {
+        MangayomiAction::Locate => "mangayomi://koharu/locate",
+        MangayomiAction::Read => "mangayomi://koharu/read",
+    };
+    let mut url = url::Url::parse(endpoint).map_err(anyhow::Error::from)?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("name", &name);
+        pairs.append_pair("path", &path.to_string_lossy());
+        if let Some(page) = page {
+            pairs.append_pair("page", &page.to_string());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/Applications/Better Mangayomi.app"),
+            PathBuf::from("/Applications/Mangayomi.app"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            candidates.insert(1, home.join("Applications/Better Mangayomi.app"));
+            candidates.push(home.join("Applications/Mangayomi.app"));
+        }
+        if let Some(bundle) = candidates.into_iter().find(|candidate| candidate.is_dir()) {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("-a")
+                .arg(&bundle)
+                .arg(url.as_str())
+                .status()
+                .map_err(anyhow::Error::from)?;
+            if !status.success() {
+                return Err(anyhow::anyhow!(
+                    "failed to open {} with {}",
+                    bundle.display(),
+                    url.as_str()
+                )
+                .into());
+            }
+            return Ok(());
+        }
+    }
+
+    handle
+        .opener()
+        .open_url(url.as_str(), None::<&str>)
+        .map_err(anyhow::Error::from)?;
     Ok(())
 }
 

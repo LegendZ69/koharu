@@ -131,12 +131,21 @@ describe('StartView', () => {
       .spyOn(commands, 'duplicateProject')
       .mockResolvedValue('Uramichi Fudousan 2')
     const reveal = vi.spyOn(commands, 'revealProject').mockResolvedValue(null)
+    const openInMangayomi = vi.spyOn(commands, 'openInMangayomi').mockResolvedValue(null)
     renderStartView()
 
     expect(await screen.findByText('Uramichi Fudousan')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Open in New Window' }))
     await waitFor(() => expect(newWindow).toHaveBeenCalledWith('Uramichi Fudousan'))
+
+    await user.click(screen.getByRole('button', { name: 'Read in Mangayomi' }))
+    await waitFor(() => expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'read', null))
+
+    await user.click(screen.getByRole('button', { name: 'Locate in Mangayomi' }))
+    await waitFor(() =>
+      expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'locate', null),
+    )
 
     await user.click(screen.getByRole('button', { name: 'Duplicate' }))
     await waitFor(() => expect(duplicate).toHaveBeenCalledWith('Uramichi Fudousan', null))

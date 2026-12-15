@@ -76,6 +76,12 @@ function overview(overrides: Partial<UpdateOverview> = {}): UpdateOverview {
       isDev: false,
       workspaceDir: null,
       hasLocalGit: false,
+      localCommit: null,
+      localShortCommit: null,
+      localBranch: null,
+      localUpstreamBaseCommit: null,
+      localDirty: false,
+      localAheadOfBuild: false,
     },
     fork: {
       repo: 'fork',
@@ -210,8 +216,15 @@ describe('updater', () => {
     expect(nativeOpenUrl).toHaveBeenCalledWith('https://example.com/changelog')
   })
 
-  it('shows commit checks for both fork and upstream when no newer release exists', async () => {
-    const base = overview()
+  it('shows commit checks, inline full changelog, and in-app local update when new commits exist', async () => {
+    const user = userEvent.setup()
+    const base = overview({
+      build: {
+        ...overview().build,
+        workspaceDir: '/tmp/koharu',
+        hasLocalGit: true,
+      },
+    })
     vi.spyOn(commands, 'checkUpdates').mockResolvedValue({
       ...base,
       fork: {
@@ -220,16 +233,6 @@ describe('updater', () => {
         releases: [],
       },
     })
-
-    render(<Updater />)
-    await act(async () => {
-      await checkForUpdates(true)
-    })
-
-    expect(await screen.findByRole('heading', { name: 'You’re up to date' })).toBeInTheDocument()
-    expect(screen.getByText('2 new commits')).toBeInTheDocument()
-    expect(screen.getByText('Up to date')).toBeInTheDocument()
-
     const changelogSpy = vi.spyOn(commands, 'getUpdateChangelog').mockResolvedValue({
       repo: 'fork',
       baseRef: '1111111',
@@ -253,16 +256,35 @@ describe('updater', () => {
       ],
       truncated: false,
     })
+    const rebuildSpy = vi.spyOn(commands, 'rebuildLocalApp').mockImplementation(async (_, ch) => {
+      ch.onmessage?.({ event: 'stage', data: { message: 'Building app…' } })
+      ch.onmessage?.({ event: 'finished' })
+      return true
+    })
 
-    fireEvent.click(screen.getByRole('button', { name: /Full changelog/i }))
+    render(<Updater />)
+    await act(async () => {
+      await checkForUpdates(true)
+    })
+
+    expect(await screen.findByRole('heading', { name: 'Updates available' })).toBeInTheDocument()
+    expect(screen.getByText('2 new commits')).toBeInTheDocument()
+    expect(screen.getByText('Up to date')).toBeInTheDocument()
+
+    // Full changelog loads automatically inline inside Check for Updates without leaving the dialog
     await waitFor(() => expect(changelogSpy).toHaveBeenCalledWith('fork', null, null))
     expect(nativeOpenUrl).not.toHaveBeenCalled()
     expect(await screen.findByText(/2 commits/)).toBeInTheDocument()
 
-    // Switch to Files sub-tab and inspect unified diff in-app
-    fireEvent.click(screen.getByRole('button', { name: /Files \(1\)/i }))
+    // Switch to Files sub-tab and inspect unified diff inline inside Check for Updates
+    await user.click(screen.getByRole('button', { name: /Files \(1\)/i }))
     expect(await screen.findByText('crates/koharu-scene/src/history.rs')).toBeInTheDocument()
     expect(screen.getByText('+pub struct StepDiff {}')).toBeInTheDocument()
+
+    // Trigger in-app Sync & Update directly from Check for Updates
+    await user.click(screen.getByRole('button', { name: /Sync & Update App/i }))
+    await waitFor(() => expect(rebuildSpy).toHaveBeenCalledWith('fork', expect.anything()))
+    await waitFor(() => expect(nativeRelaunch).toHaveBeenCalledTimes(1))
   })
 
   it('displays version history for releases and commits and installs updates in-app', async () => {
@@ -415,10 +437,12 @@ describe('updater', () => {
         return '/tmp/Downloads/Koharu_0.118.0_aarch64.app.tar.gz'
       })
     const syncSpy = vi.spyOn(commands, 'syncLocalRepo').mockResolvedValue({
+      status: 'updated',
       updated: true,
       summary: 'Fast-forwarded better-koharu by 2 commits.',
       previousCommit: '1111111111111111111111111111111111111111',
       newCommit: 'abcdef1234567890abcdef1234567890abcdef12',
+      remoteCommit: 'abcdef1234567890abcdef1234567890abcdef12',
       needsRebuild: true,
     })
 

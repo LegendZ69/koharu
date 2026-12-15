@@ -177,6 +177,14 @@ export type BuildInfo = {
 	workspaceDir: string | null,
 	/**  Whether local git fetch/pull/changelog operations are available. */
 	hasLocalGit: boolean,
+	/**  Live HEAD commit in `workspace_dir` (may be ahead of the compiled-in `commit` after sync). */
+	localCommit: string | null,
+	localShortCommit: string | null,
+	localBranch: string | null,
+	localUpstreamBaseCommit: string | null,
+	localDirty: boolean,
+	/**  True when the local git checkout's HEAD differs from the compiled-in build commit. */
+	localAheadOfBuild: boolean,
 };
 
 /**
@@ -791,13 +799,23 @@ export type Loading = {
 	error: string | null,
 };
 
+export type LocalRebuildEvent = { event: "stage"; data: {
+	message: string,
+} } | { event: "finished" };
+
+export type LocalSyncStatus = "updated" | "upToDate" | "skippedDirty" | "conflict";
+
 export type LocalUpdateResult = {
+	status: LocalSyncStatus,
 	updated: boolean,
 	summary: string,
 	previousCommit: string | null,
 	newCommit: string | null,
+	remoteCommit: string | null,
 	needsRebuild: boolean,
 };
+
+export type MangayomiAction = "locate" | "read";
 
 /**
  *  Grey pixels that limit its parent's visibility, as Photoshop's and Clip
@@ -1722,6 +1740,8 @@ renameProject: (name: string, newName: string) => runner("rename_project", (opti
 duplicateProject: (name: string, newName: string | null) => runner("duplicate_project", (options) => invoke<string>("duplicate_project", { name, newName }, options)),
 /** Reveals a project file in the system file manager, or opens the projects folder when `name` is omitted. */
 revealProject: (name: string | null) => runner("reveal_project", (options) => invoke<null>("reveal_project", { name }, options)),
+/** Opens a managed project in Better Mangayomi (falling back to Mangayomi or the system `mangayomi://` URL handler): `locate` jumps to the linked manga or Koharu Hub entry, while `read` opens the `.khr` project directly in Mangayomi's native reader (optionally at 0-based `page`). */
+openInMangayomi: (name: string, action: MangayomiAction, page: number | null) => runner("open_in_mangayomi", (options) => invoke<null>("open_in_mangayomi", { name, action, page }, options)),
 /** Opens dropped `.khr` projects or creates/opens a project from dropped images, archives, PDFs, or folders and imports them into the calling window. */
 openPaths: (paths: string[]) => runner("open_paths", (options) => invoke<null>("open_paths", { paths }, options)),
 close: () => runner("close", (options) => invoke<null>("close", {  }, options)),
@@ -1857,8 +1877,10 @@ getCommitDetail: (repo: RepoKind, sha: string) => runner("get_commit_detail", (o
 loadMoreReleases: (repo: RepoKind, page: number) => runner("load_more_releases", (options) => invoke<ReleaseEntry[]>("load_more_releases", { repo, page }, options)),
 /** Loads additional paginated commits in-app. */
 loadMoreCommits: (repo: RepoKind, page: number) => runner("load_more_commits", (options) => invoke<CommitInfo[]>("load_more_commits", { repo, page }, options)),
-/** Fetches and (when clean and fast-forwardable) pulls the selected remote in a local git checkout. */
+/** Fetches and fast-forwards or merges the selected remote in a local git checkout. */
 syncLocalRepo: (repo: RepoKind) => runner("sync_local_repo", (options) => invoke<LocalUpdateResult>("sync_local_repo", { repo }, options)),
+/** Optionally syncs `repo` in the local checkout and rebuilds/reinstalls the macOS app in-app, streaming build stage updates. Returns whether the app should relaunch afterward. */
+rebuildLocalApp: (repo: RepoKind | null, onEvent: Channel<LocalRebuildEvent>) => runner("rebuild_local_app", (options) => invoke<boolean>("rebuild_local_app", { repo, onEvent }, options)),
 /** Returns the latest sampled system resources snapshot (CPU, RAM, GPU/VRAM, loaded models). */
 getSystemResources: () => runner("get_system_resources", (options) => invoke<SystemResources>("get_system_resources", {  }, options)),
 }

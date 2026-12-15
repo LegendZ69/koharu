@@ -9,7 +9,8 @@
     "commit": "提交",
     "dirty": "已修改",
     "upstreamBase": "上游基準",
-    "versionHistory": "版本歷史"
+    "versionHistory": "版本歷史",
+    "localCheckout": "本機儲存庫"
   },
   "activity": {
     "dismiss": "關閉",
@@ -74,7 +75,8 @@
     "allProviders": "全部提供商…",
     "connect": "連線",
     "connectProviders": "連線提供商",
-    "connectTitle": "連線提供商"
+    "connectTitle": "連線提供商",
+    "useModel": "使用 {{model}}"
   },
   "canvas": {
     "empty": "請選擇頁面以開始。",
@@ -683,7 +685,7 @@
         "batchingDescription": "將多頁合併至單一翻譯請求。每頁仍會各自建立復原步驟。",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "翻譯選項",
-        "moreSettingsDescription": "可在「翻譯」設定中調整目標語言、視覺、推理、批次處理、取樣參數、安全篩選與提示詞。"
+        "moreSettingsDescription": "在「翻譯」設定中設定翻譯模型、目標語言、視覺、推理、批次處理、取樣、安全篩選器與提示詞。"
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "全部 {{count}} 頁已完成",
       "exported": "已匯出",
       "notExported": "未匯出"
-    }
+    },
+    "locateInMangayomi": "在 Mangayomi 中定位",
+    "readInMangayomi": "在 Mangayomi 中閱讀"
   },
   "startup": {
     "description": "正在載入本機 AI 執行環境並準備工作區。首次啟動可能需要一些時間。",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "正在同步本機儲存庫…",
       "syncingDescription": "正在本機儲存庫中擷取並更新 {{repo}}…",
       "doneTitle": "本機儲存庫已同步",
-      "rebuildHint": "請重新建置應用程式以執行最新擷取的提交。"
+      "rebuildHint": "請重新建置應用程式以執行最新擷取的提交。",
+      "upToDateTitle": "本機儲存庫已是最新",
+      "skippedTitle": "已略過本機同步",
+      "conflictTitle": "本機同步發生衝突"
+    },
+    "reinstallLatest": "重新安裝 {{version}}",
+    "commitsAvailable": {
+      "title": "有可用更新",
+      "description": "有 {{count}} 個新提交可用",
+      "localAheadDescription": "本機儲存庫（{{local}}）領先於目前建置（{{current}}）。請重新建置以套用更新。",
+      "localMismatch": "目前執行建置為 {{built}}，而本機儲存庫位於 {{local}}。"
+    },
+    "rebuild": {
+      "title": "正在從本機儲存庫更新應用程式…",
+      "syncingStage": "正在同步本機儲存庫…",
+      "buildingStage": "正在建置並安裝應用程式…",
+      "syncAndUpdate": "同步並更新應用程式",
+      "rebuildAndRelaunch": "重新建置並重啟"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "載入更多",
     "loadingChangelog": "正在載入完整更新日誌…",
     "noFileChanges": "此範圍內沒有檔案變更。",
-    "viewDiff": "檢視差異"
+    "viewDiff": "檢視差異",
+    "localCheckout": "本機 {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

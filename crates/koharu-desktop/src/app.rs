@@ -4,7 +4,7 @@
 //! opening it from another window focuses the window that holds it.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -106,6 +106,9 @@ pub struct Project {
     since_run: RunId,
     /// The page the canvas shows; `None` when the project has none.
     pub page: Option<PageId>,
+    /// Last settled page order, so removing the shown page steps to its
+    /// neighbor instead of jumping back to the first page.
+    pub(crate) page_order: Vec<PageId>,
     /// The page facing it, while the reader shows a two-page spread.
     pub facing: Option<FacingPage>,
     /// The conversation with the agent, on the model it was made with.
@@ -594,7 +597,8 @@ impl App {
         let ws = self.workspace(label);
         let project_id = session.id();
         let since_run = self.pipeline.next_run_id();
-        let page = session.project().pages().next().map(|page| page.id);
+        let page_order: Vec<PageId> = session.project().pages().map(|page| page.id).collect();
+        let page = page_order.first().copied();
         let relay = self.relay(label.to_owned(), session.subscribe());
         let session = Arc::new(Mutex::new(session));
         ws.screen.set_canvas(Some(Canvas::new(
@@ -609,6 +613,7 @@ impl App {
                 session,
                 since_run,
                 page,
+                page_order,
                 facing: None,
                 conversation: None,
                 run: None,
@@ -820,10 +825,14 @@ impl App {
             let mut project = ws.project.lock();
             let project = project.as_mut()?;
             let pages = project.session.lock().project();
-            let moved = project.page.is_none_or(|page| pages.page(page).is_err());
-            if moved {
-                project.page = pages.pages().next().map(|page| page.id);
+            let order: Vec<PageId> = pages.pages().map(|page| page.id).collect();
+            let previous = project.page;
+            let missing = previous.is_none_or(|page| pages.page(page).is_err());
+            if missing {
+                project.page = next_page(previous, &project.page_order, &order);
             }
+            project.page_order = order;
+            let moved = project.page != previous;
             if moved
                 || project
                     .facing
@@ -957,6 +966,36 @@ impl App {
     }
 }
 
+/// Picks the replacement page when `previous` is no longer in `new_order`:
+/// prefers the first surviving page after `previous` in `old_order`, then the
+/// nearest surviving page before it, and falls back to the first page.
+fn next_page(
+    previous: Option<PageId>,
+    old_order: &[PageId],
+    new_order: &[PageId],
+) -> Option<PageId> {
+    let Some(previous) = previous else {
+        return new_order.first().copied();
+    };
+    if let Some(index) = old_order.iter().position(|&id| id == previous) {
+        let surviving: HashSet<PageId> = new_order.iter().copied().collect();
+        if let Some(&after) = old_order[index + 1..]
+            .iter()
+            .find(|id| surviving.contains(id))
+        {
+            return Some(after);
+        }
+        if let Some(&before) = old_order[..index]
+            .iter()
+            .rev()
+            .find(|id| surviving.contains(id))
+        {
+            return Some(before);
+        }
+    }
+    new_order.first().copied()
+}
+
 fn event_run(event: &PipelineEvent) -> RunId {
     match *event {
         PipelineEvent::Queued { run, .. }
@@ -966,5 +1005,54 @@ fn event_run(event: &PipelineEvent) -> RunId {
         | PipelineEvent::Finished { run, .. }
         | PipelineEvent::Failed { run, .. }
         | PipelineEvent::Ended { run, .. } => run,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(count: usize) -> Vec<PageId> {
+        (0..count)
+            .map(|i| PageId(koharu_scene::Uuid::from_u128(i as u128 + 1)))
+            .collect()
+    }
+
+    #[test]
+    fn next_page_keeps_position_on_delete_and_falls_back_to_previous_at_end() {
+        let pages = ids(5);
+        // Deleting the active middle page advances to the next page in its slot.
+        let without_middle = vec![pages[0], pages[1], pages[3], pages[4]];
+        assert_eq!(
+            next_page(Some(pages[2]), &pages, &without_middle),
+            Some(pages[3])
+        );
+
+        // Deleting the last page steps back to the new last page.
+        let without_last = vec![pages[0], pages[1], pages[2], pages[3]];
+        assert_eq!(
+            next_page(Some(pages[4]), &pages, &without_last),
+            Some(pages[3])
+        );
+
+        // Deleting a range containing the active page lands on the next surviving page.
+        let without_mid_range = vec![pages[0], pages[4]];
+        assert_eq!(
+            next_page(Some(pages[2]), &pages, &without_mid_range),
+            Some(pages[4])
+        );
+
+        // Deleting the active page and everything after it steps back to the nearest surviving page.
+        let without_tail = vec![pages[0], pages[1]];
+        assert_eq!(
+            next_page(Some(pages[2]), &pages, &without_tail),
+            Some(pages[1])
+        );
+
+        // Deleting every page leaves no active page.
+        assert_eq!(next_page(Some(pages[2]), &pages, &[]), None);
+
+        // Importing into an empty project selects the first page.
+        assert_eq!(next_page(None, &[], &pages), Some(pages[0]));
     }
 }

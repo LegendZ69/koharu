@@ -9,7 +9,8 @@
     "commit": "提交",
     "dirty": "已修改",
     "upstreamBase": "上游基线",
-    "versionHistory": "版本历史"
+    "versionHistory": "版本历史",
+    "localCheckout": "本地仓库"
   },
   "activity": {
     "dismiss": "关闭",
@@ -74,7 +75,8 @@
     "allProviders": "全部提供商…",
     "connect": "连接",
     "connectProviders": "连接提供商",
-    "connectTitle": "连接提供商"
+    "connectTitle": "连接提供商",
+    "useModel": "使用 {{model}}"
   },
   "canvas": {
     "empty": "请选择页面以开始。",
@@ -683,7 +685,7 @@
         "batchingDescription": "将多页合并到一次翻译请求中。每页仍会作为独立的撤销步骤保存。",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "翻译选项",
-        "moreSettingsDescription": "可在“翻译”设置中配置目标语言、视觉、推理、批处理、采样参数、安全过滤与提示词。"
+        "moreSettingsDescription": "在“翻译”设置中配置翻译模型、目标语言、视觉、推理、批处理、采样、安全过滤器和提示词。"
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "全部 {{count}} 页已完成",
       "exported": "已导出",
       "notExported": "未导出"
-    }
+    },
+    "locateInMangayomi": "在 Mangayomi 中定位",
+    "readInMangayomi": "在 Mangayomi 中阅读"
   },
   "startup": {
     "description": "正在加载本地 AI 运行时并准备工作区。首次启动可能需要一些时间。",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "正在同步本地仓库…",
       "syncingDescription": "正在本地仓库中获取并更新 {{repo}}…",
       "doneTitle": "本地仓库已同步",
-      "rebuildHint": "请重新构建应用以运行最新获取的提交。"
+      "rebuildHint": "请重新构建应用以运行最新获取的提交。",
+      "upToDateTitle": "本地仓库已是最新",
+      "skippedTitle": "已跳过本地同步",
+      "conflictTitle": "本地同步存在冲突"
+    },
+    "reinstallLatest": "重新安装 {{version}}",
+    "commitsAvailable": {
+      "title": "有可用更新",
+      "description": "有 {{count}} 个新提交可用",
+      "localAheadDescription": "本地仓库（{{local}}）领先于当前构建（{{current}}）。请重新构建以应用更新。",
+      "localMismatch": "当前运行构建为 {{built}}，而本地仓库位于 {{local}}。"
+    },
+    "rebuild": {
+      "title": "正在从本地仓库更新应用…",
+      "syncingStage": "正在同步本地仓库…",
+      "buildingStage": "正在构建并安装应用…",
+      "syncAndUpdate": "同步并更新应用",
+      "rebuildAndRelaunch": "重新构建并重启"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "加载更多",
     "loadingChangelog": "正在加载完整更新日志…",
     "noFileChanges": "此范围内没有文件变更。",
-    "viewDiff": "查看差异"
+    "viewDiff": "查看差异",
+    "localCheckout": "本地 {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

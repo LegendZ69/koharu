@@ -9,7 +9,8 @@
     "commit": "コミット",
     "dirty": "変更あり",
     "upstreamBase": "上流ベース",
-    "versionHistory": "バージョン履歴"
+    "versionHistory": "バージョン履歴",
+    "localCheckout": "ローカルリポジトリ"
   },
   "activity": {
     "dismiss": "閉じる",
@@ -74,7 +75,8 @@
     "allProviders": "すべてのプロバイダー…",
     "connect": "接続",
     "connectProviders": "プロバイダーを接続",
-    "connectTitle": "プロバイダーを接続"
+    "connectTitle": "プロバイダーを接続",
+    "useModel": "{{model}}を使用"
   },
   "canvas": {
     "empty": "ページを選択して開始します。",
@@ -683,7 +685,7 @@
         "batchingDescription": "複数ページをまとめて1回の翻訳リクエストで送信します。各ページは個別の元に戻す履歴として記録されます。",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "翻訳オプション",
-        "moreSettingsDescription": "翻訳先言語、ビジョン、推論、バッチ処理、サンプリング、安全フィルター、プロンプトは「翻訳」タブで設定できます。"
+        "moreSettingsDescription": "翻訳モデル、翻訳先言語、ビジョン、推論、バッチ処理、サンプリング、セーフティフィルター、プロンプトは「翻訳」設定で構成します。"
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "全 {{count}} ページ完了",
       "exported": "書き出し済み",
       "notExported": "未書き出し"
-    }
+    },
+    "locateInMangayomi": "Mangayomi で場所を表示",
+    "readInMangayomi": "Mangayomi で読む"
   },
   "startup": {
     "description": "ローカル AI ランタイムを読み込み、ワークスペースを準備しています。初回起動には少し時間がかかる場合があります。",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "ローカルリポジトリを同期中…",
       "syncingDescription": "ローカルチェックアウトで {{repo}} を取得・更新しています…",
       "doneTitle": "ローカルリポジトリを同期しました",
-      "rebuildHint": "新しく取得したコミットを実行するにはアプリを再ビルドしてください。"
+      "rebuildHint": "新しく取得したコミットを実行するにはアプリを再ビルドしてください。",
+      "upToDateTitle": "リポジトリは最新です",
+      "skippedTitle": "ローカル同期をスキップしました",
+      "conflictTitle": "ローカル同期で競合が発生しました"
+    },
+    "reinstallLatest": "{{version}} を再インストール",
+    "commitsAvailable": {
+      "title": "利用可能な更新があります",
+      "description": "{{count}} 件の新しいコミットがあります",
+      "localAheadDescription": "ローカルチェックアウト（{{local}}）が現在のビルド（{{current}}）より進んでいます。反映するには再ビルドしてください。",
+      "localMismatch": "実行中のビルドは {{built}} ですが、ローカルチェックアウトは {{local}} です。"
+    },
+    "rebuild": {
+      "title": "ローカルチェックアウトからアプリを更新中…",
+      "syncingStage": "ローカルリポジトリを同期中…",
+      "buildingStage": "アプリをビルドしてインストール中…",
+      "syncAndUpdate": "同期してアプリを更新",
+      "rebuildAndRelaunch": "再ビルドして再起動"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "さらに読み込む",
     "loadingChangelog": "完全な変更履歴を読み込み中…",
     "noFileChanges": "この範囲にファイル変更はありません。",
-    "viewDiff": "差分"
+    "viewDiff": "差分",
+    "localCheckout": "ローカル {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

@@ -141,6 +141,14 @@ impl TokenStore for Secrets {
 #[derive(specta::Type)]
 pub struct Providers(pub BTreeMap<String, Endpoint>);
 
+impl Providers {
+    /// Drops entries that carry no active endpoint override so empty TOML tables
+    /// (such as `[providers.minimax]`) don't look like configured overrides.
+    pub fn prune_empty(&mut self) {
+        self.0.retain(|_, endpoint| !endpoint.is_empty());
+    }
+}
+
 impl koharu_config::Section for Providers {
     const NAME: &'static str = "providers";
 }
@@ -166,6 +174,21 @@ pub struct Endpoint {
     /// The Google Cloud location for Vertex AI, such as `global` or `us-central1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+}
+
+impl Endpoint {
+    pub fn is_empty(&self) -> bool {
+        self.base_url.is_none()
+            && self.context_window.is_none()
+            && self
+                .project
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            && self
+                .location
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+    }
 }
 
 /// The `[providers]` entry for `vendor`, if set.

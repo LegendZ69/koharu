@@ -380,17 +380,17 @@ function RuntimeSelector({
           </MenuPanel>
         )}
 
-        {view === 'output' && translator && (
+        {view === 'output' && (
           <OutputPicker
-            targetLanguage={translator.target ?? 'en'}
-            disabled={saveOutput.isPending}
+            targetLanguage={translator?.target ?? 'en'}
+            disabled={!preferences || saveOutput.isPending}
             saving={saveOutput.isPending}
             onBack={() => setView('root')}
             onChange={chooseOutput}
           />
         )}
 
-        {view === 'batching' && translator && (
+        {view === 'batching' && (
           <MenuPanel title={t('inference.batching')} onBack={() => setView('root')}>
             <div className='grid min-w-0 gap-0.5'>
               {batchModes.map((mode) => (
@@ -400,7 +400,7 @@ function RuntimeSelector({
                   label={t(`settings.pipeline.translator.batchModes.${mode}`)}
                   detail={t(`settings.translation.batchingModeDescriptions.${mode}`)}
                   selected={batching.mode === mode}
-                  disabled={saveBatching.isPending}
+                  disabled={!preferences || saveBatching.isPending}
                   onSelect={chooseBatching}
                 />
               ))}

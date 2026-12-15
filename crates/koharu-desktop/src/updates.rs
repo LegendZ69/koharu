@@ -4,10 +4,11 @@
 
 use std::{
     collections::HashMap,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::{Component, Path, PathBuf},
-    sync::{LazyLock, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    sync::LazyLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -79,6 +80,14 @@ pub struct BuildInfo {
     pub workspace_dir: Option<String>,
     /// Whether local git fetch/pull/changelog operations are available.
     pub has_local_git: bool,
+    /// Live HEAD commit in `workspace_dir` (may be ahead of the compiled-in `commit` after sync).
+    pub local_commit: Option<String>,
+    pub local_short_commit: Option<String>,
+    pub local_branch: Option<String>,
+    pub local_upstream_base_commit: Option<String>,
+    pub local_dirty: bool,
+    /// True when the local git checkout's HEAD differs from the compiled-in build commit.
+    pub local_ahead_of_build: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -120,14 +129,32 @@ pub struct ChangelogDetails {
     pub truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalSyncStatus {
+    Updated,
+    UpToDate,
+    SkippedDirty,
+    Conflict,
+}
+
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalUpdateResult {
+    pub status: LocalSyncStatus,
     pub updated: bool,
     pub summary: String,
     pub previous_commit: Option<String>,
     pub new_commit: Option<String>,
+    pub remote_commit: Option<String>,
     pub needs_rebuild: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+pub enum LocalRebuildEvent {
+    Stage { message: String },
+    Finished,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -525,10 +552,18 @@ impl UpdateManager {
             Err(_) => Vec::new(),
         };
 
-        let filtered_releases: Vec<ReleaseEntry> = all_releases
-            .into_iter()
-            .filter(|r| r.is_newer_semver || r.is_update_candidate)
-            .collect();
+        let filtered_releases: Vec<ReleaseEntry> = {
+            let newer: Vec<ReleaseEntry> = all_releases
+                .iter()
+                .filter(|r| r.is_newer_semver || r.is_update_candidate)
+                .cloned()
+                .collect();
+            if !newer.is_empty() {
+                newer
+            } else {
+                all_releases.into_iter().take(5).collect()
+            }
+        };
 
         match compare_res {
             Ok(cmp) => {
@@ -682,7 +717,7 @@ impl UpdateManager {
     }
 
     /// Fetches `origin` or `upstream` in a local source checkout and fast-forwards
-    /// when the working tree is clean and fast-forwardable.
+    /// or merges the remote branch when the working tree is clean.
     pub async fn sync_local_repo<R: Runtime>(
         &self,
         handle: &AppHandle<R>,
@@ -691,7 +726,9 @@ impl UpdateManager {
         let build = current_build_info(handle);
         let dir = build
             .workspace_dir
+            .clone()
             .context("this build is not running from a local git checkout")?;
+        let built_commit = build.commit.clone();
         let remote = match repo {
             RepoKind::Fork => "origin",
             RepoKind::Upstream => "upstream",
@@ -699,52 +736,136 @@ impl UpdateManager {
         let (_, _, branch) = repo.owner_repo();
         let result = tokio::task::spawn_blocking(move || -> Result<LocalUpdateResult> {
             let root = Path::new(&dir);
-            let prev = run_git(root, &["rev-parse", "--short=7", "HEAD"]).ok();
-            run_git(root, &["fetch", remote, branch])
+            let prev_full = run_git(root, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned());
+            let prev = prev_full
+                .as_deref()
+                .map(|sha| sha.chars().take(7).collect::<String>());
+            let current_branch = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HEAD".to_owned());
+            let target = format!("{remote}/{branch}");
+            let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+            run_git(root, &["fetch", remote, "--tags", &refspec])
                 .with_context(|| format!("git fetch {remote} {branch} failed"))?;
+            let remote_full = run_git(root, &["rev-parse", &target])
+                .ok()
+                .map(|s| s.trim().to_owned());
+            let remote_short = remote_full
+                .as_deref()
+                .map(|sha| sha.chars().take(7).collect::<String>());
+
+            let already_merged = run_git(root, &["merge-base", "--is-ancestor", &target, "HEAD"])
+                .is_ok();
+            let build_differs = |head_sha: Option<&str>| {
+                matches!(
+                    (built_commit.as_deref(), head_sha),
+                    (Some(b), Some(h)) if !sha_matches(b, h)
+                )
+            };
+
+            if already_merged {
+                let needs_rebuild = build_differs(prev_full.as_deref());
+                let summary = if needs_rebuild {
+                    format!(
+                        "Local repository is already up to date with {target} ({}), ahead of the running build. Rebuild to apply.",
+                        prev.as_deref().unwrap_or(&target)
+                    )
+                } else {
+                    format!(
+                        "Already up to date with {target} ({}).",
+                        remote_short.as_deref().unwrap_or(&target)
+                    )
+                };
+                return Ok(LocalUpdateResult {
+                    status: LocalSyncStatus::UpToDate,
+                    updated: false,
+                    summary,
+                    previous_commit: prev.clone(),
+                    new_commit: prev,
+                    remote_commit: remote_short,
+                    needs_rebuild,
+                });
+            }
+
             let dirty = !run_git(root, &["status", "--porcelain", "--untracked-files=no"])
                 .unwrap_or_default()
                 .trim()
                 .is_empty();
             if dirty {
                 return Ok(LocalUpdateResult {
+                    status: LocalSyncStatus::SkippedDirty,
                     updated: false,
                     summary: format!(
-                        "Fetched {remote}/{branch}. Working tree has uncommitted changes, so fast-forward pull was skipped."
+                        "Fetched {target} ({}), but working tree has uncommitted tracked changes so merging was skipped. Commit or stash local changes first.",
+                        remote_short.as_deref().unwrap_or(&target)
                     ),
                     previous_commit: prev.clone(),
                     new_commit: prev,
+                    remote_commit: remote_short,
                     needs_rebuild: false,
                 });
             }
-            let target = format!("{remote}/{branch}");
+
             let ff = run_git(root, &["merge", "--ff-only", &target]);
-            let after = run_git(root, &["rev-parse", "--short=7", "HEAD"]).ok();
-            match ff {
-                Ok(_) if prev != after => Ok(LocalUpdateResult {
+            let merged = if ff.is_ok() {
+                Ok("Fast-forwarded")
+            } else {
+                match run_git(root, &["merge", "--no-edit", &target]) {
+                    Ok(_) => Ok("Merged"),
+                    Err(err) => {
+                        let _ = run_git(root, &["merge", "--abort"]);
+                        Err(err)
+                    }
+                }
+            };
+
+            let after_full = run_git(root, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned());
+            let after = after_full
+                .as_deref()
+                .map(|sha| sha.chars().take(7).collect::<String>());
+
+            match merged {
+                Ok(verb) if prev_full != after_full => Ok(LocalUpdateResult {
+                    status: LocalSyncStatus::Updated,
                     updated: true,
                     summary: format!(
-                        "Fast-forwarded to {} ({target}). Rebuild the app to run the updated code.",
+                        "{verb} {target} ({}) into {current_branch} ({}). Rebuild the app to run the updated code.",
+                        remote_short.as_deref().unwrap_or(&target),
                         after.as_deref().unwrap_or(&target)
                     ),
                     previous_commit: prev,
                     new_commit: after,
+                    remote_commit: remote_short,
                     needs_rebuild: true,
                 }),
-                Ok(_) => Ok(LocalUpdateResult {
-                    updated: false,
-                    summary: format!("Already up to date with {target}."),
-                    previous_commit: prev,
-                    new_commit: after,
-                    needs_rebuild: false,
-                }),
+                Ok(_) => {
+                    let needs_rebuild = build_differs(after_full.as_deref());
+                    Ok(LocalUpdateResult {
+                        status: LocalSyncStatus::UpToDate,
+                        updated: false,
+                        summary: format!("Already up to date with {target}."),
+                        previous_commit: prev,
+                        new_commit: after,
+                        remote_commit: remote_short,
+                        needs_rebuild,
+                    })
+                }
                 Err(_) => Ok(LocalUpdateResult {
+                    status: LocalSyncStatus::Conflict,
                     updated: false,
                     summary: format!(
-                        "Fetched {target}. Branch has diverged from {target} and cannot be fast-forwarded automatically."
+                        "Fetched {target} ({}), but automatic merge into {current_branch} had conflicts and was aborted. Resolve conflicts in git and rebuild.",
+                        remote_short.as_deref().unwrap_or(&target)
                     ),
                     previous_commit: prev,
                     new_commit: after,
+                    remote_commit: remote_short,
                     needs_rebuild: false,
                 }),
             }
@@ -753,6 +874,173 @@ impl UpdateManager {
         *self.cache.lock().await = None;
         Ok(result)
     }
+
+    /// Optionally syncs `repo` in the local checkout, then runs `scripts/rebuild-install.sh`
+    /// in-app to build and replace the current macOS `.app` bundle, streaming progress stages.
+    pub async fn rebuild_local_app<R: Runtime>(
+        &self,
+        handle: &AppHandle<R>,
+        repo: Option<RepoKind>,
+        on_event: Channel<LocalRebuildEvent>,
+    ) -> Result<bool> {
+        let build = current_build_info(handle);
+        let dir = build
+            .workspace_dir
+            .clone()
+            .context("this build is not running from a local git checkout")?;
+
+        if let Some(target_repo) = repo {
+            let _ = on_event.send(LocalRebuildEvent::Stage {
+                message: format!("Syncing {} in local repository…", target_repo.slug()),
+            });
+            let sync = self.sync_local_repo(handle, target_repo).await?;
+            match sync.status {
+                LocalSyncStatus::SkippedDirty | LocalSyncStatus::Conflict => {
+                    bail!("{}", sync.summary);
+                }
+                LocalSyncStatus::Updated | LocalSyncStatus::UpToDate => {}
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dir, on_event);
+            bail!("in-app source rebuild is currently supported on macOS");
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let script = Path::new(&dir).join("scripts").join("rebuild-install.sh");
+            ensure!(
+                script.is_file(),
+                "rebuild script not found at {}",
+                script.display()
+            );
+
+            let (app_name, bundle_id, install_dir) = detect_macos_bundle_target();
+            let _ = on_event.send(LocalRebuildEvent::Stage {
+                message: format!("Rebuilding {app_name} from local checkout…"),
+            });
+
+            let on_event_clone = on_event.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let mut child = Command::new("/bin/bash")
+                    .current_dir(&dir)
+                    .arg(&script)
+                    .args([
+                        "--no-sync",
+                        "--app-name",
+                        &app_name,
+                        "--bundle-id",
+                        &bundle_id,
+                        "--install-dir",
+                        &install_dir,
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("failed to launch rebuild-install.sh")?;
+
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+
+                let stderr_handle = std::thread::spawn(move || -> Vec<String> {
+                    let mut tail = Vec::new();
+                    if let Some(err) = stderr {
+                        for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                tail.push(trimmed.to_owned());
+                                if tail.len() > 25 {
+                                    tail.remove(0);
+                                }
+                            }
+                        }
+                    }
+                    tail
+                });
+
+                let mut stdout_tail = Vec::new();
+                if let Some(out) = stdout {
+                    for line in BufReader::new(out).lines().map_while(std::result::Result::ok) {
+                        let trimmed = line.trim();
+                        if let Some(stage) = trimmed.strip_prefix("==>") {
+                            let msg = stage.trim();
+                            if !msg.is_empty() {
+                                let _ = on_event_clone.send(LocalRebuildEvent::Stage {
+                                    message: msg.to_owned(),
+                                });
+                            }
+                        }
+                        if !trimmed.is_empty() {
+                            stdout_tail.push(trimmed.to_owned());
+                            if stdout_tail.len() > 20 {
+                                stdout_tail.remove(0);
+                            }
+                        }
+                    }
+                }
+
+                let status = child.wait().context("failed waiting for rebuild script")?;
+                let stderr_tail = stderr_handle.join().unwrap_or_default();
+                if !status.success() {
+                    let detail = if !stderr_tail.is_empty() {
+                        stderr_tail.join("\n")
+                    } else {
+                        stdout_tail.join("\n")
+                    };
+                    bail!("rebuild failed ({status}):\n{detail}");
+                }
+                Ok(())
+            })
+            .await??;
+
+            *self.cache.lock().await = None;
+            let _ = on_event.send(LocalRebuildEvent::Finished);
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_bundle_target() -> (String, String, String) {
+    let default_name = "Better Koharu GCP".to_owned();
+    let default_bundle_id = "Koharu.Better.GCP".to_owned();
+    let default_dir = "/Applications".to_owned();
+
+    let Ok(exe) = std::env::current_exe() else {
+        return (default_name, default_bundle_id, default_dir);
+    };
+    let Some(app_bundle) = exe.ancestors().find(|ancestor| {
+        ancestor
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    }) else {
+        return (default_name, default_bundle_id, default_dir);
+    };
+
+    let app_name = app_bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or(default_name);
+    let install_dir = app_bundle
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(default_dir);
+    let plist_path = app_bundle.join("Contents").join("Info");
+    let bundle_id = Command::new("/usr/bin/defaults")
+        .arg("read")
+        .arg(&plist_path)
+        .arg("CFBundleIdentifier")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| non_empty(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(default_bundle_id);
+
+    (app_name, bundle_id, install_dir)
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -805,6 +1093,40 @@ pub fn current_build_info<R: Runtime>(handle: &AppHandle<R>) -> BuildInfo {
     });
     let has_local_git = workspace_dir.is_some();
 
+    let (
+        local_commit,
+        local_short_commit,
+        local_branch,
+        local_upstream_base_commit,
+        local_dirty,
+    ) = match workspace_dir.as_deref() {
+        Some(dir) => {
+            let root = Path::new(dir);
+            let head = run_git(root, &["rev-parse", "HEAD"])
+                .ok()
+                .and_then(|s| non_empty(&s));
+            let short = head
+                .as_deref()
+                .map(|sha| sha.chars().take(7).collect::<String>());
+            let branch = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .ok()
+                .and_then(|s| non_empty(&s));
+            let base = run_git(root, &["merge-base", "HEAD", "upstream/main"])
+                .ok()
+                .and_then(|s| non_empty(&s));
+            let dirty = !run_git(root, &["status", "--porcelain", "--untracked-files=no"])
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+            (head, short, branch, base, dirty)
+        }
+        None => (None, None, None, None, false),
+    };
+    let local_ahead_of_build = matches!(
+        (commit.as_deref(), local_commit.as_deref()),
+        (Some(built), Some(local)) if !sha_matches(built, local)
+    );
+
     BuildInfo {
         version,
         commit,
@@ -820,6 +1142,12 @@ pub fn current_build_info<R: Runtime>(handle: &AppHandle<R>) -> BuildInfo {
         is_dev: cfg!(debug_assertions),
         workspace_dir,
         has_local_git,
+        local_commit,
+        local_short_commit,
+        local_branch,
+        local_upstream_base_commit,
+        local_dirty,
+        local_ahead_of_build,
     }
 }
 
@@ -1035,36 +1363,206 @@ impl From<GitHubCommitItem> for CommitInfo {
     }
 }
 
-/// Per-URL ETag + cached raw JSON body so conditional 304 responses cost zero GitHub rate limit.
+#[derive(Clone, Serialize, Deserialize)]
+struct DiskCacheEntry {
+    etag: String,
+    body: String,
+}
+
+fn etag_cache_path() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("koharu").join("github-api-cache.json"))
+}
+
+fn load_disk_etag_cache() -> HashMap<String, (String, Vec<u8>)> {
+    let Some(path) = etag_cache_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<HashMap<String, DiskCacheEntry>>(&bytes) else {
+        return HashMap::new();
+    };
+    entries
+        .into_iter()
+        .map(|(url, entry)| (url, (entry.etag, entry.body.into_bytes())))
+        .collect()
+}
+
+fn persist_disk_etag_cache(cache: &HashMap<String, (String, Vec<u8>)>) {
+    let Some(path) = etag_cache_path() else {
+        return;
+    };
+    let entries: HashMap<String, DiskCacheEntry> = cache
+        .iter()
+        .filter_map(|(url, (etag, bytes))| {
+            std::str::from_utf8(bytes).ok().map(|body| {
+                (
+                    url.clone(),
+                    DiskCacheEntry {
+                        etag: etag.clone(),
+                        body: body.to_owned(),
+                    },
+                )
+            })
+        })
+        .collect();
+    let Ok(payload) = serde_json::to_vec(&entries) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, payload).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// Per-URL ETag + cached raw JSON body (persisted to disk) so conditional 304 responses cost zero
+/// GitHub rate limit across restarts, and cached responses serve as stale fallback if rate-limited.
 static ETAG_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, (String, Vec<u8>)>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(load_disk_etag_cache()));
+
+#[derive(Default)]
+struct GitHubTokenState {
+    token: Option<String>,
+    checked_at: Option<Instant>,
+}
+
+/// Cached GitHub auth token resolved from `GITHUB_TOKEN`, `GH_TOKEN`, `gh auth token`,
+/// `~/.config/gh/hosts.yml`, or `git credential fill` (macOS Keychain / Git Credential Manager).
+static GITHUB_TOKEN_CACHE: LazyLock<parking_lot::Mutex<GitHubTokenState>> =
     LazyLock::new(Default::default);
 
-/// Cached GitHub auth token resolved from `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
-static GITHUB_TOKEN_CACHE: OnceLock<Option<String>> = OnceLock::new();
+const TOKEN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
-fn github_token() -> Option<&'static str> {
-    GITHUB_TOKEN_CACHE
-        .get_or_init(|| {
-            if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
-                && !token.trim().is_empty()
-            {
-                return Some(token.trim().to_owned());
+fn parse_gh_hosts_oauth_token(text: &str) -> Option<String> {
+    let mut in_github = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_github = trimmed.starts_with("github.com:");
+            continue;
+        }
+        if in_github && let Some(rest) = trimmed.strip_prefix("oauth_token:") {
+            let token = rest.trim().trim_matches(['"', '\'']).trim();
+            if !token.is_empty() {
+                return Some(token.to_owned());
             }
-            for bin in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
-                if let Ok(output) = std::process::Command::new(bin)
-                    .args(["auth", "token"])
-                    .output()
-                    && output.status.success()
-                {
-                    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                    if !token.is_empty() {
-                        return Some(token);
-                    }
+        }
+    }
+    None
+}
+
+fn read_git_credential_github_token() -> Option<String> {
+    for bin in [
+        "git",
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ] {
+        let Ok(mut child) = Command::new(bin)
+            .args(["credential", "fill"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"protocol=https\nhost=github.com\n\n");
+        }
+        let Ok(output) = child.wait_with_output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(password) = line.strip_prefix("password=") {
+                let token = password.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
                 }
             }
-            None
-        })
-        .as_deref()
+        }
+        // git ran successfully but had no stored credential; no need to retry other binaries.
+        return None;
+    }
+    None
+}
+
+fn resolve_github_token() -> Option<String> {
+    if let Ok(token) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
+        && !token.trim().is_empty()
+    {
+        return Some(token.trim().to_owned());
+    }
+
+    let mut gh_bins: Vec<PathBuf> = vec![
+        PathBuf::from("gh"),
+        PathBuf::from("/opt/homebrew/bin/gh"),
+        PathBuf::from("/usr/local/bin/gh"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        gh_bins.push(home.join(".local/bin/gh"));
+    }
+    for bin in gh_bins {
+        if let Ok(output) = Command::new(&bin).args(["auth", "token"]).output()
+            && output.status.success()
+        {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+
+    if let Some(config_dir) = dirs::config_dir()
+        && let Ok(text) = std::fs::read_to_string(config_dir.join("gh").join("hosts.yml"))
+        && let Some(token) = parse_gh_hosts_oauth_token(&text)
+    {
+        return Some(token);
+    }
+    if let Some(home) = dirs::home_dir()
+        && let Ok(text) = std::fs::read_to_string(home.join(".config/gh/hosts.yml"))
+        && let Some(token) = parse_gh_hosts_oauth_token(&text)
+    {
+        return Some(token);
+    }
+
+    read_git_credential_github_token()
+}
+
+fn github_token() -> Option<String> {
+    let mut state = GITHUB_TOKEN_CACHE.lock();
+    if let Some(token) = state.token.as_ref() {
+        return Some(token.clone());
+    }
+    if state
+        .checked_at
+        .is_some_and(|at| at.elapsed() < TOKEN_RETRY_INTERVAL)
+    {
+        return None;
+    }
+    let resolved = resolve_github_token();
+    state.token = resolved.clone();
+    state.checked_at = Some(Instant::now());
+    resolved
+}
+
+fn invalidate_github_token() {
+    let mut state = GITHUB_TOKEN_CACHE.lock();
+    state.token = None;
+    state.checked_at = Some(Instant::now());
 }
 
 fn push_unique_error(errors: &mut Vec<String>, message: String) {
@@ -1073,65 +1571,107 @@ fn push_unique_error(errors: &mut Vec<String>, message: String) {
     }
 }
 
+fn is_rate_limited(status: StatusCode, detail: &str, remaining_zero: bool) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (remaining_zero || detail.to_ascii_lowercase().contains("rate limit")))
+}
+
+fn rate_limit_error(reset_epoch: Option<u64>) -> anyhow::Error {
+    let wait_hint = reset_epoch.and_then(|epoch| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let secs = epoch.saturating_sub(now);
+        let mins = secs.div_ceil(60).max(1);
+        Some(format!(" Resets in ~{mins} min."))
+    });
+    anyhow!(
+        "GitHub API rate limit exceeded.{} Sign in with `gh auth login`, store GitHub credentials in git keychain, or set GITHUB_TOKEN to raise the limit to 5,000 req/hr.",
+        wait_hint.as_deref().unwrap_or("")
+    )
+}
+
 async fn github_get_json<T: for<'de> Deserialize<'de>>(
     client: &reqwest::Client,
     url: &str,
 ) -> std::result::Result<T, (Option<StatusCode>, anyhow::Error)> {
     let cached_etag = ETAG_CACHE.lock().get(url).map(|(etag, _)| etag.clone());
-    let mut req = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(etag) = cached_etag.as_deref() {
-        req = req.header("If-None-Match", etag);
-    }
-    if let Some(token) = github_token() {
-        req = req.bearer_auth(token);
-    }
-    let response = req.send().await.map_err(|e| (None, e.into()))?;
-    let status = response.status();
-    if status == StatusCode::NOT_MODIFIED {
-        let cached_bytes = ETAG_CACHE.lock().get(url).map(|(_, bytes)| bytes.clone());
-        if let Some(bytes) = cached_bytes {
-            return serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()));
+    let mut use_token = github_token();
+
+    for attempt in 0..2 {
+        let mut req = client
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(etag) = cached_etag.as_deref() {
+            req = req.header("If-None-Match", etag);
         }
-    }
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        let detail = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
-            .unwrap_or(text);
-        if status == StatusCode::FORBIDDEN && detail.to_ascii_lowercase().contains("rate limit") {
+        if let Some(token) = use_token.as_deref() {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await.map_err(|e| (None, e.into()))?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED && use_token.is_some() && attempt == 0 {
+            invalidate_github_token();
+            use_token = None;
+            continue;
+        }
+        if status == StatusCode::NOT_MODIFIED {
+            let cached_bytes = ETAG_CACHE.lock().get(url).map(|(_, bytes)| bytes.clone());
+            if let Some(bytes) = cached_bytes {
+                return serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()));
+            }
+        }
+        if !status.is_success() {
+            let remaining_zero = response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "0");
+            let reset_epoch = response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let text = response.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+                .unwrap_or(text);
+            if is_rate_limited(status, &detail, remaining_zero) {
+                let stale = ETAG_CACHE.lock().get(url).map(|(_, bytes)| bytes.clone());
+                if let Some(bytes) = stale
+                    && let Ok(parsed) = serde_json::from_slice::<T>(&bytes)
+                {
+                    return Ok(parsed);
+                }
+                return Err((Some(status), rate_limit_error(reset_epoch)));
+            }
             return Err((
                 Some(status),
-                anyhow!(
-                    "GitHub API rate limit exceeded. Sign in with `gh auth login` or set GITHUB_TOKEN to raise the limit."
-                ),
+                anyhow!("GitHub API error ({status}): {detail}"),
             ));
         }
-        return Err((
-            Some(status),
-            anyhow!("GitHub API error ({status}): {detail}"),
-        ));
-    }
-    let etag = response
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| (Some(status), e.into()))?;
-    if let Some(etag) = etag {
-        let mut cache = ETAG_CACHE.lock();
-        if cache.len() > 128 {
-            cache.clear();
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| (Some(status), e.into()))?;
+        if let Some(etag) = etag {
+            let mut cache = ETAG_CACHE.lock();
+            if cache.len() > 128 {
+                cache.clear();
+            }
+            cache.insert(url.to_owned(), (etag, bytes.to_vec()));
+            persist_disk_etag_cache(&cache);
         }
-        cache.insert(url.to_owned(), (etag, bytes.to_vec()));
+        return serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()));
     }
-    serde_json::from_slice::<T>(&bytes).map_err(|e| (Some(status), e.into()))
+
+    Err((None, anyhow!("GitHub API request failed")))
 }
 
 async fn fetch_upstream_info(
@@ -1163,6 +1703,7 @@ async fn fetch_upstream_info(
             RepoKind::Upstream,
             &base_sha,
             &commit_check.recent_commits,
+            build.workspace_dir.as_deref().map(Path::new),
         )
         .await
     {
@@ -1198,9 +1739,10 @@ async fn fetch_repo_info(
         }
     };
 
+    let workspace_path = build.workspace_dir.as_deref().map(Path::new);
     let mut commit_check = if !commits.is_empty() {
         match reference_sha {
-            Some(sha) => match compare_commits(client, repo, sha, &commits).await {
+            Some(sha) => match compare_commits(client, repo, sha, &commits, workspace_path).await {
                 Ok(check) => Some(check),
                 Err(err) => {
                     push_unique_error(&mut errors, err.to_string());
@@ -1228,19 +1770,17 @@ async fn fetch_repo_info(
     };
 
     if commit_check.is_none()
-        && let Some(dir) = build.workspace_dir.as_deref()
-        && let Ok(local) = local_git_recent_commits(Path::new(dir), repo, reference_sha)
+        && let Some(dir) = workspace_path
+        && let Ok(local) = local_git_recent_commits(dir, repo, reference_sha)
     {
         commit_check = Some(local);
-        if repo == RepoKind::Fork {
-            errors.clear();
-        }
+        errors.clear();
     }
 
     let raw_releases = match releases_res {
         Ok(items) => items,
         Err((_, err)) => {
-            if !(repo == RepoKind::Fork && commit_check.is_some()) {
+            if commit_check.is_none() {
                 push_unique_error(&mut errors, err.to_string());
             }
             Vec::new()
@@ -1285,6 +1825,7 @@ async fn compare_commits(
     repo: RepoKind,
     reference_sha: &str,
     recent_commits: &[CommitInfo],
+    workspace_dir: Option<&Path>,
 ) -> Result<CommitCheck> {
     let latest = recent_commits
         .first()
@@ -1351,16 +1892,65 @@ async fn compare_commits(
                 recent_commits: recent_commits.to_vec(),
             })
         }
-        Err((Some(StatusCode::NOT_FOUND), _)) => Ok(CommitCheck {
-            latest,
-            status: CommitComparisonStatus::Unknown,
-            behind_by: None,
-            ahead_by: None,
-            compare_url: None,
-            recent_commits: recent_commits.to_vec(),
-        }),
-        Err((_, err)) => Err(err),
+        Err((status_code, err)) => {
+            if let Some(dir) = workspace_dir
+                && let Some((status, behind_by, ahead_by)) =
+                    local_git_compare_counts(dir, reference_sha, &latest.sha)
+            {
+                return Ok(CommitCheck {
+                    latest,
+                    status,
+                    behind_by: Some(behind_by),
+                    ahead_by: Some(ahead_by),
+                    compare_url: (behind_by > 0 || ahead_by > 0).then(|| {
+                        format!(
+                            "https://github.com/{owner}/{name}/compare/{reference_sha}...{branch}"
+                        )
+                    }),
+                    recent_commits: recent_commits.to_vec(),
+                });
+            }
+            if status_code == Some(StatusCode::NOT_FOUND) {
+                Ok(CommitCheck {
+                    latest,
+                    status: CommitComparisonStatus::Unknown,
+                    behind_by: None,
+                    ahead_by: None,
+                    compare_url: None,
+                    recent_commits: recent_commits.to_vec(),
+                })
+            } else {
+                Err(err)
+            }
+        }
     }
+}
+
+fn local_git_compare_counts(
+    dir: &Path,
+    reference_sha: &str,
+    target_sha: &str,
+) -> Option<(CommitComparisonStatus, u32, u32)> {
+    let counts = run_git(
+        dir,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{reference_sha}...{target_sha}"),
+        ],
+    )
+    .ok()?;
+    let mut parts = counts.split_whitespace();
+    let ahead = parts.next()?.parse::<u32>().ok()?;
+    let behind = parts.next()?.parse::<u32>().ok()?;
+    let status = match (ahead, behind) {
+        (0, 0) => CommitComparisonStatus::UpToDate,
+        (0, b) if b > 0 => CommitComparisonStatus::Behind,
+        (a, 0) if a > 0 => CommitComparisonStatus::Ahead,
+        _ => CommitComparisonStatus::Diverged,
+    };
+    Some((status, behind, ahead))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2745,30 +3335,29 @@ fn local_git_changelog(
         })
         .collect();
 
-    let numstat = run_git(
-        dir,
-        &["diff", "--numstat", &format!("{base}...{target_ref}")],
-    )
-    .unwrap_or_default();
-    let files: Vec<DiffFile> = numstat
+    let diff_range = format!("{base}...{target_ref}");
+    let numstat = run_git(dir, &["diff", "--numstat", &diff_range]).unwrap_or_default();
+    let raw_files: Vec<GitHubDiffFile> = numstat
         .lines()
-        .take(200)
+        .take(100)
         .filter_map(|line| {
             let mut cols = line.split('\t');
             let adds = cols.next()?.parse::<u32>().unwrap_or(0);
             let dels = cols.next()?.parse::<u32>().unwrap_or(0);
             let filename = cols.next()?.to_owned();
-            Some(DiffFile {
+            let patch = run_git(dir, &["diff", &diff_range, "--", &filename]).ok();
+            Some(GitHubDiffFile {
                 filename,
                 previous_filename: None,
                 status: "modified".to_owned(),
                 additions: adds,
                 deletions: dels,
                 changes: adds + dels,
-                patch: None,
+                patch,
             })
         })
         .collect();
+    let (files, files_truncated) = cap_diff_files(raw_files);
 
     let total_commits = ahead_by.max(commits.len() as u32);
     Ok(ChangelogDetails {
@@ -2782,7 +3371,7 @@ fn local_git_changelog(
         commits,
         releases,
         files,
-        truncated: ahead_by > 100,
+        truncated: files_truncated || ahead_by > 100,
     })
 }
 
@@ -3002,6 +3591,12 @@ mod tests {
             is_dev: false,
             workspace_dir: None,
             has_local_git: false,
+            local_commit: None,
+            local_short_commit: None,
+            local_branch: None,
+            local_upstream_base_commit: None,
+            local_dirty: false,
+            local_ahead_of_build: false,
         };
         let current = Version::parse("0.117.0").ok();
         let make = |tag: &str, prerelease: bool| {
@@ -3036,5 +3631,42 @@ mod tests {
         assert_eq!(latest.tag_name, "0.122.1");
         assert!(latest.is_newer_semver);
         assert!(latest.is_update_candidate);
+    }
+
+    #[test]
+    fn parses_gh_hosts_yaml_oauth_token_for_github_com() {
+        let yaml = r#"
+enterprise.example.com:
+    oauth_token: ghp_other
+github.com:
+    user: LegendZ69
+    oauth_token: "gho_testtoken123456"
+    git_protocol: https
+"#;
+        assert_eq!(
+            parse_gh_hosts_oauth_token(yaml).as_deref(),
+            Some("gho_testtoken123456")
+        );
+        assert_eq!(parse_gh_hosts_oauth_token("gitlab.com:\n  oauth_token: abc\n"), None);
+    }
+
+    #[test]
+    fn detects_github_rate_limit_for_403_and_429() {
+        assert!(is_rate_limited(
+            StatusCode::FORBIDDEN,
+            "API rate limit exceeded",
+            false
+        ));
+        assert!(is_rate_limited(StatusCode::FORBIDDEN, "Forbidden", true));
+        assert!(is_rate_limited(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too Many Requests",
+            false
+        ));
+        assert!(!is_rate_limited(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible",
+            false
+        ));
     }
 }

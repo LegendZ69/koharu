@@ -28,11 +28,13 @@ pub struct Preferences {
 }
 
 fn preferences() -> anyhow::Result<Preferences> {
+    let mut providers: Providers = koharu_config::get()?;
+    providers.prune_empty();
     Ok(Preferences {
         pipeline: koharu_config::get()?,
         renderer: koharu_config::get()?,
         agent: koharu_config::get()?,
-        providers: koharu_config::get()?,
+        providers,
     })
 }
 
@@ -70,8 +72,9 @@ pub async fn save_preferences(
             pipeline,
             renderer,
             agent,
-            providers,
+            mut providers,
         } = preferences;
+        providers.prune_empty();
         koharu_config::update(|section: &mut PipelineConfig| *section = pipeline)?;
         koharu_config::update(|section: &mut RendererConfig| *section = renderer)?;
         koharu_config::update(|section: &mut AgentConfig| *section = agent)?;

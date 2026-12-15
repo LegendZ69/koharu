@@ -3,7 +3,7 @@ import { createElement, StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Providers from '@/app/providers'
-import { usePageStory, useProject } from '@/lib/queries'
+import { projectKey, queryClient, usePageStory, useProject } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { commands, events, type Change, type Page, type Preferences } from '@koharu/ipc/protocol'
 
@@ -179,6 +179,41 @@ describe('Tauri runtime', () => {
 
     expect(screen.getByText('150')).toBeInTheDocument()
     expect(reads).toBe(2)
+    view.unmount()
+  })
+
+  it('keeps selection on the replacement active page when deleting the shown page', async () => {
+    desktop(() => 'Book')
+    const view = render(createElement(Providers, null, createElement(ProjectProbe)))
+    expect(await screen.findByText('Book')).toBeInTheDocument()
+
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p2',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, texts: 0, translated: 0, stages: [] },
+        { id: 'p2', size: { width: 100, height: 100 }, texts: 0, translated: 0, stages: [] },
+        { id: 'p3', size: { width: 100, height: 100 }, texts: 0, translated: 0, stages: [] },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    useKoharuStore.setState({ selectedPages: ['p2'], selectedLayers: ['layer-1'] })
+
+    act(() => {
+      tell('page', 'p3')
+      tell('change', {
+        revision: '2',
+        created: [],
+        layers: [],
+        history: { current: 1, steps: ['remove_pages'] },
+        pages: { added: [], changed: [], removed: ['p2'], reordered: false },
+      } satisfies Change)
+    })
+
+    expect(useKoharuStore.getState().selectedPages).toEqual(['p3'])
+    expect(useKoharuStore.getState().selectedLayers).toEqual([])
     view.unmount()
   })
 })

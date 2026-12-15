@@ -147,11 +147,17 @@ function receiveProject(name: string | null): void {
 /** The page the canvas shows. The project is read again too: a read already under way, which a
  * change starts, answers the page shown before, and would land over this one. */
 function receivePage(page: PageId | null): void {
+  const previous = queryClient.getQueryData<ProjectView | null>(projectKey)?.page ?? null
   queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
     project ? { ...project, page } : project,
   )
-  if (page !== null && useKoharuStore.getState().selectedPages.length === 0) {
-    useKoharuStore.getState().selectPages([page])
+  const { selectedPages, selectPages, selectLayers } = useKoharuStore.getState()
+  if (previous !== page) selectLayers([])
+  if (
+    page !== null &&
+    (selectedPages.length === 0 || (selectedPages.length === 1 && selectedPages[0] === previous))
+  ) {
+    selectPages([page])
   }
   void refresh(projectKey, pageKey).catch(() => undefined)
 }
@@ -160,9 +166,22 @@ function receivePage(page: PageId | null): void {
  * the project and its shown page are read again, and so are the pages it names that Story lists.
  * The scene names every page whose layers, pixels, or styles changed. */
 function receiveChange(change: Change): void {
-  const { selectedPages, selectPages } = useKoharuStore.getState()
+  const { selectedPages, selectPages, selectLayers } = useKoharuStore.getState()
+  const currentProject = queryClient.getQueryData<ProjectView | null>(projectKey)
+  const shownPage = currentProject?.page ?? null
   const kept = selectedPages.filter((page) => !change.pages.removed.includes(page))
-  if (kept.length < selectedPages.length) selectPages(kept)
+  if (kept.length < selectedPages.length) {
+    selectPages(
+      kept.length > 0
+        ? kept
+        : shownPage !== null && !change.pages.removed.includes(shownPage)
+          ? [shownPage]
+          : [],
+    )
+  }
+  if (shownPage !== null && change.pages.removed.includes(shownPage)) {
+    selectLayers([])
+  }
   const named = [...change.pages.added, ...change.pages.changed]
   queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
     project
@@ -192,8 +211,6 @@ function receiveChange(change: Change): void {
   // join it rather than start again, so it's dropped first.
   const stories = named.map((page) => [...pagesKey, page])
   for (const queryKey of stories) void queryClient.cancelQueries({ queryKey, exact: true })
-  const currentProject = queryClient.getQueryData<ProjectView | null>(projectKey)
-  const shownPage = currentProject?.page ?? null
   const structural =
     change.pages.added.length > 0 || change.pages.removed.length > 0 || change.pages.reordered
   const affectsShownPage = structural || (shownPage !== null && named.includes(shownPage))

@@ -10,7 +10,7 @@ import {
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import { keyOf, toolKeys, useKeyboard, type Shortcut } from '@/lib/shortcuts'
+import { defaultKeyOf, keyOf, toolKeys, useKeyboard, type Shortcut } from '@/lib/shortcuts'
 import { useKoharuStore } from '@/lib/store'
 import type { Tool } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -110,12 +110,15 @@ export function KeyboardPreferences() {
     const holder = (Object.keys(names) as Shortcut[]).find(
       (other) => other !== shortcut && keyOf(keys, other) === hotkey,
     )
-    setShortcuts(
-      holder === undefined
-        ? { ...keys, [shortcut]: hotkey }
-        : { ...keys, [shortcut]: hotkey, [holder]: null },
-    )
+    const next = { ...keys }
+    if (hotkey === defaultKeyOf(shortcut)) delete next[shortcut]
+    else next[shortcut] = hotkey
+    if (holder !== undefined) next[holder] = null
+    setShortcuts(next)
   }
+  const anyCustomized = (Object.keys(names) as Shortcut[]).some(
+    (shortcut) => keyOf(keys, shortcut) !== defaultKeyOf(shortcut),
+  )
   const search = query.trim().toLocaleLowerCase()
   const shown = groups
     .map(
@@ -136,7 +139,7 @@ export function KeyboardPreferences() {
       title={t('settings.keyboard.title')}
       description={t('settings.keyboard.description')}
       onReset={() => setShortcuts({})}
-      resetDisabled={Object.keys(keys).length === 0}
+      resetDisabled={!anyCustomized}
       resetLabel={t('settings.keyboard.resetAll')}
     >
       <div className='flex items-center gap-2'>
@@ -152,7 +155,7 @@ export function KeyboardPreferences() {
           {shortcuts.map((shortcut) => {
             const label = keyboard.label(shortcut)
             const listening = recording === shortcut
-            const customized = shortcut in keys
+            const customized = keyOf(keys, shortcut) !== defaultKeyOf(shortcut)
             return (
               <PreferenceRow
                 key={shortcut}

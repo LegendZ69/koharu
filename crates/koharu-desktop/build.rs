@@ -75,19 +75,36 @@ fn main() {
             .unwrap_or_default();
     }
 
-    let commit_date = git(&manifest_dir, &["log", "-1", "--format=%cI"]).unwrap_or_default();
-    let commit_message = git(&manifest_dir, &["log", "-1", "--format=%s"]).unwrap_or_default();
+    let commit_date = env_or_git(
+        "KOHARU_GIT_COMMIT_DATE",
+        &manifest_dir,
+        &["log", "-1", "--format=%cI"],
+    );
+    let commit_message = env_or_git(
+        "KOHARU_GIT_COMMIT_MESSAGE",
+        &manifest_dir,
+        &["log", "-1", "--format=%s"],
+    );
     let upstream_base = env_or_git(
         "KOHARU_UPSTREAM_BASE_COMMIT",
         &manifest_dir,
         &["merge-base", "HEAD", "upstream/main"],
     );
-    let dirty = git(
+    println!("cargo:rerun-if-env-changed=KOHARU_GIT_DIRTY");
+    let dirty = match env::var("KOHARU_GIT_DIRTY").ok().as_deref() {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => git(
+            &manifest_dir,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .is_some(),
+    };
+    let workspace_dir = env_or_git(
+        "KOHARU_WORKSPACE_DIR",
         &manifest_dir,
-        &["status", "--porcelain", "--untracked-files=no"],
-    )
-    .is_some();
-    let workspace_dir = git(&manifest_dir, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+        &["rev-parse", "--show-toplevel"],
+    );
 
     println!("cargo:rustc-env=KOHARU_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=KOHARU_GIT_SHORT_COMMIT={short_commit}");

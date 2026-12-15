@@ -164,6 +164,7 @@ pub async fn show(
             // canvas has the page, and drops the other without a render.
             let alone = project.page == Some(page) && project.facing.is_some() && facing.is_none();
             project.page = Some(page);
+            project.page_order = pages.pages().map(|page| page.id).collect();
             project.facing = facing;
             alone
         };

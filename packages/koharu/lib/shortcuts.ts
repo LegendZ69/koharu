@@ -93,6 +93,11 @@ export type Keys = Partial<Record<Shortcut, string | null>>
 
 const defaults: Record<Shortcut, string> = { ...commandKeys, ...toolKeys }
 
+/** `shortcut`'s built-in default key. */
+export function defaultKeyOf(shortcut: Shortcut): string {
+  return defaults[shortcut]
+}
+
 /** `shortcut`'s key in `keys`, or its default. */
 export function keyOf(keys: Keys, shortcut: Shortcut): string | null {
   return keys[shortcut] === undefined ? defaults[shortcut] : keys[shortcut]

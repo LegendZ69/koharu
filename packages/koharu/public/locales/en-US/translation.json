@@ -9,7 +9,8 @@
     "commit": "Commit",
     "dirty": "modified",
     "upstreamBase": "Upstream base",
-    "versionHistory": "Version History"
+    "versionHistory": "Version History",
+    "localCheckout": "Local checkout"
   },
   "activity": {
     "dismiss": "Dismiss",
@@ -74,7 +75,8 @@
     "allProviders": "All providers…",
     "connect": "Connect",
     "connectProviders": "Connect providers",
-    "connectTitle": "Connect a provider"
+    "connectTitle": "Connect a provider",
+    "useModel": "Use {{model}}"
   },
   "canvas": {
     "empty": "Select a page to begin.",
@@ -683,7 +685,7 @@
         "batchingDescription": "Group multiple pages into one translation request. Each page still commits as its own undo step.",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "Translation options",
-        "moreSettingsDescription": "Configure target language, vision, reasoning, batching, sampling, safety filters, and prompts in Translation settings."
+        "moreSettingsDescription": "Configure the translation model, target language, vision, reasoning, batching, sampling, safety filters, and prompts in Translation settings."
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "All {{count}} pages done",
       "exported": "Exported",
       "notExported": "Not exported"
-    }
+    },
+    "locateInMangayomi": "Locate in Mangayomi",
+    "readInMangayomi": "Read in Mangayomi"
   },
   "startup": {
     "description": "Loading local AI runtimes and preparing the workspace. First launch can take a moment.",
@@ -1030,7 +1034,26 @@
       "syncingTitle": "Syncing local repository…",
       "syncingDescription": "Fetching and updating {{repo}} in your local checkout…",
       "doneTitle": "Local repository synced",
-      "rebuildHint": "Rebuild the app to run the newly fetched commits."
+      "rebuildHint": "Rebuild the app to run the newly fetched commits.",
+      "upToDateTitle": "Repository is up to date",
+      "skippedTitle": "Local sync skipped",
+      "conflictTitle": "Local sync conflict"
+    },
+    "reinstallLatest": "Reinstall {{version}}",
+    "commitsAvailable": {
+      "title": "Updates available",
+      "description": "{{count}} new commits are available",
+      "description_one": "{{count}} new commit is available",
+      "description_other": "{{count}} new commits are available",
+      "localAheadDescription": "Local checkout ({{local}}) is ahead of this build ({{current}}). Rebuild to apply.",
+      "localMismatch": "Running build {{built}}, while your local checkout is at {{local}}."
+    },
+    "rebuild": {
+      "title": "Updating app from local checkout…",
+      "syncingStage": "Syncing local repository…",
+      "buildingStage": "Building and installing app…",
+      "syncAndUpdate": "Sync & Update App",
+      "rebuildAndRelaunch": "Rebuild & Relaunch"
     }
   },
   "window": {
@@ -1069,7 +1092,8 @@
     "loadMore": "Load more",
     "loadingChangelog": "Loading full changelog…",
     "noFileChanges": "No file changes in this range.",
-    "viewDiff": "Diff"
+    "viewDiff": "Diff",
+    "localCheckout": "Local {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

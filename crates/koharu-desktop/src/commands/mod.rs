@@ -69,6 +69,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,
+        project::open_in_mangayomi,
         project::open_paths,
         project::close,
         project::get_open_project,
@@ -146,6 +147,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         updates::load_more_releases,
         updates::load_more_commits,
         updates::sync_local_repo,
+        updates::rebuild_local_app,
         resources::get_system_resources,
         #[cfg(debug_assertions)]
         debug::debug_pointer,
@@ -181,6 +183,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,
+        project::open_in_mangayomi,
         project::open_paths,
         project::close,
         project::get_open_project,
@@ -257,6 +260,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         updates::load_more_releases,
         updates::load_more_commits,
         updates::sync_local_repo,
+        updates::rebuild_local_app,
         resources::get_system_resources,
     ](types)
 }

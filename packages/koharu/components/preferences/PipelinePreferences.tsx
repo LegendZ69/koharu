@@ -1,52 +1,42 @@
 'use client'
 
-import { ArrowRight, ChevronDown, ChevronRight, RotateCcw } from 'lucide-react'
+import { ArrowRight, ChevronRight } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
-import { ModelPicker } from '@/components/controls/ModelPicker'
 import {
   NumberField,
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import { detectors, inpainters, modelName, recognizers, vendorOf } from '@/lib/models'
+import { detectors, inpainters, recognizers } from '@/lib/models'
 import { useDefaultPrompts } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { vendorName } from '@/lib/vendors'
-import type { Detector, Inpainter, Model, PipelineConfig, Recognizer } from '@koharu/ipc/protocol'
-import { Badge } from '@koharu/ui/components/badge'
+import type { Detector, Inpainter, PipelineConfig, Recognizer } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@koharu/ui/components/collapsible'
-import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { Switch } from '@koharu/ui/components/switch'
 import { Textarea } from '@koharu/ui/components/textarea'
 
 type StageName = 'detect' | 'recognize' | 'inpaint' | 'translate'
 
-/** The `[pipeline]` stages in the order they run, a section each with its model first: the
- * detector with whether it keeps onomatopoeia, style detection, and its mask dilation and lettering
- * thresholds under Advanced, the recognizer, the inpainter with its prompt, and the translator
- * model (with detailed translation options on the Translation tab). */
+/** The `[pipeline]` stages in the order they run: the detector with whether it keeps onomatopoeia,
+ * style detection, and its mask dilation and lettering thresholds under Advanced, the recognizer,
+ * the inpainter with its prompt, and a link to the Translation tab where the translator model and
+ * all translation options live without duplication. */
 export function PipelinePreferences({
   value,
   defaults: defaultPipeline,
-  models,
-  modelsLoading = false,
-  onRefreshModels,
   onChange,
 }: {
   value: PipelineConfig
   defaults?: PipelineConfig
-  models: Model[]
-  modelsLoading?: boolean
-  onRefreshModels?: () => void
   onChange: (value: PipelineConfig) => void
 }) {
   const { t } = useTranslation()
@@ -54,7 +44,6 @@ export function PipelinePreferences({
   const setSettingsTab = useKoharuStore((state) => state.setSettingsTab)
   const detector = value.detector ?? {}
   const inpainter = value.inpainter ?? {}
-  const translator = value.translator ?? {}
 
   const defaultDetectorModel = defaultPipeline?.detector?.model ?? 'koharu-layout-highres'
   const defaultOnomatopoeia = defaultPipeline?.detector?.onomatopoeia ?? false
@@ -64,12 +53,12 @@ export function PipelinePreferences({
   const defaultOnoThreshold = defaultPipeline?.detector?.thresholds?.onomatopoeia ?? null
   const defaultRecognizerModel = defaultPipeline?.recognizer?.model ?? 'hayai-ocr'
   const defaultInpainterModel = defaultPipeline?.inpainter?.model ?? 'lama'
-  const defaultTranslatorModel = defaultPipeline?.translator?.model ?? ''
+  const defaultInpaintPrompt = defaults?.inpaint ?? defaultPipeline?.inpainter?.prompt ?? null
 
   const inpaintPromptCustomized = Boolean(
-    defaults?.inpaint &&
+    defaultInpaintPrompt != null &&
     inpainter.prompt != null &&
-    inpainter.prompt.trim() !== defaults.inpaint.trim(),
+    inpainter.prompt.trim() !== defaultInpaintPrompt.trim(),
   )
   const thresholdsModified =
     (detector.thresholds?.text ?? null) !== defaultTextThreshold ||
@@ -82,8 +71,7 @@ export function PipelinePreferences({
     thresholdsModified ||
     (value.recognizer?.model ?? defaultRecognizerModel) !== defaultRecognizerModel ||
     (inpainter.model ?? defaultInpainterModel) !== defaultInpainterModel ||
-    inpaintPromptCustomized ||
-    (translator.model ?? '') !== defaultTranslatorModel
+    inpaintPromptCustomized
 
   const resetPipeline = () =>
     onChange({
@@ -98,11 +86,7 @@ export function PipelinePreferences({
       recognizer: defaultPipeline?.recognizer ?? { model: defaultRecognizerModel },
       inpainter: defaultPipeline?.inpainter ?? {
         model: defaultInpainterModel,
-        prompt: defaults?.inpaint ?? undefined,
-      },
-      translator: {
-        ...translator,
-        model: defaultPipeline?.translator?.model ?? undefined,
+        prompt: defaultInpaintPrompt ?? undefined,
       },
     })
 
@@ -282,62 +266,25 @@ export function PipelinePreferences({
           description={t('settings.pipeline.options.promptDescription')}
           align='start'
           onReset={
-            inpaintPromptCustomized
-              ? () => onChange({ ...value, inpainter: { ...inpainter, prompt: defaults?.inpaint } })
+            inpaintPromptCustomized && defaultInpaintPrompt != null
+              ? () =>
+                  onChange({
+                    ...value,
+                    inpainter: { ...inpainter, prompt: defaultInpaintPrompt },
+                  })
               : undefined
           }
         >
-          <div className='space-y-1.5'>
-            <TextBox
-              label={t('settings.pipeline.options.prompt')}
-              value={inpainter.prompt ?? defaults?.inpaint ?? ''}
-              onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
-            />
-            {inpaintPromptCustomized && defaults?.inpaint && (
-              <div className='flex justify-end'>
-                <Button
-                  type='button'
-                  variant='ghost'
-                  size='xs'
-                  className='h-5 gap-1 px-1.5 text-[10px] text-muted-foreground hover:text-foreground'
-                  onClick={() =>
-                    onChange({ ...value, inpainter: { ...inpainter, prompt: defaults.inpaint } })
-                  }
-                >
-                  <RotateCcw className='size-2.5' />
-                  {t('settings.translation.resetPrompt')}
-                </Button>
-              </div>
-            )}
-          </div>
+          <TextBox
+            label={t('settings.pipeline.options.prompt')}
+            value={inpainter.prompt ?? defaultInpaintPrompt ?? ''}
+            onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
+          />
         </PreferenceRow>
       </Stage>
-      <Stage
-        stage='translate'
-        onResetModel={
-          (translator.model ?? '') !== defaultTranslatorModel
-            ? () =>
-                onChange({
-                  ...value,
-                  translator: {
-                    ...translator,
-                    model: defaultPipeline?.translator?.model ?? undefined,
-                  },
-                })
-            : undefined
-        }
-        model={
-          <TranslatorModel
-            value={translator.model ?? ''}
-            models={models}
-            loading={modelsLoading}
-            onOpen={onRefreshModels}
-            label={t('settings.pipeline.modelLabel', {
-              stage: t('settings.pipeline.stages.translate.title'),
-            })}
-            onChange={(model) => onChange({ ...value, translator: { ...translator, model } })}
-          />
-        }
+      <PreferenceSection
+        title={t('settings.pipeline.stages.translate.title')}
+        description={t('settings.pipeline.stages.translate.description')}
       >
         <PreferenceRow
           title={t('settings.pipeline.translator.moreSettingsTitle')}
@@ -354,7 +301,7 @@ export function PipelinePreferences({
             <ArrowRight className='size-3.5' />
           </Button>
         </PreferenceRow>
-      </Stage>
+      </PreferenceSection>
     </PreferencePage>
   )
 }
@@ -366,7 +313,7 @@ function Stage({
   onResetModel,
   children,
 }: {
-  stage: StageName
+  stage: Exclude<StageName, 'translate'>
   model: ReactNode
   onResetModel?: () => void
   children?: ReactNode
@@ -406,68 +353,6 @@ function ModelSelect<Model extends Detector | Recognizer | Inpainter>({
       })}
       onChange={onChange}
     />
-  )
-}
-
-/** The translator's model, any provider's, labelled with where it runs. */
-function TranslatorModel({
-  value,
-  models,
-  loading = false,
-  onOpen,
-  label,
-  onChange,
-}: {
-  value: string
-  models: Model[]
-  loading?: boolean
-  onOpen?: () => void
-  label: string
-  onChange: (model: string) => void
-}) {
-  const { t } = useTranslation()
-  const [open, setOpen] = useState(false)
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next)
-        if (next) onOpen?.()
-      }}
-    >
-      <PopoverTrigger
-        type='button'
-        aria-label={label}
-        className='flex min-h-8 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-input bg-transparent px-2.5 py-1 text-[11px] transition-colors outline-none hover:bg-foreground/[0.03] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50'
-      >
-        <span className='flex min-w-0 flex-1 items-center gap-2 text-left'>
-          {value && (
-            <Badge variant='outline' className='shrink-0 px-1.5 py-0 text-[9px] font-medium'>
-              {vendorName(vendorOf(value), t)}
-            </Badge>
-          )}
-          <span className='min-w-0 wrap-anywhere'>
-            {modelName(models, value) || t('inference.noModel')}
-          </span>
-        </span>
-        <ChevronDown className='size-3.5 shrink-0 text-muted-foreground' />
-      </PopoverTrigger>
-      <PopoverContent
-        align='start'
-        sideOffset={4}
-        className='w-(--anchor-width) min-w-64 gap-0 overflow-hidden p-1'
-      >
-        <ModelPicker
-          value={value}
-          models={models}
-          loading={loading}
-          onSelect={(reference) => {
-            onChange(reference)
-            setOpen(false)
-          }}
-        />
-      </PopoverContent>
-    </Popover>
   )
 }
 

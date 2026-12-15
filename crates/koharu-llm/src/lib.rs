@@ -138,19 +138,20 @@ pub fn catalog_model(reference: &str) -> Option<Model> {
             .map(Model::from);
     }
     let catalog = rig_core::catalog::Catalog::builtin();
-    let lookup_vendor = match vendor {
-        "vertexai" => "gcp.gemini",
-        other => other,
-    };
-    catalog
-        .resolve(&format!("{lookup_vendor}/{id}"))
-        .ok()
-        .map(|resolved| {
-            let mut model = Model::from(resolved.spec);
-            model.vendor = vendor.to_owned();
-            model.reference = reference.to_owned();
-            model
-        })
+    let spec = rig_core::providers::registry::ProviderId::catalog(vendor)
+        .and_then(|provider| catalog.get(provider, id))
+        .map(|found| found.spec)
+        .or_else(|| catalog.resolve(reference).ok().map(|resolved| resolved.spec))
+        .or_else(|| {
+            (vendor == "vertexai")
+                .then(|| catalog.resolve(&format!("gcp.gemini/{id}")).ok())
+                .flatten()
+                .map(|resolved| resolved.spec)
+        })?;
+    let mut model = Model::from(spec);
+    model.vendor = vendor.to_owned();
+    model.reference = reference.to_owned();
+    Some(model)
 }
 
 /// Every model the user can pick: Koharu's own, and each vendor's that has a
@@ -229,5 +230,20 @@ mod tests {
             claude.pointer("/output_config/format/schema"),
             Some(&schema)
         );
+    }
+
+    #[test]
+    fn catalog_model_resolves_vertex_claude_and_deepseek_models() {
+        let claude = super::catalog_model("vertexai/claude-sonnet-4-6@default")
+            .expect("vertexai Claude model should resolve in builtin catalog");
+        assert_eq!(claude.vendor, "vertexai");
+        assert_eq!(claude.reference, "vertexai/claude-sonnet-4-6@default");
+        assert!(claude.tools);
+
+        let deepseek = super::catalog_model("vertexai/deepseek-ai/deepseek-v3.2-maas")
+            .expect("vertexai DeepSeek model should resolve in builtin catalog");
+        assert_eq!(deepseek.vendor, "vertexai");
+        assert_eq!(deepseek.reference, "vertexai/deepseek-ai/deepseek-v3.2-maas");
+        assert!(deepseek.tools);
     }
 }

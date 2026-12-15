@@ -4,7 +4,7 @@ import * as Sentry from '@sentry/nextjs'
 import { useIsMutating, useMutation } from '@tanstack/react-query'
 import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { BookOpen, FilePlus2, FolderOpen, LoaderCircle, PenLine } from 'lucide-react'
+import { BookOpen, FilePlus2, FolderOpen, LoaderCircle, LocateFixed, PenLine } from 'lucide-react'
 import Image from 'next/image'
 import { useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -63,6 +63,7 @@ import {
 } from '@koharu/ui/components/menubar'
 import { Slider } from '@koharu/ui/components/slider'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
 
 export function TitleBar() {
@@ -82,7 +83,10 @@ export function TitleBar() {
   const pageQuery = usePage(Boolean(project))
   const pages = project?.pages ?? []
   const page = project ? (pageQuery.data ?? null) : null
-  const pageNumber = page ? pages.findIndex((candidate) => candidate.id === page.id) + 1 : 0
+  const activePageId = project?.page ?? page?.id ?? null
+  const pageNumber = activePageId
+    ? pages.findIndex((candidate) => candidate.id === activePageId) + 1
+    : 0
   const history = project?.history
   const original = useKoharuStore((state) => state.original)
   const setOriginal = useKoharuStore((state) => state.setOriginal)
@@ -280,6 +284,31 @@ export function TitleBar() {
                 {t('menu.saveDefaultStyles')}
               </MenubarItem>
               <MenubarSeparator />
+              <MenubarItem
+                disabled={!project}
+                onClick={() =>
+                  project &&
+                  send(
+                    commands.openInMangayomi,
+                    project.name,
+                    'read',
+                    pageNumber > 0 ? pageNumber - 1 : null,
+                  )
+                }
+              >
+                <BookOpen />
+                {t('start.readInMangayomi')}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project}
+                onClick={() =>
+                  project && send(commands.openInMangayomi, project.name, 'locate', null)
+                }
+              >
+                <LocateFixed />
+                {t('start.locateInMangayomi')}
+              </MenubarItem>
+              <MenubarSeparator />
               <MenubarItem disabled={!project} onClick={() => send(commands.close)}>
                 {t('menu.closeProject')}
               </MenubarItem>
@@ -346,9 +375,9 @@ export function TitleBar() {
                 {t('menu.processProject')}
               </MenubarItem>
               <MenubarItem
-                disabled={!project || selectedPages.length === 0}
+                disabled={!project || exportable.length === 0}
                 onClick={() =>
-                  send(commands.runPipeline, { pages: selectedPages }, [...pipelineStages])
+                  send(commands.runPipeline, { pages: exportable }, [...pipelineStages])
                 }
               >
                 {t('menu.processPages')}
@@ -569,28 +598,71 @@ export function TitleBar() {
         </div>
 
         {project && !settingsOpen && (
-          <ToggleGroup
-            value={[reading ? 'read' : 'edit']}
-            onValueChange={([next]) => next && setReading(next === 'read')}
-            aria-label={t('reader.mode')}
-            className='relative z-10 mr-2 shrink-0 rounded-md border border-input bg-background p-0.5'
-          >
-            {(
-              [
-                ['read', BookOpen, t('reader.read')],
-                ['edit', PenLine, t('reader.edit')],
-              ] as const
-            ).map(([value, Icon, label]) => (
-              <ToggleGroupItem
-                key={value}
-                value={value}
-                className='h-6 gap-1 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+          <div className='relative z-10 mr-2 flex shrink-0 items-center gap-1'>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    size='icon-sm'
+                    variant='ghost'
+                    className='size-7 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                    aria-label={t('start.locateInMangayomi')}
+                    onClick={() => send(commands.openInMangayomi, project.name, 'locate', null)}
+                  />
+                }
               >
-                <Icon className='size-3' />
-                {label}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
+                <LocateFixed className='size-3.5' />
+              </TooltipTrigger>
+              <TooltipContent side='bottom'>{t('start.locateInMangayomi')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    size='icon-sm'
+                    variant='ghost'
+                    className='size-7 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                    aria-label={t('start.readInMangayomi')}
+                    onClick={() =>
+                      send(
+                        commands.openInMangayomi,
+                        project.name,
+                        'read',
+                        pageNumber > 0 ? pageNumber - 1 : null,
+                      )
+                    }
+                  />
+                }
+              >
+                <BookOpen className='size-3.5' />
+              </TooltipTrigger>
+              <TooltipContent side='bottom'>{t('start.readInMangayomi')}</TooltipContent>
+            </Tooltip>
+            <ToggleGroup
+              value={[reading ? 'read' : 'edit']}
+              onValueChange={([next]) => next && setReading(next === 'read')}
+              aria-label={t('reader.mode')}
+              className='rounded-md border border-input bg-background p-0.5'
+            >
+              {(
+                [
+                  ['read', BookOpen, t('reader.read')],
+                  ['edit', PenLine, t('reader.edit')],
+                ] as const
+              ).map(([value, Icon, label]) => (
+                <ToggleGroupItem
+                  key={value}
+                  value={value}
+                  className='h-6 gap-1 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                >
+                  <Icon className='size-3' />
+                  {label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
+          </div>
         )}
         {!macOS && <WindowControls />}
       </header>

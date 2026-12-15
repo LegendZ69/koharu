@@ -9,7 +9,8 @@
     "commit": "Commit",
     "dirty": "đã sửa",
     "upstreamBase": "Nền upstream",
-    "versionHistory": "Lịch sử phiên bản"
+    "versionHistory": "Lịch sử phiên bản",
+    "localCheckout": "Kho cục bộ"
   },
   "activity": {
     "dismiss": "Đóng thông báo",
@@ -74,7 +75,8 @@
     "allProviders": "Tất cả nhà cung cấp…",
     "connect": "Kết nối",
     "connectProviders": "Kết nối nhà cung cấp",
-    "connectTitle": "Kết nối nhà cung cấp"
+    "connectTitle": "Kết nối nhà cung cấp",
+    "useModel": "Dùng {{model}}"
   },
   "canvas": {
     "empty": "Chọn một trang để bắt đầu.",
@@ -683,7 +685,7 @@
         "batchingDescription": "Gộp nhiều trang vào một yêu cầu dịch. Mỗi trang vẫn lưu thành một bước hoàn tác riêng.",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "Tùy chọn dịch thuật",
-        "moreSettingsDescription": "Cấu hình ngôn ngữ đích, thị giác, suy luận, xử lý theo lô, lấy mẫu, bộ lọc an toàn và lời nhắc trong cài đặt Dịch thuật."
+        "moreSettingsDescription": "Cấu hình mô hình dịch, ngôn ngữ đích, thị giác, suy luận, xử lý lô, lấy mẫu, bộ lọc an toàn và lời nhắc trong cài đặt Dịch thuật."
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "Hoàn tất cả {{count}} trang",
       "exported": "Đã xuất",
       "notExported": "Chưa xuất"
-    }
+    },
+    "locateInMangayomi": "Định vị trong Mangayomi",
+    "readInMangayomi": "Đọc trong Mangayomi"
   },
   "startup": {
     "description": "Koharu đang tải các thành phần AI trên máy và mở không gian làm việc. Lần đầu có thể mất một lúc.",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "Đang đồng bộ kho lưu trữ cục bộ…",
       "syncingDescription": "Đang tải và cập nhật {{repo}} trong bản sao cục bộ…",
       "doneTitle": "Đã đồng bộ kho cục bộ",
-      "rebuildHint": "Hãy biên dịch lại ứng dụng để chạy các commit mới tải về."
+      "rebuildHint": "Hãy biên dịch lại ứng dụng để chạy các commit mới tải về.",
+      "upToDateTitle": "Kho lưu trữ đã mới nhất",
+      "skippedTitle": "Đã bỏ qua đồng bộ cục bộ",
+      "conflictTitle": "Xung đột đồng bộ cục bộ"
+    },
+    "reinstallLatest": "Cài đặt lại {{version}}",
+    "commitsAvailable": {
+      "title": "Có bản cập nhật mới",
+      "description": "Có {{count}} commit mới khả dụng",
+      "localAheadDescription": "Kho cục bộ ({{local}}) mới hơn bản dựng hiện tại ({{current}}). Hãy biên dịch lại để áp dụng.",
+      "localMismatch": "Đang chạy bản dựng {{built}}, trong khi kho cục bộ ở {{local}}."
+    },
+    "rebuild": {
+      "title": "Đang cập nhật ứng dụng từ kho cục bộ…",
+      "syncingStage": "Đang đồng bộ kho cục bộ…",
+      "buildingStage": "Đang biên dịch và cài đặt ứng dụng…",
+      "syncAndUpdate": "Đồng bộ & Cập nhật",
+      "rebuildAndRelaunch": "Biên dịch lại & Khởi động lại"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "Tải thêm",
     "loadingChangelog": "Đang tải nhật ký thay đổi đầy đủ…",
     "noFileChanges": "Không có tệp nào thay đổi trong phạm vi này.",
-    "viewDiff": "Diff"
+    "viewDiff": "Diff",
+    "localCheckout": "Cục bộ {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

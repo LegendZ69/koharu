@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AppWindow,
+  BookOpen,
   Check,
   ChevronDown,
   Copy,
@@ -13,6 +14,7 @@ import {
   FolderPlus,
   ImageUp,
   Library,
+  LocateFixed,
   Minus,
   Pencil,
   Plus,
@@ -28,7 +30,12 @@ import { ListSearch } from '@/components/controls/PickerSearch'
 import { Gallery } from '@/components/start/Gallery'
 import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, type ProjectSummary, type StartImportSource } from '@koharu/ipc/protocol'
+import {
+  commands,
+  type MangayomiAction,
+  type ProjectSummary,
+  type StartImportSource,
+} from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { useComboboxFilter } from '@koharu/ui/components/combobox'
 import {
@@ -229,6 +236,8 @@ export function StartView() {
     onSuccess: () => refresh(projectsKey),
   })
   const reveal = (projectName: string | null) => send(commands.revealProject, projectName)
+  const openInMangayomi = (projectName: string, action: MangayomiAction) =>
+    send(commands.openInMangayomi, projectName, action, null)
   const beginRename = (projectName: string) => {
     setProjectToRename(projectName)
     setRenameValue(projectName)
@@ -533,6 +542,8 @@ export function StartView() {
                   busy={busy}
                   onOpen={(project) => !busy && opening.mutate(project)}
                   onOpenInNewWindow={(project) => !busy && openingInNewWindow.mutate(project)}
+                  onReadInMangayomi={(project) => openInMangayomi(project, 'read')}
+                  onLocateInMangayomi={(project) => openInMangayomi(project, 'locate')}
                   onRename={beginRename}
                   onDuplicate={(project) => !busy && duplicating.mutate(project)}
                   onReveal={(project) => reveal(project)}
@@ -595,6 +606,8 @@ function ProjectList({
   busy,
   onOpen,
   onOpenInNewWindow,
+  onReadInMangayomi,
+  onLocateInMangayomi,
   onRename,
   onDuplicate,
   onReveal,
@@ -606,6 +619,8 @@ function ProjectList({
   busy: boolean
   onOpen: (project: string) => void
   onOpenInNewWindow: (project: string) => void
+  onReadInMangayomi: (project: string) => void
+  onLocateInMangayomi: (project: string) => void
   onRename: (project: string) => void
   onDuplicate: (project: string) => void
   onReveal: (project: string) => void
@@ -702,6 +717,8 @@ function ProjectList({
                 <ContextMenuContent className='w-auto min-w-36'>
                   <ProjectActions
                     onOpenInNewWindow={() => onOpenInNewWindow(project.name)}
+                    onReadInMangayomi={() => onReadInMangayomi(project.name)}
+                    onLocateInMangayomi={() => onLocateInMangayomi(project.name)}
                     onRename={() => onRename(project.name)}
                     onDuplicate={() => onDuplicate(project.name)}
                     onReveal={() => onReveal(project.name)}
@@ -716,6 +733,20 @@ function ProjectList({
                   onClick={() => onOpenInNewWindow(project.name)}
                 >
                   <AppWindow strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.readInMangayomi')}
+                  disabled={busy}
+                  onClick={() => onReadInMangayomi(project.name)}
+                >
+                  <BookOpen strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.locateInMangayomi')}
+                  disabled={busy}
+                  onClick={() => onLocateInMangayomi(project.name)}
+                >
+                  <LocateFixed strokeWidth={1.5} className='size-3.5' />
                 </RowActionButton>
                 <RowActionButton
                   label={t('start.renameAction')}
@@ -799,12 +830,16 @@ function RowActionButton({
 
 function ProjectActions({
   onOpenInNewWindow,
+  onReadInMangayomi,
+  onLocateInMangayomi,
   onRename,
   onDuplicate,
   onReveal,
   onDelete,
 }: {
   onOpenInNewWindow: () => void
+  onReadInMangayomi: () => void
+  onLocateInMangayomi: () => void
   onRename: () => void
   onDuplicate: () => void
   onReveal: () => void
@@ -816,6 +851,14 @@ function ProjectActions({
       <ContextMenuItem onClick={onOpenInNewWindow}>
         <AppWindow className='size-3.5' />
         {t('start.openInNewWindow')}
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onReadInMangayomi}>
+        <BookOpen className='size-3.5' />
+        {t('start.readInMangayomi')}
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onLocateInMangayomi}>
+        <LocateFixed className='size-3.5' />
+        {t('start.locateInMangayomi')}
       </ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem onClick={onRename}>

@@ -9,7 +9,8 @@
     "commit": "提交",
     "dirty": "改过哉",
     "upstreamBase": "上游基线",
-    "versionHistory": "版本历史"
+    "versionHistory": "版本历史",
+    "localCheckout": "本地仓库"
   },
   "activity": {
     "dismiss": "关闭",
@@ -74,7 +75,8 @@
     "allProviders": "全部提供商…",
     "connect": "连接",
     "connectProviders": "连接提供商",
-    "connectTitle": "连接提供商"
+    "connectTitle": "连接提供商",
+    "useModel": "用 {{model}}"
   },
   "canvas": {
     "empty": "先选一页，就好开始。",
@@ -683,7 +685,7 @@
         "batchingDescription": "拿几页合勒一淘发一趟翻译请求。每页还是单独一步撤销。",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "翻译选项",
-        "moreSettingsDescription": "目标语言、视觉、推理、批量处理、采样、安全过滤同提示词请到“翻译”设置里向调整。"
+        "moreSettingsDescription": "勒“翻译”设置里向配置翻译模型、目标语言、视觉、推理、批处理、采样、安全过滤器同提示词。"
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "全部 {{count}} 页完成",
       "exported": "已导出",
       "notExported": "未导出"
-    }
+    },
+    "locateInMangayomi": "勒 Mangayomi 里向定位",
+    "readInMangayomi": "勒 Mangayomi 里向看"
   },
   "startup": {
     "description": "来勒加载本地 AI 运行时搭准备工作区。头一趟启动作兴要等一歇。",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "来勒同步本地仓库…",
       "syncingDescription": "来勒本地仓库里向拉取搭更新 {{repo}}…",
       "doneTitle": "本地仓库同步好哉",
-      "rebuildHint": "重新构建应用就好运行最新拉下来个提交哉。"
+      "rebuildHint": "重新构建应用就好运行最新拉下来个提交哉。",
+      "upToDateTitle": "本地仓库已经最新",
+      "skippedTitle": "跳过本地同步",
+      "conflictTitle": "本地同步有冲突"
+    },
+    "reinstallLatest": "重装 {{version}}",
+    "commitsAvailable": {
+      "title": "有新更新",
+      "description": "有 {{count}} 个新提交好用",
+      "localAheadDescription": "本地仓库（{{local}}）比当前构建（{{current}}）新。重新构建以应用更新。",
+      "localMismatch": "当前运行构建是 {{built}}，本地仓库勒 {{local}}。"
+    },
+    "rebuild": {
+      "title": "正勒从本地仓库更新应用…",
+      "syncingStage": "正勒同步本地仓库…",
+      "buildingStage": "正勒构建同安装应用…",
+      "syncAndUpdate": "同步并更新应用",
+      "rebuildAndRelaunch": "重新构建并重启"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "再加载眼",
     "loadingChangelog": "来勒加载完整更新日志…",
     "noFileChanges": "该范围里向呒没文件改动。",
-    "viewDiff": "看差异"
+    "viewDiff": "看差异",
+    "localCheckout": "本地 {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",

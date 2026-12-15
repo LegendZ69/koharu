@@ -9,7 +9,8 @@
     "commit": "الالتزام",
     "dirty": "معدّل",
     "upstreamBase": "أساس المنبع",
-    "versionHistory": "سجل الإصدارات"
+    "versionHistory": "سجل الإصدارات",
+    "localCheckout": "المستودع المحلي"
   },
   "activity": {
     "dismiss": "تجاهل",
@@ -74,7 +75,8 @@
     "allProviders": "جميع المزودين…",
     "connect": "اتصال",
     "connectProviders": "ربط المزودين",
-    "connectTitle": "ربط مزود"
+    "connectTitle": "ربط مزود",
+    "useModel": "استخدام {{model}}"
   },
   "canvas": {
     "empty": "اختر صفحة للبدء.",
@@ -683,7 +685,7 @@
         "batchingDescription": "تجميع عدة صفحات في طلب ترجمة واحد. تبقى لكل صفحة خطوة تراجع مستقلة.",
         "moreSettings": "More translation settings…",
         "moreSettingsTitle": "خيارات الترجمة",
-        "moreSettingsDescription": "اضبط اللغة الهدف والرؤية والتفكير والدفعات والعينات وفلاتر الأمان والموجهات في إعدادات الترجمة."
+        "moreSettingsDescription": "قم بتكوين نموذج الترجمة واللغة المستهدفة والرؤية والاستدلال والمعالجة الدفعية وأخذ العينات وفلاتر الأمان والموجهات في إعدادات الترجمة."
       }
     },
     "providers": {
@@ -867,7 +869,9 @@
       "allDone_other": "اكتملت جميع الصفحات ({{count}})",
       "exported": "تم التصدير",
       "notExported": "غير مصدّر"
-    }
+    },
+    "locateInMangayomi": "تحديد الموقع في Mangayomi",
+    "readInMangayomi": "القراءة في Mangayomi"
   },
   "startup": {
     "description": "جارٍ تحميل بيئات الذكاء الاصطناعي المحلية وتحضير مساحة العمل. قد يستغرق التشغيل الأول لحظة.",
@@ -1030,7 +1034,24 @@
       "syncingTitle": "جارٍ مزامنة المستودع المحلي…",
       "syncingDescription": "جارٍ جلب وتحديث {{repo}} في النسخة المحلية…",
       "doneTitle": "تمت مزامنة المستودع المحلي",
-      "rebuildHint": "أعد بناء التطبيق لتشغيل التعديلات التي تم جلبها حديثاً."
+      "rebuildHint": "أعد بناء التطبيق لتشغيل التعديلات التي تم جلبها حديثاً.",
+      "upToDateTitle": "المستودع محدّث بالفعل",
+      "skippedTitle": "تم تخطي المزامنة المحلية",
+      "conflictTitle": "تعارض في المزامنة المحلية"
+    },
+    "reinstallLatest": "إعادة تثبيت {{version}}",
+    "commitsAvailable": {
+      "title": "تحديثات متوفرة",
+      "description": "يتوفر {{count}} إيداع جديد",
+      "localAheadDescription": "النسخة المحلية ({{local}}) أحدث من هذا الإصدار ({{current}}). أعد البناء للتطبيق.",
+      "localMismatch": "يتم تشغيل البناء {{built}} بينما النسخة المحلية عند {{local}}."
+    },
+    "rebuild": {
+      "title": "جارٍ تحديث التطبيق من النسخة المحلية…",
+      "syncingStage": "جارٍ مزامنة المستودع المحلي…",
+      "buildingStage": "جارٍ بناء التطبيق وتثبيته…",
+      "syncAndUpdate": "مزامنة وتحديث التطبيق",
+      "rebuildAndRelaunch": "إعادة البناء وإعادة التشغيل"
     }
   },
   "window": {
@@ -1069,7 +1090,8 @@
     "loadMore": "تحميل المزيد",
     "loadingChangelog": "جارٍ تحميل سجل التغييرات الكامل…",
     "noFileChanges": "لا توجد تغييرات في الملفات ضمن هذا النطاق.",
-    "viewDiff": "الفروقات"
+    "viewDiff": "الفروقات",
+    "localCheckout": "محلي {{commit}}"
   },
   "drop": {
     "editorTitle": "Drop to import page",
