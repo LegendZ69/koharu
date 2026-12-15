@@ -111,6 +111,9 @@
     "export": "Xuất",
     "imageFormat": "Định dạng ảnh",
     "quality": "Chất lượng",
+    "replace": "Thay thế",
+    "replaceDescription": "{{folder}} đã có tệp thuộc loại này. Các tệp được xuất sẽ thay thế mọi tệp trùng tên và không thể hoàn tác.",
+    "replaceTitle": "Thay thế các tệp trùng tên?",
     "title": "Xuất {{format}}"
   },
   "feedback": {
@@ -586,6 +589,19 @@
       "signedIn": "Đã đăng nhập với tên {{name}}",
       "title": "Thư viện truyện"
     },
+    "hardware": {
+      "architecture": "Khả năng tính toán CUDA của GPU này là {{version}}, còn Koharu cần {{required}} trở lên.",
+      "description": "Các bộ xử lý đồ họa (GPU) Koharu tìm thấy và bộ Koharu dùng để chạy mô hình.",
+      "driver": "Trình điều khiển của GPU này hỗ trợ CUDA {{version}}, còn Koharu cần CUDA {{required}} trở lên. Hãy cập nhật trình điều khiển NVIDIA.",
+      "failed": "Koharu không thể khởi động trên GPU này: {{error}}",
+      "getDrivers": "Tải trình điều khiển NVIDIA",
+      "gpus": "Bộ xử lý đồ họa",
+      "memoryFree": "Còn trống {{free}}/{{total}}",
+      "none": "Koharu không tìm thấy bộ xử lý đồ họa nào có thể chạy mô hình.",
+      "preparing": "Đang chuẩn bị bộ xử lý đồ họa…",
+      "running": "Được chọn tự động cho các mô hình cục bộ",
+      "title": "Phần cứng"
+    },
     "keyboard": {
       "biggerType": "Tăng cỡ chữ",
       "description": "Phím của từng lệnh và công cụ, ban đầu giống Photoshop. Bấm vào một phím, rồi nhấn phím muốn dùng thay thế.",
@@ -702,6 +718,7 @@
       "appearance": "Giao diện",
       "canvas": "Trang vẽ",
       "gallery": "Thư viện truyện",
+      "hardware": "Phần cứng",
       "keyboard": "Bàn phím",
       "pipeline": "Quy trình xử lý",
       "providers": "Nhà cung cấp",

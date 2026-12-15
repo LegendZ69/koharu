@@ -26,7 +26,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _};
 use tauri_runtime_cef::CefRuntime;
 use tokio::sync::{
-    broadcast::{Receiver, error::RecvError},
+    broadcast::{
+        Receiver,
+        error::{RecvError, TryRecvError},
+    },
     oneshot,
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -239,7 +242,7 @@ impl App {
     }
 
     /// Starts forwarding pipeline events (per-window), downloads (global),
-    /// system resource telemetry, and serving MCP.
+    /// system resource telemetry, the runtime, and serving MCP.
     pub fn start(self: &Arc<Self>, handle: AppHandle<CefRuntime>) {
         let _ = self.handle.set(handle);
         let app = Arc::clone(self);
@@ -296,10 +299,19 @@ impl App {
             }
         });
         let app = Arc::clone(self);
+        // Subscribed before the runtime starts, so its first download is told.
+        let mut transfers = koharu_runtime::transfers();
         tauri::async_runtime::spawn(async move {
-            let mut transfers = koharu_runtime::transfers();
             while let Some(transfer) = transfers.next().await {
                 app.emit(events::DOWNLOAD, transfer);
+            }
+        });
+        // The runtime starts now rather than when a model first needs it, so
+        // the interface can name the GPU from the start. A failed start is
+        // tried again when a model or the interface next asks for the device.
+        tauri::async_runtime::spawn(async {
+            if let Err(error) = koharu_runtime::device().await {
+                tracing::warn!("the runtime didn't start: {error:#}");
             }
         });
         let app = Arc::clone(self);
@@ -668,7 +680,7 @@ impl App {
         AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 let mut told = Vec::new();
-                let lagged = match changes.recv().await {
+                let mut lagged = match changes.recv().await {
                     Ok(change) => {
                         told.push(change);
                         false
@@ -676,8 +688,14 @@ impl App {
                     Err(RecvError::Lagged(_)) => true,
                     Err(RecvError::Closed) => return,
                 };
-                while let Ok(change) = changes.try_recv() {
-                    told.push(change);
+                // Changes lost while draining count as lagged too: the
+                // receiver skips past them, and no later recv tells of them.
+                loop {
+                    match changes.try_recv() {
+                        Ok(change) => told.push(change),
+                        Err(TryRecvError::Lagged(_)) => lagged = true,
+                        Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+                    }
                 }
                 let showing = Arc::clone(&app);
                 let target = label.clone();
@@ -690,6 +708,7 @@ impl App {
                         })
                     };
                     let shown = showing.settle(&target);
+                    // The interface missed changes: it reads the project again.
                     if lagged {
                         let name = showing
                             .workspace(&target)
@@ -861,6 +880,14 @@ impl App {
                             layer: Some(layer),
                         },
                         BTreeSet::from([Stage::Inpaint]),
+                        None,
+                    )
+                    .map(drop),
+                Effect::Detect { page, rect } => self
+                    .process(
+                        label,
+                        Target::Region { page, rect },
+                        BTreeSet::from([Stage::Detect]),
                         None,
                     )
                     .map(drop),

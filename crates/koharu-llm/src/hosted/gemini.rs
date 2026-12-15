@@ -11,12 +11,12 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use bytes::Bytes;
+use futures::TryStreamExt as _;
 use http::{StatusCode, header::CONTENT_TYPE};
 use rig_core::{
     catalog::{Catalog, ModelSpec},
     driver::DynModel,
-    http_client::{self, DynHttpClient, HttpClientExt as _},
+    http_client::{self, DynHttpClient, HttpClientExt as _, RequestBody},
     operation::Completion,
     providers::{gemini::BASE_URL, registry::ProviderId},
 };
@@ -334,13 +334,21 @@ async fn list_generative_language_models(
             builder = builder.header("x-goog-api-key", key);
         }
         let request = builder
-            .body(Bytes::new())
+            .body(RequestBody::Bytes(bytes::Bytes::new()))
             .map_err(|error| ListError::Fatal(error.into()))?;
         let response = http.send(request).await.map_err(classify_http_error)?;
-        let body = response
-            .into_body()
+        let response = http_client::reject_non_success(response)
             .await
-            .map_err(|error| ListError::FallbackEligible(anyhow!(error)))?;
+            .map_err(classify_http_error)?;
+        let mut body = Vec::new();
+        let mut stream = response.into_body();
+        while let Some(chunk) = stream
+            .try_next()
+            .await
+            .map_err(|error| ListError::FallbackEligible(anyhow!(error)))?
+        {
+            body.extend_from_slice(&chunk);
+        }
         let (page_models, next) = parse_models_page(&body).map_err(ListError::FallbackEligible)?;
         models.extend(page_models);
         let Some(next) = next else { break };

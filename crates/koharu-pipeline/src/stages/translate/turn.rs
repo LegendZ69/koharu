@@ -1,5 +1,7 @@
 //! A page's turn of the conversation.
 
+use std::io;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use icu_locale::LocaleExpander;
 use icu_locale_core::LanguageIdentifier;
@@ -17,6 +19,7 @@ use koharu_llm::{
     },
 };
 use rig_memory::estimate_message_tokens;
+use serde::Serialize as _;
 use serde_json::{Map, Value, json};
 
 use super::{Conversation, Exchange};
@@ -556,9 +559,13 @@ fn failure(error: PromptError) -> anyhow::Error {
 }
 
 /// A key for each of `count` texts, numbered from 1 and padded to one width,
-/// so they sort in reading order wherever an object's keys are sorted.
+/// so they sort in reading order wherever an object's keys are sorted. The
+/// width has a digit to spare, so every key opens with a 0: JavaScript puts
+/// a key that reads as a whole number, such as `10`, at the front of an
+/// object, and LM Studio, which parses the schema so, would ask for the
+/// answer's texts in that order.
 pub(super) fn keys(count: usize) -> Vec<String> {
-    let width = count.to_string().len();
+    let width = count.to_string().len() + 1;
     (1..=count)
         .map(|number| format!("{number:0width$}"))
         .collect()
@@ -586,14 +593,60 @@ pub(super) fn batch_keys(counts: &[usize]) -> Vec<String> {
         .collect()
 }
 
-/// The page as a JSON object of `keys` to `texts`, a text a line, in order.
+/// The page as a JSON object of `keys` to `texts`, a text a line.
 pub(super) fn numbered(keys: &[String], texts: &[String]) -> String {
-    let lines = keys
-        .iter()
-        .zip(texts)
-        .map(|(key, text)| format!("  {}: {}", json!(key), json!(text)))
-        .collect::<Vec<_>>();
-    format!("{{\n{}\n}}", lines.join(",\n"))
+    format!("{:#}", object(keys, texts))
+}
+
+/// The answer of `translations` to `keys` as a local model writes one: on one
+/// line, with the separators koharu-llm's grammar holds it to (`grammar` in
+/// `local/wire.rs`), so the history never shows the model an answer laid out
+/// as it can't write one.
+pub(super) fn answer(keys: &[String], translations: &[String]) -> String {
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, Separators);
+    object(keys, translations)
+        .serialize(&mut serializer)
+        .expect("a JSON value writes to memory");
+    String::from_utf8(bytes).expect("serde_json writes UTF-8")
+}
+
+/// serde_json's compact form with the grammar's separators.
+struct Separators;
+
+impl serde_json::ser::Formatter for Separators {
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        out: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.begin_object_key(out, first)
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        out: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        match first {
+            true => Ok(()),
+            false => out.write_all(b", "),
+        }
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, out: &mut W) -> io::Result<()> {
+        out.write_all(b": ")
+    }
+}
+
+/// A JSON object of `keys` to `texts`.
+fn object(keys: &[String], texts: &[String]) -> Value {
+    Value::Object(
+        keys.iter()
+            .cloned()
+            .zip(texts.iter().cloned().map(Value::String))
+            .collect(),
+    )
 }
 
 /// An object with a string for each of `keys`. Every property is required,
@@ -647,8 +700,8 @@ mod tests {
     #[tokio::test]
     async fn a_local_answer_cut_off_is_asked_for_again_sampled() -> Result<()> {
         let mock = MockCompletionModel::from_turns([
-            MockTurn::text(r#"{"1": "Aaaaaa"#).with_finish_reason(FinishReason::Length),
-            MockTurn::text(r#"{"1": "Argh!"}"#),
+            MockTurn::text(r#"{"01": "Aaaaaa"#).with_finish_reason(FinishReason::Length),
+            MockTurn::text(r#"{"01": "Argh!"}"#),
         ])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let texts = ["ぎゃああ".to_owned()];
@@ -671,27 +724,28 @@ mod tests {
     }
 
     #[test]
-    fn keys_sort_in_reading_order() {
+    fn keys_sort_in_reading_order_and_none_is_a_whole_number() {
         let mut sorted = keys(12);
         sorted.sort();
         assert_eq!(sorted, keys(12));
-        assert_eq!(keys(12)[0], "01");
+        assert_eq!(keys(12)[0], "001");
+        assert!(keys(12).iter().all(|key| key.starts_with('0')));
     }
 
     #[test]
     fn an_answer_must_hold_every_text_and_no_other() {
         let keys = keys(2);
         assert_eq!(
-            answers(r#"{"1": " One ", "2": "Two"}"#, &keys).expect("an answer"),
+            answers(r#"{"01": " One ", "02": "Two"}"#, &keys).expect("an answer"),
             ["One", "Two"]
         );
-        assert!(answers(r#"{"1": "One"}"#, &keys).is_err());
-        assert!(answers(r#"{"1": "One", "2": " "}"#, &keys).is_err());
-        assert!(answers(r#"{"1": "One", "2": "Two", "3": "Three"}"#, &keys).is_err());
+        assert!(answers(r#"{"01": "One"}"#, &keys).is_err());
+        assert!(answers(r#"{"01": "One", "02": " "}"#, &keys).is_err());
+        assert!(answers(r#"{"01": "One", "02": "Two", "03": "Three"}"#, &keys).is_err());
         assert!(answers("One, Two", &keys).is_err());
         let fenced = indoc! {r#"
             ```json
-            {"1": "One", "2": "Two"}
+            {"01": "One", "02": "Two"}
             ```"#
         };
         assert_eq!(answers(fenced, &keys).expect("an answer"), ["One", "Two"]);

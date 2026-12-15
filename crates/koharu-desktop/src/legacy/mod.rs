@@ -1043,6 +1043,7 @@ fn populate_session(session: &mut Session, legacy_dir: &Path, scene: &StoredScen
                 ops.push(Op::AddPage {
                     id: Some(page_ref.clone()),
                     index: page_index,
+                    name: None,
                     size: None,
                     background: Some(hash),
                     region: None,
@@ -1054,6 +1055,7 @@ fn populate_session(session: &mut Session, legacy_dir: &Path, scene: &StoredScen
                 ops.push(Op::AddPage {
                     id: Some(page_ref.clone()),
                     index: page_index,
+                    name: None,
                     size: Some(Size { width: w, height: h }),
                     background: None,
                     region: None,
@@ -1066,6 +1068,7 @@ fn populate_session(session: &mut Session, legacy_dir: &Path, scene: &StoredScen
             ops.push(Op::AddPage {
                 id: Some(page_ref.clone()),
                 index: page_index,
+                name: None,
                 size: Some(Size { width: w, height: h }),
                 background: None,
                 region: None,

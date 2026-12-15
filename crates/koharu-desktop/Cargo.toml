@@ -15,7 +15,9 @@ publish.workspace = true
 alphanumeric-sort = { workspace = true }
 anyhow = { workspace = true }
 arboard = { workspace = true }
+avif-decode = { workspace = true }
 blake3 = { workspace = true }
+bytemuck = { workspace = true }
 cef = { workspace = true }
 dirs = { workspace = true }
 flate2 = { workspace = true }
@@ -27,6 +29,7 @@ heck = { workspace = true }
 image = { workspace = true }
 indoc = { workspace = true }
 infer = { workspace = true }
+jxl-codec = { workspace = true }
 koharu-agent = { workspace = true }
 koharu-canvas = { workspace = true }
 koharu-config = { workspace = true }
@@ -71,7 +74,6 @@ tauri-plugin-single-instance = { workspace = true }
 tauri-plugin-updater = { workspace = true }
 tauri-plugin-window-state = { workspace = true }
 tauri-runtime-cef = { workspace = true }
-tauri-winit = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -81,6 +83,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 webp = { workspace = true }
 wgpu = { workspace = true }
+winit = { workspace = true }
 zip = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -121,8 +121,8 @@ impl From<&ModelSpec> for Model {
             reasoning_source,
             kind: spec.details.kind.clone(),
             local,
-            input_price: spec.pricing.map(|pricing| pricing.input),
-            output_price: spec.pricing.map(|pricing| pricing.output),
+            input_price: spec.pricing.as_ref().map(|pricing| pricing.input),
+            output_price: spec.pricing.as_ref().map(|pricing| pricing.output),
         }
     }
 }

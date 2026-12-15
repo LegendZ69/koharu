@@ -24,6 +24,7 @@ only.
 | the project, or some pages | any of detect, recognize, inpaint, and translate | one click; detection again with new thresholds |
 | some blocks | recognize, inpaint, and translate | reading a block you drew; translating again after fixing a line |
 | a painted area | inpaint, with an optional prompt, onto a raster or a clean-up it names, or a new raster | the remove brush, as Photoshop's Content-Aware Fill [Photoshop Content-Aware Fill] and Generative Fill [Photoshop Generative Fill] fill a selection |
+| a box on a page | detect there | the text block tool, over a text detection missed |
 
 - **A run starts fresh.** It runs every stage it's given on everything it
   names, replacing what's there. To go on with an unfinished chapter, run the
@@ -36,8 +37,8 @@ only.
   panels and balloons holding it, and adds no second block over a block it
   leaves.
 - **A request that can't run fails at once**: no stages, detection on blocks, a
-  stage other than inpainting on an area, or a page or block the project
-  doesn't hold.
+  stage other than inpainting on an area or detection on a box, or a page or
+  block the project doesn't hold.
 - **What a run told** is kept in order as it's told, the last event saying how
   it ended, so a caller that looks late still sees everything, as ComfyUI keeps
   a prompt's history [ComfyUI routes].
@@ -52,7 +53,7 @@ more. Only a stage knows its models.
 
 | Stage | Default model | Reads | Writes |
 |---|---|---|---|
-| detect | Koharu Layout HighRes, and YuzuMarker.FontDetection with `detector.style` | the scan | panels, balloons with outlines, and blocks in reading order, in place of the ones there; each block's source frame, tilt, direction, and mask, and with `detector.style`, the kind of face its text is lettered in |
+| detect | Koharu Layout HighRes, and YuzuMarker.FontDetection with `detector.style` | the scan | panels, balloons with outlines, and blocks in reading order, in place of the ones there; each block's source frame, tilt, direction, and mask, and with `detector.style`, the kind of face its text is lettered in. In a box, only blocks for the lettering more than half inside it, found down to a lower score, that no block holds, each in the balloon under it, else the panel, and the box itself as an empty block where it finds none |
 | recognize | Manga OCR AR | the scan inside each block's source frame, with other blocks' glyphs blanked | the source's wording and its language |
 | inpaint | LaMa | the scan, each block's mask, its balloon, and its panel; for an area, the page as drawn without its lettering | the block's clean-up under its mask; for an area, that part of the raster or the clean-up it names, whose mask opens there, or a new raster limited to it by a layer mask |
 | translate | Index-Translate 9B | the page's sources in reading order, and with vision the scan | each block's translation: wording, language, and placement |
@@ -228,7 +229,7 @@ merge stays within a megapixel. A window never spans two panels.
 | Inpainter | Redraws | Takes a prompt | Keeps |
 |---|---|---|---|
 | LaMa | the mask | no | the mask's pixels |
-| FLUX.3 Klein, Qwen-Image 2.1 Turbo | the whole window, edited with the window as its reference, the way both models' makers publish editing, since neither ships inpainting [FLUX.3 Klein] [Qwen-Image 2.1] | yes: an area's own, or else the settings' | the window, its colours matched to the original's away from the mask: a block the part within 256 pixels of its lettering, an area all of it |
+| FLUX.3 Klein, Qwen-Image 2.1 Turbo and Uncensored, Ideogram 4.6 dev | the whole window, edited with the window as its reference, the way the models' makers publish editing, since none ships inpainting [FLUX.3 Klein] [Qwen-Image 2.1] [Ideogram 4.6] | yes: an area's own, or else the settings' | the window, its colours matched to the original's away from the mask: a block the part within 256 pixels of its lettering, an area all of it |
 
 What a model keeps shows through the mask, as Photoshop keeps a Generative
 Fill result whole on its layer, under a layer mask the user can paint to show
@@ -319,7 +320,7 @@ doesn't name in English.
 | `detector.dilation` | 3 pixels |
 | `detector.thresholds.text`, `onomatopoeia` | the model's own; balloons and panels always take the model's |
 | `recognizer.model` | `hayai-ocr`, or `manga-ocr-ar` or `baberu-ocr` |
-| `inpainter.model` | `lama`, or `flux3-klein` or `qwen-image` |
+| `inpainter.model` | `lama`, or `flux3-klein`, `qwen-image`, `qwen-image-uncensored` or `ideogram-4.6` |
 | `inpainter.fill` | `flux3-klein`, or another inpainter, the one Generative Fill's bar picks and keeps, as Photoshop's Generative Fill keeps its own model [Photoshop Generative Fill] |
 | `inpainter.prompt` | asks the model to remove all text and keep everything else, for a run that brings none |
 | `translator.model` | `koharu/index-translate-9b` |
@@ -329,7 +330,9 @@ doesn't name in English.
 | `translator.reasoning` | the model's own, or `off` or an effort level, one word |
 
 Manga OCR AR is CC BY-NC-SA 4.0, so a user who picks it is held to
-non-commercial use. Telea's port keeps OpenCV's BSD-style license, so this
+non-commercial use. Ideogram 4.6 dev is under Ideogram's Non-Commercial Model
+Agreement, which allows commercial use only below 1 million US dollars in
+annual revenue. Telea's port keeps OpenCV's BSD-style license, so this
 crate's license is `MIT OR Apache-2.0 AND BSD-3-Clause`.
 
 ## Sources
@@ -338,7 +341,7 @@ Read in November 2026.
 
 - Adobe: [Photoshop Content-Aware Fill], [Photoshop Generative Fill],
   [Photoshop combine variations]
-- Editing models: [FLUX.3 Klein], [Qwen-Image 2.1]
+- Editing models: [FLUX.3 Klein], [Qwen-Image 2.1], [Ideogram 4.6]
 - [ComfyUI routes], [Ollama keep_alive], [OpenCV inpaint], [CLDR], [Index-Translate], [JLREQ], [Whisper]
 - Lettering: [Manga balloon basics], [Comicraft glossary], [Manga font kinds]
 
@@ -347,6 +350,7 @@ Read in November 2026.
 [Photoshop combine variations]: https://www.adobe.com/learn/photoshop/web/combine-variations-generative-fill
 [FLUX.3 Klein]: https://docs.comfy.org/tutorials/flux/flux-3-klein
 [Qwen-Image 2.1]: https://github.com/QwenLM/Qwen-Image-2.1
+[Ideogram 4.6]: https://github.com/ideogram-oss/ideogram4.6/tree/8d4685de27e2ba222dee8c757842c923f4cbb67d
 [ComfyUI routes]: https://docs.comfy.org/development/comfyui-server/comms_routes
 [Ollama keep_alive]: https://docs.ollama.com/faq
 [OpenCV inpaint]: https://github.com/opencv/opencv/blob/fe38fc608f6acb8b68953438a62305d8318f4fcd/modules/photo/src/inpaint.cpp

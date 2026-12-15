@@ -1140,65 +1140,24 @@ fn a_remove_stroke_goes_onto_the_selected_cleanup() {
     ));
 }
 
-/// A box drawn with the text block tool adds a block in the balloon under it,
-/// else in the panel, else on the page: its source's frame and its mask are
-/// the box. A click adds nothing.
+/// A box drawn with the text block tool asks the host to detect in it, on the
+/// page and clipped to it; a click asks nothing.
 #[test]
-fn a_drawn_box_adds_a_text_block_where_it_lies() {
-    let Some(mut fixture) = unscaled_of(
-        (200, 200),
-        vec![
-            json!({"op": "add_layer", "id": "$panel", "page": "$page", "index": 0, "layer": {
-                "kind": "panel", "outline": "M0 0 H100 V200 H0 Z",
-            }}),
-            json!({"op": "add_layer", "page": "$page", "parent": "$panel", "index": 0, "layer": {
-                "kind": "balloon", "outline": "M10 10 H90 V90 H10 Z",
-            }}),
-        ],
-    ) else {
+fn a_drawn_box_asks_for_detection_in_it() {
+    let Some(mut fixture) = unscaled_of((200, 200), Vec::new()) else {
         return;
     };
-    let panel = layers(&fixture)[0];
-    let balloon = fixture
-        .session
-        .lock()
-        .project()
-        .layer(panel)
-        .expect("a panel")
-        .children[0]
-        .id;
     fixture.canvas.set_tool(Tool::Block);
     let effects = gesture(&mut fixture.canvas, (20.0, 20.0), (20.0, 20.0));
     assert!(effects.is_empty(), "{effects:?}");
-    for (from, to, holder) in [
-        ((20.0, 20.0), (40.0, 60.0), Some(balloon)),
-        ((20.0, 120.0), (60.0, 140.0), Some(panel)),
-        ((120.0, 20.0), (160.0, 40.0), None),
-    ] {
-        let effects = gesture(&mut fixture.canvas, from, to);
-        assert_eq!(apply(&mut fixture, effects), ["add_text"]);
-        let [id] = fixture.canvas.selection()[..] else {
-            panic!("the block selected");
-        };
-        let session = fixture.session.lock();
-        let project = session.project();
-        let parent = project
-            .parent(id)
-            .expect("a parent")
-            .1
-            .map(|layer| layer.id);
-        assert_eq!(parent, holder);
-        let blocks = project.blocks(fixture.page).expect("blocks");
-        let (_, block) = blocks
-            .iter()
-            .find(|(found, _)| *found == id)
-            .expect("a block");
-        let drawn = kurbo::Rect::from_points(from, to);
-        assert_eq!(block.source.bounds(), Some(drawn));
-        let rect = koharu_scene::Rect::covering(drawn, 200, 200).expect("a box");
-        let mask = session.pixels(block.mask.id, rect).expect("a mask");
-        assert!(mask.iter().all(|&value| value == 255));
-    }
+    let effects = gesture(&mut fixture.canvas, (20.0, 120.0), (260.0, 140.0));
+    let [Effect::Detect { page, rect }] = effects[..] else {
+        panic!("detection asked for: {effects:?}");
+    };
+    assert_eq!(page, fixture.page);
+    let drawn = kurbo::Rect::new(20.0, 120.0, 260.0, 140.0);
+    assert_eq!(Some(rect), koharu_scene::Rect::covering(drawn, 200, 200));
+    assert_eq!(rect.x + rect.width as i32, 200);
 }
 
 #[test]
@@ -2484,10 +2443,10 @@ fn a_handle_of_a_box_being_typed_resizes_it() {
 }
 
 /// A double click on a text with the select tool types into it with the
-/// type tool, and a press just outside it or one with Ctrl moves it, typing
-/// going on, as Photoshop's Move and Type tools do.
+/// type tool until typing ends, and a press just outside it or one with Ctrl
+/// moves it, typing going on, as Photoshop's Move and Type tools do.
 #[test]
-fn a_double_click_picks_the_type_tool_and_a_press_beside_the_text_moves_it() {
+fn a_double_click_picks_the_type_tool_until_typing_ends_and_a_press_beside_the_text_moves_it() {
     let Some(mut fixture) = unscaled(typed_text(json!("Hello"))) else {
         return;
     };
@@ -2530,6 +2489,8 @@ fn a_double_click_picks_the_type_tool_and_a_press_beside_the_text_moves_it() {
     );
     type_text(&mut fixture.canvas, "!");
     let effects = press_key(&mut fixture.canvas, NamedKey::Enter, Code::Enter, CONTROL);
+    assert!(matches!(effects.last(), Some(Effect::Tool(Tool::Select))));
+    assert_eq!(fixture.canvas.tool(), Tool::Select);
     assert_eq!(apply(&mut fixture, effects), ["set_text"]);
     let value = layer(&fixture, text);
     assert_eq!(value["content"], json!([{"insert": "Hello!"}]));
@@ -2789,4 +2750,58 @@ fn continuous_edge_scroll_steps_page_only_past_edge_when_enabled() {
         .input(scroll_event(200.0, zoom_modifier))
         .expect("zoom scroll");
     assert!(!effects.iter().any(|e| matches!(e, Effect::StepPage(_))));
+}
+
+/// The mouse's `button` pressed, or let go, at `at`, with `held` the buttons
+/// down after it.
+fn button(
+    pressed: bool,
+    button: PointerButton,
+    held: &[PointerButton],
+    at: (f64, f64),
+) -> PointerEvent {
+    let mut state = state(at, Modifiers::default());
+    for &held in held {
+        state.buttons.insert(held);
+    }
+    let event = PointerButtonEvent {
+        button: Some(button),
+        pointer: mouse(1),
+        state,
+    };
+    match pressed {
+        true => PointerEvent::Down(event),
+        false => PointerEvent::Up(event),
+    }
+}
+
+/// Another button pressed or let go during a stroke changes nothing, and the
+/// stroke ends when its own button is let go.
+#[test]
+fn a_stroke_ends_only_when_its_own_button_is_let_go() {
+    use PointerButton::{Primary as Left, Secondary as Right};
+    let Some(mut fixture) = unscaled_of((100, 100), Vec::new()) else {
+        return;
+    };
+    fixture.canvas.set_tool(Tool::Draw);
+    fixture.canvas.set_brush(brush(10.0, [1.0, 0.0, 0.0, 1.0]));
+    // Right tapped during a stroke, and right held from before a stroke and
+    // let go during it: each stroke paints on to where left is let go.
+    for (row, first, second) in [(20, Left, Right), (50, Right, Left)] {
+        let y = f64::from(row);
+        let events = [
+            button(true, first, &[first], (10.0, y)),
+            button(true, second, &[first, second], (10.0, y)),
+            button(false, Right, &[Left], (10.0, y)),
+            drag(1, (90.0, y)),
+            button(false, Left, &[], (90.0, y)),
+        ];
+        let effects = events
+            .into_iter()
+            .flat_map(|event| fixture.canvas.input(event).expect("input"))
+            .collect();
+        assert_eq!(apply(&mut fixture, effects), ["paint"]);
+        let raster = layers(&fixture)[0];
+        assert_eq!(pixel(&fixture, raster, (80, row)), [255, 0, 0, 255]);
+    }
 }

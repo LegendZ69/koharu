@@ -111,6 +111,9 @@
     "export": "Export",
     "imageFormat": "Image format",
     "quality": "Quality",
+    "replace": "Replace",
+    "replaceDescription": "{{folder}} already holds files of this type. Exported files replace any with the same names, and that can’t be undone.",
+    "replaceTitle": "Replace files with the same names?",
     "title": "Export {{format}}"
   },
   "feedback": {
@@ -586,6 +589,19 @@
       "signedIn": "Signed in as {{name}}",
       "title": "Gallery"
     },
+    "hardware": {
+      "architecture": "Its CUDA compute capability is {{version}}, and Koharu needs {{required}} or newer.",
+      "description": "The graphics processors (GPUs) Koharu found, and the one it runs its models on.",
+      "driver": "Its driver supports CUDA {{version}}, and Koharu needs CUDA {{required}} or newer. Update the NVIDIA driver.",
+      "failed": "Koharu couldn't start on it: {{error}}",
+      "getDrivers": "Get NVIDIA drivers",
+      "gpus": "Graphics processors",
+      "memoryFree": "{{free}} free of {{total}}",
+      "none": "Koharu found no graphics processor it can run models on.",
+      "preparing": "Getting the graphics processor ready…",
+      "running": "Selected automatically for local models",
+      "title": "Hardware"
+    },
     "keyboard": {
       "biggerType": "Increase font size",
       "description": "Each command's and tool's key, Photoshop's to begin with. Click a key, then press the one to use instead.",
@@ -702,6 +718,7 @@
       "appearance": "Appearance",
       "canvas": "Canvas",
       "gallery": "Gallery",
+      "hardware": "Hardware",
       "keyboard": "Keyboard",
       "pipeline": "Pipeline",
       "providers": "Providers",

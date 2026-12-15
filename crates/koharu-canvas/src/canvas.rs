@@ -165,9 +165,10 @@ struct Look {
     typing: Option<(u64, bool)>,
 }
 
-/// A gesture, and the pointer that owns it.
+/// A gesture, and the pointer and button that own it.
 struct Active {
     pointer: u64,
+    button: Option<PointerButton>,
     gesture: Gesture,
 }
 
@@ -572,7 +573,22 @@ impl Canvas {
         let (Some(typing), Some(snapshot)) = (self.typing.take(), &self.snapshot) else {
             return Vec::new();
         };
-        typing.commit(snapshot.page())
+        let back = typing.back;
+        let mut effects = typing.commit(snapshot.page());
+        effects.extend(self.hand_back(back));
+        effects
+    }
+
+    /// Picks `back` again, the tool the typing that ended came from, unless
+    /// another tool was picked while it went on.
+    fn hand_back(&mut self, back: Option<Tool>) -> Vec<Effect> {
+        match back {
+            Some(tool) if self.tool == Tool::Text => {
+                self.tool = tool;
+                vec![Effect::Tool(tool)]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// A key the host passes while the canvas holds the keyboard, after a
@@ -594,8 +610,8 @@ impl Canvas {
                 Keyed::Taken(effects) => Some(effects),
                 Keyed::Commit => Some(self.finish_typing()),
                 Keyed::Cancel => {
-                    self.typing = None;
-                    Some(Vec::new())
+                    let back = self.typing.take().and_then(|typing| typing.back);
+                    Some(self.hand_back(back))
                 }
                 Keyed::Pass => None,
             });
@@ -736,8 +752,18 @@ impl Canvas {
                 // none.
                 let contact = matches!(pointer.pointer_type, PointerType::Touch | PointerType::Pen)
                     .then_some(PointerButton::Primary);
+                let button = button.or(contact);
+                // Another button pressed while the press's own is held joins
+                // it, as W3C Pointer Events gives a chorded button no
+                // pointerdown.
+                if let Some(held) = self.held(id(&pointer))
+                    && Some(held) != button
+                    && state.buttons.contains(held)
+                {
+                    return Ok(Vec::new());
+                }
                 let sample = self.view.sample(&pointer, &state);
-                self.down(id(&pointer), button.or(contact), sample)?
+                self.down(id(&pointer), button, sample)?
             }
             PointerEvent::Move(PointerUpdate {
                 pointer,
@@ -754,6 +780,13 @@ impl Canvas {
                 self.moved(id(&pointer), &samples)?
             }
             PointerEvent::Up(PointerButtonEvent { pointer, state, .. }) => {
+                // The press goes on until its own button is let go.
+                if self
+                    .held(id(&pointer))
+                    .is_some_and(|held| state.buttons.contains(held))
+                {
+                    return Ok(Vec::new());
+                }
                 let sample = self.view.sample(&pointer, &state);
                 self.up(id(&pointer), sample)?
             }
@@ -923,14 +956,18 @@ impl Canvas {
             let mut typing = Typing::layer(&self.renderer, cx.snapshot.project(), layer, &text)?;
             typing.press(sample.page, false, 1);
             typing.drag = Some((pointer, Drag::Select));
-            self.typing = Some(typing);
             let mut effects = vec![Effect::Selection(vec![layer])];
             // A double click with the select tool picks the type tool, as one
-            // with Photoshop's Move tool does.
+            // with Photoshop's Move tool does, and the select tool comes back
+            // once that typing ends, as InDesign's Esc leaves a text frame
+            // with its Selection tool. Photoshop keeps the Type tool, which
+            // sent its users back to the toolbar after every edit.
             if self.tool != Tool::Text {
+                typing.back = Some(self.tool);
                 self.tool = Tool::Text;
                 effects.push(Effect::Tool(Tool::Text));
             }
+            self.typing = Some(typing);
             return Ok(effects);
         }
         let press = match (self.tool, button) {
@@ -983,7 +1020,11 @@ impl Canvas {
             if let (Gesture::Stroke(stroke), Some(source)) = (&gesture, &mut self.source) {
                 source.started(stroke, self.stamp);
             }
-            self.gesture = Some(Active { pointer, gesture });
+            self.gesture = Some(Active {
+                pointer,
+                button,
+                gesture,
+            });
         }
         if let Some(anchors) = press.anchors {
             self.selection.set_anchors(anchors);
@@ -1012,6 +1053,16 @@ impl Canvas {
         match &mut self.typing {
             Some(typing) => typing.follow(to),
             None => Ok(()),
+        }
+    }
+
+    /// The button holding `pointer`'s press: its gesture's, or the primary
+    /// one holding the text typed into.
+    fn held(&self, pointer: u64) -> Option<PointerButton> {
+        match (&self.typing, &self.gesture) {
+            (Some(typing), _) if typing.dragging(pointer).is_some() => Some(PointerButton::Primary),
+            (_, Some(active)) if active.pointer == pointer => active.button,
+            _ => None,
         }
     }
 

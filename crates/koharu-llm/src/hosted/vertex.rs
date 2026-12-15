@@ -151,7 +151,7 @@ impl Wire for VertexGemini {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = GenerateContentChunk;
-    type Decoder<'id> = GenerateContentDecoder;
+    type Decoder = GenerateContentDecoder;
     type Reassembler = GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -177,7 +177,7 @@ impl Wire for VertexGemini {
         Ok(Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         GenerateContentDecoder::default()
     }
 }
@@ -285,7 +285,7 @@ impl Wire for VertexAnthropic {
     type Payload = Encoded;
     type Frame = WireFrame;
     type Event = MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
+    type Decoder = MessagesDecoder;
     type Reassembler = MessagesDocument;
 
     fn describe(&self) -> Descriptor<'_> {
@@ -319,7 +319,7 @@ impl Wire for VertexAnthropic {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
+    fn decoder(&self) -> Self::Decoder {
         self.messages.decoder()
     }
 }

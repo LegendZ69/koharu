@@ -19,7 +19,7 @@ use std::{
 
 use anyhow::anyhow;
 use image::{DynamicImage, GrayImage, Luma};
-use koharu_renderer::{Renderer, image_reader};
+use koharu_renderer::Renderer;
 use koharu_scene::{Block, Content, Edit, LayerId, Op, PageId, Project, Rect, Session};
 use kurbo::{BezPath, ParamCurve as _};
 use parking_lot::Mutex;
@@ -109,7 +109,8 @@ pub(crate) struct Member {
 impl Member {
     /// The page's scan, decoded, or the region of it the page shows, and the
     /// project it was read from; `None` when the page is gone or has no scan.
-    pub(crate) fn scan(&self) -> anyhow::Result<Option<(Project, DynamicImage)>> {
+    /// Each stage reads the page's scan, so it decodes once for all of them.
+    pub(crate) fn scan(&self) -> anyhow::Result<Option<(Project, Arc<DynamicImage>)>> {
         let (project, background) = {
             let session = self.session.lock();
             let project = session.project();
@@ -124,13 +125,11 @@ impl Member {
         };
         let read = || Ok(self.session.lock().file(&background.file)?);
         let _span = info_span!("decode").entered();
+        let decoded = Renderer::get().decoded(background.file, read)?;
         let scan = match background.region {
             // A long strip's pages share its decoding, as they're drawn.
-            Some(_) => {
-                let strip = Renderer::get().decoded(background.file, read)?;
-                background.crop(&strip)
-            }
-            None => image_reader(&read()?)?.decode()?,
+            Some(_) => Arc::new(background.crop(&decoded)),
+            None => decoded,
         };
         Ok(Some((project, scan)))
     }
@@ -351,10 +350,11 @@ impl Task {
 }
 
 /// What a stage needs besides its pages: the run's settings, its painted
-/// area, and for a translation, its project's conversation.
+/// area or drawn box, and for a translation, its project's conversation.
 pub(crate) struct Inputs {
     pub(crate) config: Arc<PipelineConfig>,
     pub(crate) area: Option<Arc<inpaint::AreaWork>>,
+    pub(crate) region: Option<Rect>,
     pub(crate) conversation: Option<OwnedMutexGuard<translate::Conversation>>,
 }
 
@@ -362,7 +362,7 @@ pub(crate) struct Inputs {
 pub(crate) async fn run(task: Task, inputs: Inputs) -> anyhow::Result<()> {
     let config = &inputs.config;
     let result = match task.stage {
-        Stage::Detect => detect::detect(&task, config).await,
+        Stage::Detect => detect::detect(&task, config, inputs.region).await,
         Stage::Recognize => recognize::recognize(&task, config).await,
         Stage::Inpaint => inpaint::inpaint(&task, config, inputs.area).await,
         Stage::Translate => {

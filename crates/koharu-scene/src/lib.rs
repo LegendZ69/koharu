@@ -9,6 +9,7 @@ mod history;
 mod ids;
 mod kinds;
 mod layer;
+mod migrations;
 mod project;
 mod query;
 mod session;

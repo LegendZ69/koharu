@@ -26,6 +26,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useDebounce } from 'use-debounce'
 
+import { HardwareStatus } from '@/components/editor/HardwareStatus'
 import { ResourceMonitor } from '@/components/editor/ResourceMonitor'
 import { send, thumbnailKey, useImportPages, usePage, useProject } from '@/lib/queries'
 import { deletePages, movePage } from '@/lib/scene'
@@ -576,6 +577,7 @@ export function PageRail() {
             </TooltipTrigger>
             <TooltipContent side='right'>{t('menu.settings')}</TooltipContent>
           </Tooltip>
+          <HardwareStatus />
           <ResourceMonitor />
         </div>
       </aside>

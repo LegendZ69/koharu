@@ -60,13 +60,14 @@ export type SettingsTab =
   | 'appearance'
   | 'canvas'
   | 'keyboard'
+  | 'hardware'
   | 'pipeline'
   | 'providers'
   | 'translation'
   | 'typesetting'
   | 'gallery'
 export type PipelineScope = 'selected-pages' | 'untranslated-pages' | 'project'
-export type ExportImageChoice = 'png' | 'jpeg' | 'webp'
+export type ExportImageChoice = 'png' | 'jpeg' | 'webp' | 'avif' | 'jxl'
 export type ReaderLayout = 'continuous' | 'single' | 'spread'
 export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
@@ -205,6 +206,7 @@ interface KoharuStore {
   processingScope: PipelineScope
   processingStages: Stage[]
   settingsOpen: boolean
+  /** The tab Settings opens on. */
   settingsTab: SettingsTab
   /** Whether the canvas shows the page's scan alone. */
   original: boolean

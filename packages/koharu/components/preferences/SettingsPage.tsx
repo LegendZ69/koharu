@@ -3,6 +3,7 @@
 import {
   ArrowLeft,
   Cpu,
+  Gpu,
   Keyboard,
   KeyRound,
   Languages,
@@ -21,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { Choice } from '@/components/controls/Choice'
 import { ColorWell } from '@/components/controls/ColorWell'
 import { GalleryPreferences } from '@/components/preferences/GalleryPreferences'
+import { HardwarePreferences } from '@/components/preferences/HardwarePreferences'
 import { KeyboardPreferences } from '@/components/preferences/KeyboardPreferences'
 import { PipelinePreferences } from '@/components/preferences/PipelinePreferences'
 import {
@@ -60,6 +62,7 @@ const tabs = [
   ['appearance', Palette],
   ['canvas', Pencil],
   ['keyboard', Keyboard],
+  ['hardware', Gpu],
   ['pipeline', Cpu],
   ['providers', KeyRound],
   ['translation', Languages],
@@ -131,6 +134,9 @@ export function SettingsPage() {
             </TabsContent>
             <TabsContent value='keyboard'>
               <KeyboardPreferences />
+            </TabsContent>
+            <TabsContent value='hardware'>
+              <HardwarePreferences />
             </TabsContent>
             <TabsContent value='pipeline'>
               {preferences ? (

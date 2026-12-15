@@ -29,6 +29,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use indoc::indoc;
 use koharu_canvas::{
     Brush, Camera, Canvas, Colors, Effect, Facing, Grid, Rect, RubyEdit, Snapshot, Stamp, Story,
     Tool, Typed, Vec2, Wand,
@@ -1104,9 +1105,21 @@ fn add_webview(
         .size(size)
         .transparent(true)
         .devtools(false)
-        .on_page_load(move |_, payload| {
-            if payload.event() == PageLoadEvent::Started {
-                focus_page(&focus_label);
+        // The interface is the app's window, not a browser tab, so it applies no
+        // browser zoom. Chromium zooms on any Ctrl+wheel the page doesn't cancel,
+        // and CEF offers no way to turn that off, so the page cancels each one
+        // from before its own scripts run. Its Ctrl+wheel handlers still get them.
+        .initialization_script(indoc! {"
+            addEventListener('wheel', (event) => {
+              if (event.ctrlKey) event.preventDefault()
+            }, { capture: true, passive: false })
+        "})
+        .on_page_load(move |webview, payload| match payload.event() {
+            PageLoadEvent::Started => focus_page(&focus_label),
+            // The canvas places itself by the page's CSS pixels at the window's
+            // scale, so a zoom Chromium kept in the profile would shrink it.
+            PageLoadEvent::Finished => {
+                let _ = webview.set_zoom(1.0);
             }
         })
         .with_browser_settings(move |settings| {
@@ -1227,10 +1240,15 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
             with(label, |main| main.input.modifiers = modifiers.state());
         }
         WindowEvent::KeyboardInput { event, .. } => input::key(app, label, event),
+        // While the canvas types, the input method composes into it, as
+        // Photoshop's type composes inline; while a field of the page's has
+        // the focus, into the field; and otherwise nowhere. A press on the
+        // canvas blurs a field but leaves its caret, which a commit sent to
+        // the page would type into.
         WindowEvent::Ime(ime) => {
-            let mut typed = false;
+            let mut field = false;
             change(label, |main| {
-                let field = main.input.field;
+                field = main.input.field;
                 let Some(canvas) = main
                     .canvas
                     .as_mut()
@@ -1238,17 +1256,21 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
                 else {
                     return;
                 };
-                typed = true;
                 let composed = match ime {
                     Ime::Preedit(text, cursor) => canvas.compose(text, *cursor),
-                    Ime::Commit(text) => canvas.insert(text),
+                    // winit's commit replaces the composition without an
+                    // empty preedit first (winit-core 0.31.0-beta.5,
+                    // `Ime::Commit`), so it ends the composition here.
+                    Ime::Commit(text) => {
+                        canvas.compose("", None).and_then(|()| canvas.insert(text))
+                    }
                     _ => Ok(()),
                 };
                 if let Err(error) = composed {
                     tracing::error!("the canvas failed the input method: {error:#}");
                 }
             });
-            if !typed && let Some(host) = with(label, |main| main.host()).flatten() {
+            if field && let Some(host) = with(label, |main| main.host()).flatten() {
                 keys::send_ime(&host, ime);
             }
         }

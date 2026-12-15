@@ -25,7 +25,7 @@ use koharu_renderer::Renderer;
 use koharu_scene::{Edit, Hash, Op, Session};
 use parking_lot::Mutex;
 use tracing_subscriber::EnvFilter;
-use winit::event_loop::EventLoop;
+use winit_030::event_loop::EventLoop;
 
 use crate::{host::Host, window::App};
 
@@ -92,6 +92,7 @@ fn create(path: &Path, images: &[PathBuf]) -> Result<Session> {
             size: None,
             background,
             region: None,
+            name: None,
         });
     }
     session.apply(Edit {
