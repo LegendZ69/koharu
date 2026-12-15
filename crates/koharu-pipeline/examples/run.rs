@@ -163,6 +163,7 @@ async fn main() -> Result<()> {
             Event::Ended {
                 run: ended,
                 outcome,
+                ..
             } if ended == run => {
                 println!("{elapsed:7.1}s ended: {outcome:?}");
                 if let Outcome::Failed { reason, .. } = outcome {
@@ -170,7 +171,10 @@ async fn main() -> Result<()> {
                 }
                 break;
             }
-            Event::Queued { .. } | Event::Ended { .. } => {}
+            Event::Queued { .. }
+            | Event::BatchStarted { .. }
+            | Event::BatchFinished { .. }
+            | Event::Ended { .. } => {}
         }
     }
 

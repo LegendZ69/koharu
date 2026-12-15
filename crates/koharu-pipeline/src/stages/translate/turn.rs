@@ -115,41 +115,40 @@ impl<'a> Turn<'a> {
         };
         let asked = estimate_message_tokens(&system) + estimate_message_tokens(&message);
         let window = conversation.window(history, asked, model);
-        let (mut translations, mut usage, mut sent) = self.ask(model, &message, window).await?;
+        let mut answer = self.ask(model, &message, window).await?;
         // A small model can answer a page with its answer to the page
         // before, word for word, as Index-Translate 2B did on one of 16
         // Blue Archive pages; without that answer to copy, it reads the page.
-        if !self.batched && self.echoes(&translations, history.last()) {
+        if !self.batched && self.echoes(&answer.translations, history.last()) {
             tracing::info!("the answer echoed the page before's; asking again without the history");
-            (translations, usage, sent) = self.ask(model, &message, &[]).await?;
+            answer = self.ask(model, &message, &[]).await?;
         }
-        if let Err(reason) = self.validate(&translations) {
+        if let Err(reason) = self.validate(&answer.translations) {
             // A provider can refuse inside valid JSON or echo source text when
             // earlier pages' history triggered a policy check.
-            if !sent.is_empty() {
+            if !answer.sent.is_empty() {
                 tracing::info!(
                     %reason,
                     "the answer was refused or untranslated; asking again without the history"
                 );
-                (translations, usage, sent) = self.ask(model, &message, &[]).await?;
-                self.validate(&translations).map_err(Failed)?;
+                answer = self.ask(model, &message, &[]).await?;
+                self.validate(&answer.translations).map_err(Failed)?;
             } else {
                 return Err(Failed(reason).into());
             }
         }
-        conversation.record(window, sent, asked, &usage);
-        Ok((translations, usage))
+        conversation.record(window, answer.sent, asked, &answer.usage);
+        Ok((answer.translations, answer.usage))
     }
 
-    /// `message` asked after `history`, and again with each remedy for why it
-    /// got no answer: its translations, the usage the provider counted for the
-    /// request that got them, and the history that request sent.
+    /// The answer to `message` after `history`, asked again in each way that
+    /// may help when it got none.
     async fn ask<'h>(
         &self,
         model: &DynModel<Completion>,
         message: &Message,
         history: &'h [Exchange],
-    ) -> Result<(Vec<String>, Usage, &'h [Exchange])> {
+    ) -> Result<Answer<'h>> {
         let mut options = GenerationOptions::default();
         if let Some(reasoning) = self.reasoning {
             options = options.reasoning(reasoning);
@@ -176,42 +175,51 @@ impl<'a> Turn<'a> {
         .preamble(&self.system)
         .options(options)
         .build();
-        let request = |exchanges: &[Exchange]| {
-            let history = exchanges.iter().flat_map(|it| it.messages.iter().cloned());
-            agent.prompt(message.clone()).history(history)
+        let request = async |Attempt { sent, temperature }: Attempt<'h>| {
+            let history = sent.iter().flat_map(|it| it.messages.iter().cloned());
+            let mut request = agent.prompt(message.clone()).history(history);
+            if let Some(temperature) = temperature {
+                request = request.temperature(temperature);
+            }
+            let response = request.await?;
+            // rig holds the answer to the schema, so what's left to refuse is
+            // a blank text.
+            let translations = answers(&response.output(), &self.keys).map_err(|error| Missed {
+                why: Some(Refusal::Blank),
+                error,
+            })?;
+            // The first call's covers the system prompt, the history, and the
+            // page; one asked again also read the first answer.
+            let usage = response
+                .completion_calls
+                .first()
+                .map_or_else(Usage::default, |call| call.usage);
+            Ok(Answer {
+                translations,
+                usage,
+                sent,
+            })
         };
-        let mut sent = history;
-        let mut answer = request(sent).await;
-        let remedies = match &answer {
-            Ok(_) => &[],
-            Err(error) => remedies(error, model, sent),
+        let first = Attempt {
+            sent: history,
+            temperature: None,
         };
-        for remedy in remedies {
-            tracing::info!(?remedy, "asking the page again");
-            answer = match remedy {
-                Remedy::Alone => {
-                    sent = &[];
-                    request(sent).await
-                }
-                Remedy::Halved => {
-                    sent = &sent[sent.len().div_ceil(2)..];
-                    request(sent).await
-                }
-                Remedy::Warmer(temperature) => request(sent).temperature(*temperature).await,
-            };
-            if answer.is_ok() {
-                break;
+        let mut missed: Missed = match request(first).await {
+            Ok(answer) => return Ok(answer),
+            Err(missed) => missed,
+        };
+        for attempt in remedies(missed.why, model, history) {
+            tracing::info!(
+                exchanges = attempt.sent.len(),
+                temperature = attempt.temperature,
+                "asking the page again"
+            );
+            match request(attempt).await {
+                Ok(answer) => return Ok(answer),
+                Err(again) => missed = again,
             }
         }
-        let response = answer.map_err(failure)?;
-        let translations = answers(&response.output(), &self.keys).map_err(Failed)?;
-        // The first call's covers the system prompt, the history, and the
-        // page; one asked again also read the first answer.
-        let usage = response
-            .completion_calls
-            .first()
-            .map_or_else(Usage::default, |call| call.usage);
-        Ok((translations, usage, sent))
+        Err(missed.into())
     }
 
     /// The page's texts, after the page image(s) when the model sees them; a
@@ -482,8 +490,26 @@ fn script_presence(
     (has_foreign, has_target)
 }
 
+/// A request for a page.
+struct Attempt<'h> {
+    /// The history it sends.
+    sent: &'h [Exchange],
+    /// Its temperature; the model's own when unset.
+    temperature: Option<f64>,
+}
+
+/// A page's translations, and the request that got them.
+struct Answer<'h> {
+    translations: Vec<String>,
+    /// What the provider counted for the request.
+    usage: Usage,
+    /// The history the request sent.
+    sent: &'h [Exchange],
+}
+
 /// Why a page got no answer it can take, which is the page's alone: a request
 /// that failed otherwise would fail for the next page too.
+#[derive(Clone, Copy)]
 enum Refusal {
     /// The provider blocked the page, or its answer, for its content.
     Blocked,
@@ -491,70 +517,87 @@ enum Refusal {
     TooLong,
     /// The answer was cut off.
     CutOff,
-    /// The answer doesn't fit the page.
+    /// The answer doesn't fit its schema.
     Misfit,
+    /// The answer leaves a text blank, which the schema allows. A sentence
+    /// split over balloons can end in fewer of them in the target, and leave
+    /// the last with nothing.
+    Blank,
 }
 
-impl Refusal {
-    fn of(error: &PromptError) -> Option<Self> {
-        match error {
-            PromptError::Report(report) if report.refusal => Some(Self::Blocked),
-            PromptError::Report(report) if report.is_context_overflow() => Some(Self::TooLong),
+/// A request that got a page no translations.
+struct Missed {
+    /// Why, when it's the page's alone.
+    why: Option<Refusal>,
+    error: anyhow::Error,
+}
+
+impl From<PromptError> for Missed {
+    fn from(error: PromptError) -> Self {
+        let why = match &error {
+            PromptError::Report(report) if report.refusal => Some(Refusal::Blocked),
+            PromptError::Report(report) if report.is_context_overflow() => Some(Refusal::TooLong),
             // rig words an answer that was cut off as a cancelled run.
-            PromptError::Cancelled { .. } => Some(Self::CutOff),
-            PromptError::OutputSchemaMismatch { .. } => Some(Self::Misfit),
+            PromptError::Cancelled { .. } => Some(Refusal::CutOff),
+            PromptError::OutputSchemaMismatch { .. } => Some(Refusal::Misfit),
             _ => None,
+        };
+        let error = match error {
+            PromptError::Cancelled { reason, .. } => anyhow!(reason),
+            error => error.into(),
+        };
+        Self { why, error }
+    }
+}
+
+impl From<Missed> for anyhow::Error {
+    fn from(Missed { why, error }: Missed) -> Self {
+        match why {
+            Some(_) => Failed(error).into(),
+            None => error,
         }
     }
 }
 
-/// How a page that got no answer is asked again.
-#[derive(Debug)]
-enum Remedy {
-    /// Without the history.
-    Alone,
-    /// With the newer half of the history.
-    Halved,
-    /// At a temperature above the model's own.
-    Warmer(f64),
-}
-
-/// How a page `error` left without an answer is asked again, in turn.
-fn remedies(
-    error: &PromptError,
+/// How a page that got no answer after `history`, for `why`, is asked again,
+/// in turn.
+fn remedies<'h>(
+    why: Option<Refusal>,
     model: &DynModel<Completion>,
-    history: &[Exchange],
-) -> &'static [Remedy] {
+    history: &'h [Exchange],
+) -> Vec<Attempt<'h>> {
     let spec = model.spec();
-    match Refusal::of(error) {
-        // A local model decodes greedily, and would answer the same way, such
-        // as one that kept repeating itself. OpenAI's Whisper falls back so
-        // (`decode_with_fallback`, whisper/transcribe.py at 86098128).
-        Some(Refusal::CutOff) if spec.is_some_and(|it| it.provider.vendor() == KOHARU) => {
-            &[Remedy::Warmer(0.4), Remedy::Warmer(0.8)]
+    let after = |sent| Attempt {
+        sent,
+        temperature: None,
+    };
+    let newer = &history[history.len().div_ceil(2)..];
+    match why {
+        // A local model decodes greedily or close to it, and would answer the
+        // same way, such as one that kept repeating itself. OpenAI's Whisper
+        // falls back so (`decode_with_fallback`, whisper/transcribe.py at
+        // 86098128).
+        Some(Refusal::CutOff | Refusal::Blank)
+            if spec.is_some_and(|it| it.provider.vendor() == KOHARU) =>
+        {
+            [0.4, 0.8]
+                .map(|temperature| Attempt {
+                    sent: history,
+                    temperature: Some(temperature),
+                })
+                .into()
         }
-        _ if history.is_empty() => &[],
+        // A hosted model samples, so it can fill every text the next time.
+        Some(Refusal::Blank) => vec![after(history)],
+        _ if history.is_empty() => Vec::new(),
         // The history may be what's blocked.
-        Some(Refusal::Blocked) => &[Remedy::Alone],
-        Some(Refusal::TooLong) => &[Remedy::Halved],
+        Some(Refusal::Blocked) => vec![after(&[])],
+        Some(Refusal::TooLong) => vec![after(newer)],
         // A model that doesn't say its window cuts an answer off at its end.
         Some(Refusal::CutOff) if spec.is_none_or(|it| it.input_limit().is_none()) => {
-            &[Remedy::Halved]
+            vec![after(newer)]
         }
-        _ => &[],
-    }
-}
-
-/// `error`, as its page's alone when the page was refused.
-fn failure(error: PromptError) -> anyhow::Error {
-    let refused = Refusal::of(&error).is_some();
-    let error = match error {
-        PromptError::Cancelled { reason, .. } => anyhow!(reason),
-        error => error.into(),
-    };
-    match refused {
-        true => Failed(error).into(),
-        false => error,
+        _ => Vec::new(),
     }
 }
 
@@ -723,6 +766,28 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_answer_with_a_blank_text_is_asked_for_again() -> Result<()> {
+        let mock = MockCompletionModel::from_turns([
+            MockTurn::text(r#"{"01": "I found your umbrella.", "02": ""}"#),
+            MockTurn::text(r#"{"01": "Your umbrella?", "02": "I found it."}"#),
+        ]);
+        let texts = ["君の傘を".to_owned(), "見つけたんだ".to_owned()];
+        let (answer, _) = Turn::new(
+            "Translate.".to_owned(),
+            langid!("en"),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(&mut Conversation::default(), &[], &mock.erase())
+        .await?;
+        assert_eq!(answer, ["Your umbrella?", "I found it."]);
+        Ok(())
+    }
+
     #[test]
     fn keys_sort_in_reading_order_and_none_is_a_whole_number() {
         let mut sorted = keys(12);
@@ -789,7 +854,7 @@ mod tests {
     #[tokio::test]
     async fn in_band_refusal_fails_instead_of_committing_boilerplate() {
         let mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "[Not translated: explicit content]", "2": "[Not translated: explicit content]"}"#,
+            r#"{"01": "[Not translated: explicit content]", "02": "[Not translated: explicit content]"}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
         let texts = [
@@ -811,7 +876,7 @@ mod tests {
         assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
 
         let prose_mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "I can't translate this page. It contains explicit sexual content, and the character appears to be a minor.", "2": "算了，就这样吧："}"#,
+            r#"{"01": "I can't translate this page. It contains explicit sexual content, and the character appears to be a minor.", "02": "算了，就这样吧："}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
         let err = Turn::new(
@@ -829,7 +894,7 @@ mod tests {
         assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
 
         let repeated_mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "I can't translate this.", "2": "I can't translate this."}"#,
+            r#"{"01": "I can't translate this.", "02": "I can't translate this."}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
         let err = Turn::new(
@@ -850,7 +915,7 @@ mod tests {
     #[tokio::test]
     async fn untranslated_foreign_script_echo_fails_while_target_script_passes() -> Result<()> {
         let echoed = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "我们为什么会做爱来着：？", "2": "算了，就这样吧："}"#,
+            r#"{"01": "我们为什么会做爱来着：？", "02": "算了，就这样吧："}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let texts = [
@@ -873,7 +938,7 @@ mod tests {
 
         // Rewritten punctuation/Traditional Han still has no target-script letters.
         let still_han = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "我們為什麼會做愛來著？", "2": "算了，就這樣吧"}"#,
+            r#"{"01": "我們為什麼會做愛來著？", "02": "算了，就這樣吧"}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let err = Turn::new(
@@ -892,7 +957,7 @@ mod tests {
 
         // Already in English / punctuation (cover or reaction page) stays allowed.
         let cover =
-            MockCompletionModel::from_turns([MockTurn::text(r#"{"1": "THE END", "2": "!?"}"#)])
+            MockCompletionModel::from_turns([MockTurn::text(r#"{"01": "THE END", "02": "!?"}"#)])
                 .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let english = ["THE END".to_owned(), "!?".to_owned()];
         let (answer, _) = Turn::new(
@@ -910,7 +975,7 @@ mod tests {
 
         // Ordinary dialogue mentioning "I can't translate" without policy cues passes.
         let dialogue = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"1": "I can't translate this ancient scroll!", "2": "I can't hold back."}"#,
+            r#"{"01": "I can't translate this ancient scroll!", "02": "I can't hold back."}"#,
         )])
         .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
         let (answer, _) = Turn::new(
