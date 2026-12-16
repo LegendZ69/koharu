@@ -57,7 +57,8 @@ function Window({ history, offset }: { history: Steps; offset: { x: number; y: n
       ref={setNodeRef}
       aria-label={t('history.title')}
       data-testid='history-window'
-      className='absolute right-3 bottom-3 z-20 flex w-56 flex-col overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] shadow-[var(--shadow-toolrail)]'
+      data-liquid-glass='surface'
+      className='liquid-glass-surface absolute right-3 bottom-3 z-20 flex w-56 flex-col overflow-hidden rounded-xl border border-border bg-[var(--surface-floating)] shadow-[var(--shadow-toolrail)]'
       style={{ transform: `translate(${x}px, ${y}px)` }}
     >
       <header className='flex h-8 shrink-0 items-center gap-1.5 border-b border-border/80 pr-1 pl-2'>

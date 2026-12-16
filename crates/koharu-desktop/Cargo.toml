@@ -16,7 +16,6 @@ alphanumeric-sort = { workspace = true }
 anyhow = { workspace = true }
 arboard = { workspace = true }
 avif-decode = { workspace = true }
-blake3 = { workspace = true }
 bytemuck = { workspace = true }
 cef = { workspace = true }
 dirs = { workspace = true }
@@ -40,7 +39,6 @@ koharu-psd = { workspace = true }
 koharu-renderer = { workspace = true }
 koharu-runtime = { workspace = true }
 koharu-scene = { workspace = true }
-koharu-sentry = { workspace = true }
 krilla = { workspace = true }
 kurbo = { workspace = true }
 libloading = { workspace = true }
@@ -50,13 +48,11 @@ rars = { workspace = true }
 rayon = { workspace = true }
 rfd = { workspace = true }
 reqwest = { workspace = true }
-revision = { workspace = true }
 rig-agent = { workspace = true }
 rig-core = { workspace = true }
 sanitize-filename = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
-sentry = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -80,7 +76,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 ui-events = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }
 webp = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
@@ -99,5 +94,4 @@ core-foundation = { workspace = true }
 libc = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
-objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }

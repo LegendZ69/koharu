@@ -80,7 +80,7 @@ export function Editor() {
               collapsible
               collapsedSize='48px'
               groupResizeBehavior='preserve-pixel-size'
-              className='min-h-0 overflow-hidden border-l border-border/40 bg-[var(--surface-panel)]'
+              className='min-h-0 overflow-hidden border-l border-border/40 bg-transparent'
             >
               <RightSidebar />
             </ResizablePanel>

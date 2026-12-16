@@ -27,6 +27,7 @@ import { send, usePages } from '@/lib/queries'
 import {
   estimateJobEtaMs,
   pipelineStages,
+  retryPlanForJobs,
   useKoharuStore,
   type BatchTelemetry,
   type Job,
@@ -155,8 +156,9 @@ export function ActivityCenter() {
       onOpenChange={setOpen}
       render={<aside />}
       aria-label={t('activity.title')}
+      data-liquid-glass='surface'
       className={cn(
-        'absolute right-3 bottom-9 z-30 flex max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
+        'liquid-glass-surface absolute right-3 bottom-9 z-30 flex max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
         open && (anyExpanded ? 'w-[26rem]' : 'w-80'),
       )}
     >
@@ -412,13 +414,17 @@ function JobItem({
     [selectPages, selectLayers],
   )
 
+  const retryPlan = useMemo(
+    () => retryPlanForJobs([job], new Set(pageNumberById.keys())),
+    [job, pageNumberById],
+  )
+
   const retryFailed = () => {
-    const ids = failedPages.map((entry) => entry.id)
-    if (ids.length === 0) return
-    const stages =
-      job.failedStages.length > 0 ? job.failedStages : useKoharuStore.getState().processingStages
+    if (retryPlan.pages.length === 0) return
+    const targetStages =
+      retryPlan.stages.length > 0 ? retryPlan.stages : useKoharuStore.getState().processingStages
     dismiss(String(job.id))
-    send(commands.runPipeline, { pages: ids }, stages)
+    send(commands.runPipeline, { pages: retryPlan.pages }, targetStages, retryPlan.skipCompleted)
   }
 
   const elapsedMs =
@@ -544,7 +550,7 @@ function JobItem({
               {summaryFooter}
             </div>
           }
-          onRetry={failedPages.length > 0 ? retryFailed : undefined}
+          onRetry={retryPlan.pages.length > 0 ? retryFailed : undefined}
           onDismiss={() => dismiss(String(job.id))}
           noBorder
         />
@@ -563,11 +569,17 @@ function JobItem({
         <div className='min-w-0'>
           <div className='flex items-center justify-between gap-2'>
             <span className='truncate text-[11px] font-medium'>
-              {job.state === 'done' ? t('activity.completed') : t('activity.stopped')}
+              {job.state === 'done'
+                ? job.total === 0
+                  ? t('activity.alreadyCompleted')
+                  : t('activity.completed')
+                : t('activity.stopped')}
             </span>
-            <span className='text-[10px] text-muted-foreground tabular-nums'>
-              {job.completed} / {job.total}
-            </span>
+            {job.total > 0 && (
+              <span className='text-[10px] text-muted-foreground tabular-nums'>
+                {job.completed} / {job.total}
+              </span>
+            )}
           </div>
           {summaryFooter}
         </div>
@@ -674,8 +686,17 @@ function JobTelemetryPanel({
         >
           <div className='space-y-1.5'>
             {stageEntries.map(({ stage, stat }) => {
-              const done = stat.completed + stat.failed
-              const pct = stat.total > 0 ? Math.min(100, (done / stat.total) * 100) : 0
+              const effectiveTotal = Math.max(0, stat.total - stat.skipped)
+              const completedPct =
+                effectiveTotal > 0
+                  ? Math.min(100, (stat.completed / effectiveTotal) * 100)
+                  : stat.skipped > 0 && stat.failed === 0
+                    ? 100
+                    : 0
+              const failedPct =
+                effectiveTotal > 0
+                  ? Math.min(100 - completedPct, (stat.failed / effectiveTotal) * 100)
+                  : 0
               const avgMs =
                 stat.completed > 0 && stat.elapsedMs > 0 ? stat.elapsedMs / stat.completed : null
               const stageEta = perStageEtaMs[stage]
@@ -686,26 +707,40 @@ function JobTelemetryPanel({
                 >
                   <div className='flex items-center justify-between gap-2'>
                     <span className='flex items-center gap-1.5 font-medium text-foreground'>
-                      {stat.active > 0 && (
+                      {stat.active > 0 && job.state === 'running' && (
                         <span className='size-1.5 animate-pulse rounded-full bg-primary' />
                       )}
                       {t(`phase.${stage}`, { defaultValue: stage })}
                     </span>
                     <span className='text-muted-foreground tabular-nums'>
-                      {done}/{stat.total}
+                      {stat.completed}/{effectiveTotal}
                       {stat.failed > 0 && (
                         <span className='ml-1 text-destructive'>({stat.failed})</span>
                       )}
                     </span>
                   </div>
-                  <div className='mt-1 h-1 w-full overflow-hidden rounded-full bg-foreground/10'>
-                    <div
-                      className='h-full rounded-full bg-primary/80 transition-[width] duration-200'
-                      style={{ width: `${pct}%` }}
-                    />
+                  <div className='mt-1 flex h-1 w-full overflow-hidden rounded-full bg-foreground/10'>
+                    {completedPct > 0 && (
+                      <div
+                        className={cn(
+                          'h-full transition-[width] duration-200',
+                          effectiveTotal === 0 ? 'bg-muted-foreground/40' : 'bg-primary/80',
+                        )}
+                        style={{ width: `${completedPct}%` }}
+                      />
+                    )}
+                    {failedPct > 0 && (
+                      <div
+                        className='h-full bg-destructive/80 transition-[width] duration-200'
+                        style={{ width: `${failedPct}%` }}
+                      />
+                    )}
                   </div>
                   <div className='mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9px] text-muted-foreground tabular-nums'>
                     <span>{formatDuration(stat.elapsedMs)}</span>
+                    {stat.skipped > 0 && (
+                      <span>{t('activity.telemetry.skipped', { count: stat.skipped })}</span>
+                    )}
                     {avgMs != null && (
                       <span>
                         {t('activity.telemetry.avgPerPage', { time: formatDuration(avgMs) })}
@@ -905,14 +940,18 @@ const PagesList = memo(function PagesList({
                             ? 'bg-destructive/15 text-destructive'
                             : step.state === 'running'
                               ? 'bg-primary/15 text-primary'
-                              : 'bg-muted text-muted-foreground',
+                              : step.state === 'skipped'
+                                ? 'bg-muted/60 text-muted-foreground/75'
+                                : 'bg-muted text-muted-foreground',
                         )}
                       >
                         {step.state === 'running' && (
                           <LoaderCircle className='size-2 animate-spin' />
                         )}
                         {t(`phase.${stage}`, { defaultValue: stage })}
-                        {step.state !== 'running' && ` ${formatDuration(step.elapsedMs)}`}
+                        {step.state === 'skipped'
+                          ? ` ${t('activity.telemetry.skippedShort')}`
+                          : step.state !== 'running' && ` ${formatDuration(step.elapsedMs)}`}
                       </span>
                     )
                   })}
@@ -952,7 +991,9 @@ function BatchRow({
               ? 'bg-primary/15 text-primary'
               : batch.state === 'split'
                 ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                : 'bg-muted text-muted-foreground',
+                : batch.state === 'failed'
+                  ? 'bg-destructive/15 text-destructive'
+                  : 'bg-muted text-muted-foreground',
           )}
         >
           {t(`activity.telemetry.batchState.${batch.state}`)}

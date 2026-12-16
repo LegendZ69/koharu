@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -6,12 +7,12 @@ use std::{
     time::Duration,
 };
 
-use koharu_scene::{ProjectId, Session};
+use koharu_scene::{Hash, PageId, ProjectId, Session};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Error, Event, LoadedModel, PipelineConfig, Request, ResourceSample, Result, RunId, Stage,
+    Error, Event, LoadedModel, PipelineConfig, Request, ResourceSample, Result, RunId,
     event::{Events, ResourceSampler, now_ms},
     gpu::Gpu,
     scheduler::{Command, Plan, Run, Scheduler},
@@ -29,6 +30,7 @@ struct Shared {
     commands: mpsc::UnboundedSender<Command>,
     gpu: Gpu,
     loaded: Arc<RwLock<Vec<LoadedModel>>>,
+    detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
     next: AtomicU64,
 }
 
@@ -47,14 +49,20 @@ impl Pipeline {
         let config = Arc::new(RwLock::new(config));
         let events = Events::new(sampler);
         let loaded = Arc::new(RwLock::new(Vec::new()));
-        let (commands, gpu) =
-            Scheduler::spawn(Arc::clone(&config), events.clone(), Arc::clone(&loaded));
+        let detected_empty = Arc::new(Mutex::new(HashSet::new()));
+        let (commands, gpu) = Scheduler::spawn(
+            Arc::clone(&config),
+            events.clone(),
+            Arc::clone(&loaded),
+            Arc::clone(&detected_empty),
+        );
         Self(Arc::new(Shared {
             config,
             events,
             commands,
             gpu,
             loaded,
+            detected_empty,
             next: AtomicU64::new(0),
         }))
     }
@@ -85,22 +93,33 @@ impl Pipeline {
             .config
             .unwrap_or_else(|| self.0.config.read().clone());
         let project = session.lock().project();
-        let plan = Plan::new(&project, &request.target, &request.stages)?;
+        let detected_empty = self.0.detected_empty.lock().clone();
+        let plan = Plan::for_run(
+            &project,
+            &request.target,
+            &request.stages,
+            &config,
+            request.skip_completed,
+            &detected_empty,
+        )?;
         let id = RunId(self.0.next.fetch_add(1, Ordering::Relaxed));
         let project_id = project.id();
         // Register project ownership before emitting `Event::Queued` so
         // listeners can route every event of the run to the right window.
         self.0.events.register_project(id, project_id);
         let pages = plan.page_ids();
-        let stages: Vec<Stage> = request.stages.iter().copied().collect();
+        let stages = plan.stages();
+        let stage_steps = plan.stage_steps();
+        let steps = plan.steps();
         self.0.events.send(Event::Queued {
             run: id,
-            steps: pages.len() * stages.len(),
+            steps,
             pages,
             stages,
+            stage_steps,
             started_at_ms: now_ms(),
         });
-        let run = Run::new(id, session, project_id, config, plan, &request.stages);
+        let run = Run::new(id, session, project_id, config, plan);
         self.send(Command::Run(run));
         Ok(id)
     }
@@ -218,6 +237,7 @@ mod tests {
             target: Target::Project,
             stages: BTreeSet::from([Stage::Detect]),
             config: None,
+            skip_completed: false,
         };
         let run = pipeline.run(session, request).expect("the run starts");
         for _ in 0..2 {
@@ -257,6 +277,7 @@ mod tests {
             target: Target::Project,
             stages: BTreeSet::from([Stage::Detect]),
             config: None,
+            skip_completed: false,
         };
         let run_a = pipeline.run(session_a, req()).expect("run a");
         let run_b = pipeline.run(session_b, req()).expect("run b");
@@ -298,6 +319,7 @@ mod tests {
             target: Target::Project,
             stages: BTreeSet::from([Stage::Detect]),
             config: None,
+            skip_completed: false,
         };
 
         let first_a = pipeline.run(Arc::clone(&session_a), req()).expect("run a1");

@@ -74,8 +74,9 @@ export function ContextBar({
     <div
       ref={refs.setFloating}
       role='toolbar'
+      data-liquid-glass={isPositioned ? 'surface' : undefined}
       className={cn(
-        'z-20 flex w-max items-center gap-1 rounded-xl border border-border bg-[var(--surface-floating)] p-1.5 shadow-[var(--shadow-toolrail)]',
+        'liquid-glass-surface z-20 flex w-max items-center gap-1 rounded-xl border border-border bg-[var(--surface-floating)] p-1.5 shadow-[var(--shadow-toolrail)]',
         className,
       )}
       style={{ ...style, ...floatingStyles, visibility: isPositioned ? 'visible' : 'hidden' }}

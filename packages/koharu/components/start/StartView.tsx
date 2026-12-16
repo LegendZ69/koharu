@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   AppWindow,
+  BookMarked,
   BookOpen,
   Check,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   ImageUp,
   Library,
   LocateFixed,
@@ -131,6 +133,8 @@ export function StartView() {
   const galleryOpen = useKoharuStore((state) => state.galleryOpen)
   const setGalleryOpen = useKoharuStore((state) => state.setGalleryOpen)
   const setReading = useKoharuStore((state) => state.setReading)
+  const forgetProjectReadingMode = useKoharuStore((state) => state.forgetProjectReadingMode)
+  const renameProjectReadingMode = useKoharuStore((state) => state.renameProjectReadingMode)
   const list = useProjects()
   const projects = list.data ?? emptyProjects
   const [query, setQuery] = useState('')
@@ -213,19 +217,25 @@ export function StartView() {
   })
   const opening = useMutation({
     mutationFn: (projectName: string) => commands.open(projectName),
-    onMutate: () => setReading(false),
-    onSuccess: () => refresh(projectKey, pageKey),
+    onMutate: (projectName) =>
+      setReading(Boolean(useKoharuStore.getState().projectReadingModes[projectName])),
+    onSuccess: () => refresh(projectsKey, projectKey, pageKey),
   })
   const openingInNewWindow = useMutation({
     mutationFn: (projectName: string) => commands.newWindow(projectName),
+    onSuccess: () => refresh(projectsKey),
   })
   const deletion = useMutation({
     mutationFn: (projectName: string) => commands.deleteProject(projectName),
-    onSuccess: () => refresh(projectsKey),
+    onSuccess: (_, projectName) => {
+      forgetProjectReadingMode(projectName)
+      return refresh(projectsKey)
+    },
   })
   const renaming = useMutation({
     mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
-    onSuccess: async () => {
+    onSuccess: async (_, { from, to }) => {
+      renameProjectReadingMode(from, to)
       await refresh(projectsKey)
       setProjectToRename(null)
       setRenameValue('')
@@ -236,8 +246,20 @@ export function StartView() {
     onSuccess: () => refresh(projectsKey),
   })
   const reveal = (projectName: string | null) => send(commands.revealProject, projectName)
+  const mangayomi = useMutation({
+    mutationFn: ({ name, action }: { name: string; action: MangayomiAction }) =>
+      commands.openInMangayomi(name, action, null),
+    onSuccess: () => refresh(projectsKey),
+  })
   const openInMangayomi = (projectName: string, action: MangayomiAction) =>
-    send(commands.openInMangayomi, projectName, action, null)
+    mangayomi.mutate({ name: projectName, action })
+  const anymex = useMutation({
+    mutationFn: ({ name, action }: { name: string; action: MangayomiAction }) =>
+      commands.openInAnymex(name, action, null),
+    onSuccess: () => refresh(projectsKey),
+  })
+  const openInAnymex = (projectName: string, action: MangayomiAction) =>
+    anymex.mutate({ name: projectName, action })
   const beginRename = (projectName: string) => {
     setProjectToRename(projectName)
     setRenameValue(projectName)
@@ -290,7 +312,7 @@ export function StartView() {
     <>
       {/* The page scrolls only in a window too short for the panel, which otherwise fills the
           window, its list scrolling inside it. */}
-      <main className='relative min-h-0 flex-1 overflow-y-auto bg-[var(--surface-canvas)]'>
+      <main className='relative min-h-0 flex-1 overflow-y-auto bg-[var(--surface-sheet)]'>
         <DropOverlay
           active={dragging}
           title={
@@ -356,7 +378,7 @@ export function StartView() {
           {galleryOpen && <Gallery />}
           <div
             hidden={galleryOpen}
-            className='mt-7 grid min-h-[390px] grow basis-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)] md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]'
+            className='liquid-glass-card mt-7 grid min-h-[390px] grow basis-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)] md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]'
           >
             <aside className='flex flex-col border-b border-border/80 bg-[var(--surface-titlebar)]/55 p-6 md:border-r md:border-b-0'>
               <span className='grid size-10 place-items-center rounded-xl bg-accent text-accent-foreground'>
@@ -544,6 +566,10 @@ export function StartView() {
                   onOpenInNewWindow={(project) => !busy && openingInNewWindow.mutate(project)}
                   onReadInMangayomi={(project) => openInMangayomi(project, 'read')}
                   onLocateInMangayomi={(project) => openInMangayomi(project, 'locate')}
+                  onShowInLocalSource={(project) => openInMangayomi(project, 'local_source')}
+                  onReadInAnymex={(project) => openInAnymex(project, 'read')}
+                  onLocateInAnymex={(project) => openInAnymex(project, 'locate')}
+                  onShowInAnymexLocal={(project) => openInAnymex(project, 'local_source')}
                   onRename={beginRename}
                   onDuplicate={(project) => !busy && duplicating.mutate(project)}
                   onReveal={(project) => reveal(project)}
@@ -608,6 +634,10 @@ function ProjectList({
   onOpenInNewWindow,
   onReadInMangayomi,
   onLocateInMangayomi,
+  onShowInLocalSource,
+  onReadInAnymex,
+  onLocateInAnymex,
+  onShowInAnymexLocal,
   onRename,
   onDuplicate,
   onReveal,
@@ -621,6 +651,10 @@ function ProjectList({
   onOpenInNewWindow: (project: string) => void
   onReadInMangayomi: (project: string) => void
   onLocateInMangayomi: (project: string) => void
+  onShowInLocalSource: (project: string) => void
+  onReadInAnymex: (project: string) => void
+  onLocateInAnymex: (project: string) => void
+  onShowInAnymexLocal: (project: string) => void
   onRename: (project: string) => void
   onDuplicate: (project: string) => void
   onReveal: (project: string) => void
@@ -719,6 +753,10 @@ function ProjectList({
                     onOpenInNewWindow={() => onOpenInNewWindow(project.name)}
                     onReadInMangayomi={() => onReadInMangayomi(project.name)}
                     onLocateInMangayomi={() => onLocateInMangayomi(project.name)}
+                    onShowInLocalSource={() => onShowInLocalSource(project.name)}
+                    onReadInAnymex={() => onReadInAnymex(project.name)}
+                    onLocateInAnymex={() => onLocateInAnymex(project.name)}
+                    onShowInAnymexLocal={() => onShowInAnymexLocal(project.name)}
                     onRename={() => onRename(project.name)}
                     onDuplicate={() => onDuplicate(project.name)}
                     onReveal={() => onReveal(project.name)}
@@ -742,11 +780,25 @@ function ProjectList({
                   <BookOpen strokeWidth={1.5} className='size-3.5' />
                 </RowActionButton>
                 <RowActionButton
+                  label={t('start.readInAnymex')}
+                  disabled={busy}
+                  onClick={() => onReadInAnymex(project.name)}
+                >
+                  <BookMarked strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
                   label={t('start.locateInMangayomi')}
                   disabled={busy}
                   onClick={() => onLocateInMangayomi(project.name)}
                 >
                   <LocateFixed strokeWidth={1.5} className='size-3.5' />
+                </RowActionButton>
+                <RowActionButton
+                  label={t('start.showInLocalSource')}
+                  disabled={busy}
+                  onClick={() => onShowInLocalSource(project.name)}
+                >
+                  <FolderSearch strokeWidth={1.5} className='size-3.5' />
                 </RowActionButton>
                 <RowActionButton
                   label={t('start.renameAction')}
@@ -832,6 +884,10 @@ function ProjectActions({
   onOpenInNewWindow,
   onReadInMangayomi,
   onLocateInMangayomi,
+  onShowInLocalSource,
+  onReadInAnymex,
+  onLocateInAnymex,
+  onShowInAnymexLocal,
   onRename,
   onDuplicate,
   onReveal,
@@ -840,6 +896,10 @@ function ProjectActions({
   onOpenInNewWindow: () => void
   onReadInMangayomi: () => void
   onLocateInMangayomi: () => void
+  onShowInLocalSource: () => void
+  onReadInAnymex: () => void
+  onLocateInAnymex: () => void
+  onShowInAnymexLocal: () => void
   onRename: () => void
   onDuplicate: () => void
   onReveal: () => void
@@ -859,6 +919,23 @@ function ProjectActions({
       <ContextMenuItem onClick={onLocateInMangayomi}>
         <LocateFixed className='size-3.5' />
         {t('start.locateInMangayomi')}
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onShowInLocalSource}>
+        <FolderSearch className='size-3.5' />
+        {t('start.showInLocalSource')}
+      </ContextMenuItem>
+      <ContextMenuSeparator />
+      <ContextMenuItem onClick={onReadInAnymex}>
+        <BookMarked className='size-3.5' />
+        {t('start.readInAnymex')}
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onLocateInAnymex}>
+        <LocateFixed className='size-3.5' />
+        {t('start.locateInAnymex')}
+      </ContextMenuItem>
+      <ContextMenuItem onClick={onShowInAnymexLocal}>
+        <FolderSearch className='size-3.5' />
+        {t('start.showInAnymexLocal')}
       </ContextMenuItem>
       <ContextMenuSeparator />
       <ContextMenuItem onClick={onRename}>

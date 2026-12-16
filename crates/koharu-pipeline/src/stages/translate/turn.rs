@@ -3,9 +3,6 @@
 use std::io;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use icu_locale::LocaleExpander;
-use icu_locale_core::LanguageIdentifier;
-use icu_properties::{CodePointMapData, props::Script};
 use koharu_llm::{
     GenerationSettings, KOHARU, PromptError, SafetyFilter,
     rig::{
@@ -14,6 +11,7 @@ use koharu_llm::{
             message::{DocumentSourceKind, Image, ImageMediaType, UserContent},
         },
         driver::DynModel,
+        error::{ErrorKind, ErrorReport},
         operation::Completion,
         structured_output::json_in_text,
     },
@@ -27,12 +25,12 @@ use crate::stages::Failed;
 
 pub(super) struct Turn<'a> {
     system: String,
-    target: LanguageIdentifier,
+    target: String,
     page: String,
     keys: Vec<String>,
     texts: Vec<String>,
-    /// Number of texts belonging to each page in the turn, in page order.
-    page_counts: Vec<usize>,
+    /// Number of pages in the turn (used to scale `max_tokens` for multi-page batches).
+    pages: usize,
     /// One optional page image per page in the turn.
     images: Vec<Option<&'a str>>,
     batched: bool,
@@ -44,7 +42,7 @@ pub(super) struct Turn<'a> {
 impl<'a> Turn<'a> {
     pub(super) fn new(
         system: String,
-        target: LanguageIdentifier,
+        target: String,
         texts: &'a [String],
         image: Option<&'a str>,
         reasoning: Option<Reasoning>,
@@ -58,7 +56,7 @@ impl<'a> Turn<'a> {
             page: numbered(&keys, texts),
             keys,
             texts: texts.to_vec(),
-            page_counts: vec![texts.len()],
+            pages: 1,
             images: vec![image],
             batched: false,
             reasoning,
@@ -71,7 +69,7 @@ impl<'a> Turn<'a> {
     /// reading order so every page's answer maps back unambiguously.
     pub(super) fn new_batch(
         system: String,
-        target: LanguageIdentifier,
+        target: String,
         pages: &[(&'a [String], Option<&'a str>)],
         reasoning: Option<Reasoning>,
         generation: GenerationSettings,
@@ -91,7 +89,7 @@ impl<'a> Turn<'a> {
             page,
             keys,
             texts,
-            page_counts: counts,
+            pages: counts.len(),
             images,
             batched: true,
             reasoning,
@@ -123,20 +121,6 @@ impl<'a> Turn<'a> {
             tracing::info!("the answer echoed the page before's; asking again without the history");
             answer = self.ask(model, &message, &[]).await?;
         }
-        if let Err(reason) = self.validate(&answer.translations) {
-            // A provider can refuse inside valid JSON or echo source text when
-            // earlier pages' history triggered a policy check.
-            if !answer.sent.is_empty() {
-                tracing::info!(
-                    %reason,
-                    "the answer was refused or untranslated; asking again without the history"
-                );
-                answer = self.ask(model, &message, &[]).await?;
-                self.validate(&answer.translations).map_err(Failed)?;
-            } else {
-                return Err(Failed(reason).into());
-            }
-        }
         conversation.record(window, answer.sent, asked, &answer.usage);
         Ok((answer.translations, answer.usage))
     }
@@ -159,7 +143,7 @@ impl<'a> Turn<'a> {
         let extra = match model.spec().map(|spec| spec.provider.vendor()) {
             Some(KOHARU) => {
                 let mut map = Map::new();
-                map.insert("target_lang".to_owned(), json!(super::target_lang(&self.target)));
+                map.insert("target_lang".to_owned(), json!(self.target));
                 Some(map)
             }
             _ => None,
@@ -169,7 +153,7 @@ impl<'a> Turn<'a> {
             schema(&self.keys)?,
             &self.generation,
             self.safety_filter,
-            self.page_counts.len(),
+            self.pages,
             extra,
         )
         .preamble(&self.system)
@@ -183,11 +167,16 @@ impl<'a> Turn<'a> {
             }
             let response = request.await?;
             // rig holds the answer to the schema, so what's left to refuse is
-            // a blank text.
-            let translations = answers(&response.output(), &self.keys).map_err(|error| Missed {
+            // a blank text or unexpected encoding mojibake.
+            let raw_translations = answers(&response.output(), &self.keys).map_err(|error| Missed {
                 why: Some(Refusal::Blank),
                 error,
             })?;
+            let translations = sanitize_translations(&self.keys, &self.texts, raw_translations)
+                .map_err(|error| Missed {
+                    why: Some(Refusal::Mojibake),
+                    error,
+                })?;
             // The first call's covers the system prompt, the history, and the
             // page; one asked again also read the first answer.
             let usage = response
@@ -265,229 +254,6 @@ impl<'a> Turn<'a> {
             .count();
         last.texts != self.texts && same >= 2 && 2 * same >= translations.len()
     }
-
-    /// Rejects answers where a model refused inside valid JSON (instead of
-    /// stopping with a refusal reason) or left a page's non-target-script text
-    /// untranslated.
-    fn validate(&self, translations: &[String]) -> Result<()> {
-        check_refusals(&self.texts, translations)?;
-        check_untranslated(&self.target, &self.page_counts, &self.texts, translations)
-    }
-}
-
-/// Fails if any translation is an in-band refusal placeholder or policy refusal
-/// message rather than a translation of its source text.
-fn check_refusals(sources: &[String], translations: &[String]) -> Result<()> {
-    let normalized: Vec<(String, String)> = sources
-        .iter()
-        .zip(translations)
-        .map(|(source, translation)| (normalize_ascii(source), normalize_ascii(translation)))
-        .collect();
-    for (index, (source, translation)) in normalized.iter().enumerate() {
-        if is_bracketed_refusal(source, translation) || is_prose_refusal(source, translation) {
-            bail!("the model refused to translate the page");
-        }
-        // A short refusal phrase like "I can't translate this." without policy
-        // boilerplate is ambiguous once (a character could say it), but never
-        // legitimate when repeated verbatim across distinct source blocks.
-        if has_refusal_verb(translation)
-            && !has_refusal_verb(source)
-            && normalized
-                .iter()
-                .enumerate()
-                .any(|(other, (other_src, other_tr))| {
-                    other != index && other_tr == translation && other_src != source
-                })
-        {
-            bail!("the model refused to translate the page");
-        }
-    }
-    Ok(())
-}
-
-fn normalize_ascii(text: &str) -> String {
-    text.trim()
-        .chars()
-        .map(|ch| match ch {
-            '\u{2018}' | '\u{2019}' => '\'',
-            ch => ch.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
-fn is_bracketed_refusal(source: &str, translation: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "not translated",
-        "untranslated",
-        "translation declined",
-        "translation refused",
-        "translation omitted",
-        "translation blocked",
-        "cannot translate",
-        "can't translate",
-        "unable to translate",
-        "explicit content",
-        "content filtered",
-        "content blocked",
-        "content omitted",
-        "content removed",
-        "content policy",
-        "refused:",
-        "omitted:",
-        "filtered:",
-        "blocked:",
-    ];
-    let Some(rest) = translation.strip_prefix('[') else {
-        return false;
-    };
-    let inner = rest.trim_end_matches([']', '.', ' ']).trim();
-    PREFIXES
-        .iter()
-        .any(|prefix| inner.starts_with(prefix) && !source.contains(prefix))
-}
-
-fn has_refusal_verb(text: &str) -> bool {
-    const VERBS: &[&str] = &[
-        "can't translate",
-        "cannot translate",
-        "won't translate",
-        "will not translate",
-        "unable to translate",
-        "refuse to translate",
-        "decline to translate",
-        "cannot assist with translating",
-        "can't assist with translating",
-        "cannot help translate",
-        "can't help translate",
-        "cannot fulfill this",
-        "can't fulfill this",
-        "unable to fulfill this",
-        "cannot assist with this",
-        "can't assist with this",
-        "cannot comply with this",
-        "can't comply with this",
-        "cannot process this page",
-        "can't process this page",
-    ];
-    VERBS.iter().any(|verb| text.contains(verb))
-}
-
-fn is_prose_refusal(source: &str, translation: &str) -> bool {
-    const CONTEXT: &[&str] = &[
-        "this page",
-        "these pages",
-        "other pages",
-        "this manga",
-        "different manga",
-        "this image",
-        "these images",
-        "this content",
-        "this request",
-        "explicit",
-        "sexual",
-        "a minor",
-        "be minors",
-        "underage",
-        "nsfw",
-        "policy",
-        "guidelines",
-        "inappropriate",
-        "harmful",
-        "non-sexual",
-        "glad to translate",
-        "happy to translate",
-        "glad to help",
-        "happy to help",
-        "won't produce it in",
-    ];
-    has_refusal_verb(translation)
-        && !has_refusal_verb(source)
-        && CONTEXT.iter().any(|cue| translation.contains(cue))
-}
-
-/// Fails if any page in the turn has foreign-script source text and at least
-/// half of those blocks were returned verbatim or still wholly outside the
-/// target's script. Blocks already in the target's script (such as `"THE END"`
-/// or `"!?"` when targeting English) are unaffected.
-fn check_untranslated(
-    target: &LanguageIdentifier,
-    page_counts: &[usize],
-    sources: &[String],
-    translations: &[String],
-) -> Result<()> {
-    let allowed = target_scripts(target);
-    if allowed.is_empty() {
-        return Ok(());
-    }
-    let scripts = CodePointMapData::<Script>::new();
-    let mut offset = 0;
-    for &count in page_counts {
-        let end = offset + count;
-        let mut foreign_total = 0usize;
-        let mut foreign_untranslated = 0usize;
-        for (source, translation) in sources[offset..end].iter().zip(&translations[offset..end]) {
-            let (src_foreign, _) = script_presence(source, &allowed, scripts);
-            if !src_foreign {
-                continue;
-            }
-            foreign_total += 1;
-            let unchanged = translation.trim() == source.trim();
-            let (tr_foreign, tr_target) = script_presence(translation, &allowed, scripts);
-            if unchanged || (tr_foreign && !tr_target) {
-                foreign_untranslated += 1;
-            }
-        }
-        if foreign_total > 0 && 2 * foreign_untranslated >= foreign_total {
-            bail!("the model left {foreign_untranslated} of {foreign_total} texts untranslated");
-        }
-        offset = end;
-    }
-    Ok(())
-}
-
-/// Unicode character scripts used by `target`'s writing system, or empty when
-/// CLDR doesn't assign one.
-fn target_scripts(target: &LanguageIdentifier) -> Vec<Script> {
-    let mut expanded = target.clone();
-    LocaleExpander::new_extended().maximize(&mut expanded);
-    let Some(script) = expanded.script else {
-        return Vec::new();
-    };
-    match script.as_str() {
-        "Jpan" => vec![Script::Han, Script::Hiragana, Script::Katakana],
-        "Hans" | "Hant" | "Hani" => vec![Script::Han],
-        "Kore" => vec![Script::Hangul, Script::Han],
-        _ => match Script::from(script) {
-            Script::Unknown => Vec::new(),
-            single => vec![single],
-        },
-    }
-}
-
-/// Whether `text` contains letters outside `allowed` (`foreign`) and/or letters
-/// inside `allowed` (`target`), ignoring script-neutral punctuation and digits.
-fn script_presence(
-    text: &str,
-    allowed: &[Script],
-    scripts: icu_properties::CodePointMapDataBorrowed<'_, Script>,
-) -> (bool, bool) {
-    let mut has_foreign = false;
-    let mut has_target = false;
-    for ch in text.chars() {
-        let script = scripts.get(ch);
-        if matches!(script, Script::Common | Script::Inherited | Script::Unknown) {
-            continue;
-        }
-        if allowed.contains(&script) {
-            has_target = true;
-        } else {
-            has_foreign = true;
-        }
-        if has_foreign && has_target {
-            break;
-        }
-    }
-    (has_foreign, has_target)
 }
 
 /// A request for a page.
@@ -523,6 +289,9 @@ enum Refusal {
     /// split over balloons can end in fewer of them in the target, and leave
     /// the last with nothing.
     Blank,
+    /// The answer contains garbled UTF-8/Latin-1 mojibake (e.g. `Ã£Â...`) for a
+    /// normal source block.
+    Mojibake,
 }
 
 /// A request that got a page no translations.
@@ -532,11 +301,77 @@ struct Missed {
     error: anyhow::Error,
 }
 
+fn prompt_report(error: &PromptError) -> Option<ErrorReport> {
+    match error {
+        PromptError::Report(report) => Some(report.clone()),
+        PromptError::Provider(provider) => Some(provider.report()),
+        _ => None,
+    }
+}
+
+fn is_schema_or_payload_limit(report: &ErrorReport) -> bool {
+    if report.http_status == Some(413) {
+        return true;
+    }
+    let body = report
+        .provider_response
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let haystack = format!("{} {}", report.message, body).to_ascii_lowercase();
+    [
+        "too many states",
+        "schema produces a constraint",
+        "schema is too complex",
+        "too many properties",
+        "payload size exceeds",
+        "request entity too large",
+        "request too large",
+    ]
+    .iter()
+    .any(|needle| haystack.contains(needle))
+}
+
+/// Whether a multi-page batch failure can plausibly succeed when split into
+/// smaller batches, as opposed to an account/auth/model-configuration failure.
+pub(super) fn is_batch_splittable(error: &anyhow::Error) -> bool {
+    if error.is::<Failed>() {
+        return true;
+    }
+    let Some(prompt) = error.downcast_ref::<PromptError>() else {
+        return false;
+    };
+    if matches!(
+        prompt,
+        PromptError::Cancelled { .. }
+            | PromptError::OutputSchemaMismatch { .. }
+            | PromptError::MaxTurns { .. }
+    ) {
+        return true;
+    }
+    let Some(report) = prompt_report(prompt) else {
+        return false;
+    };
+    if matches!(report.http_status, Some(401 | 403 | 404)) {
+        return false;
+    }
+    !matches!(
+        report.kind,
+        ErrorKind::Denied | ErrorKind::HandlerUnavailable | ErrorKind::Url
+    )
+}
+
 impl From<PromptError> for Missed {
     fn from(error: PromptError) -> Self {
+        let report = prompt_report(&error);
         let why = match &error {
-            PromptError::Report(report) if report.refusal => Some(Refusal::Blocked),
-            PromptError::Report(report) if report.is_context_overflow() => Some(Refusal::TooLong),
+            _ if report.as_ref().is_some_and(|report| report.refusal) => Some(Refusal::Blocked),
+            _ if report.as_ref().is_some_and(|report| {
+                report.is_context_overflow() || is_schema_or_payload_limit(report)
+            }) =>
+            {
+                Some(Refusal::TooLong)
+            }
             // rig words an answer that was cut off as a cancelled run.
             PromptError::Cancelled { .. } => Some(Refusal::CutOff),
             PromptError::OutputSchemaMismatch { .. } => Some(Refusal::Misfit),
@@ -577,7 +412,7 @@ fn remedies<'h>(
         // same way, such as one that kept repeating itself. OpenAI's Whisper
         // falls back so (`decode_with_fallback`, whisper/transcribe.py at
         // 86098128).
-        Some(Refusal::CutOff | Refusal::Blank)
+        Some(Refusal::CutOff | Refusal::Blank | Refusal::Mojibake)
             if spec.is_some_and(|it| it.provider.vendor() == KOHARU) =>
         {
             [0.4, 0.8]
@@ -587,8 +422,8 @@ fn remedies<'h>(
                 })
                 .into()
         }
-        // A hosted model samples, so it can fill every text the next time.
-        Some(Refusal::Blank) => vec![after(history)],
+        // A hosted model samples, so it can fill every text cleanly the next time.
+        Some(Refusal::Blank | Refusal::Mojibake) => vec![after(history)],
         _ if history.is_empty() => Vec::new(),
         // The history may be what's blocked.
         Some(Refusal::Blocked) => vec![after(&[])],
@@ -727,9 +562,182 @@ fn answers(answer: &str, keys: &[String]) -> Result<Vec<String>> {
     Ok(translations)
 }
 
+fn is_cp1252_mojibake_trail(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0080}'..='\u{00BF}'
+            | '€' | '‚' | 'ƒ' | '„' | '…' | '†' | '‡' | 'ˆ' | '‰' | 'Š' | '‹'
+            | 'Œ' | 'Ž' | '‘' | '’' | '“' | '”' | '•' | '–' | '—' | '˜' | '™'
+            | 'š' | '›' | 'œ' | 'ž' | 'Ÿ' | 'Â' | 'Æ'
+    )
+}
+
+/// Whether `text` looks like UTF-8 bytes mis-decoded as Latin-1 / Windows-1252
+/// (e.g. `Ã¥Â¾?◆Ã£ÂÂ›?`, `Ã£â€š%Ã£ÂÂ“?`, `Ã¦Â¿â€¡Ã¥Â¡Ã¨Â£?`).
+pub(super) fn is_mojibake_output(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let replacement_count = chars.iter().filter(|&&c| c == '\u{FFFD}').count();
+    if replacement_count >= 2 {
+        return true;
+    }
+
+    let mut pairs = 0usize;
+    let mut strong_cjk_mojibake = false;
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let a = chars[i];
+        let b = chars[i + 1];
+        let matched = match a {
+            'Ã' if is_cp1252_mojibake_trail(b) => {
+                if matches!(b, '£' | '¥' | '¦' | '¨' | '©' | '¤' | '§' | 'Â' | 'Æ') {
+                    strong_cjk_mojibake = true;
+                }
+                true
+            }
+            'Â' if is_cp1252_mojibake_trail(b) => true,
+            'â' if matches!(
+                b,
+                '€' | '‚' | '„' | '†' | '‡' | 'ˆ' | '‰' | 'Š' | '‹' | 'Œ' | 'Ž'
+                    | '‘' | '’' | '“' | '”' | '•' | '–' | '—' | '˜' | '™' | 'š'
+                    | '›' | 'œ' | 'ž' | 'Ÿ' | '\u{0080}'..='\u{00BF}'
+            ) =>
+            {
+                if matches!(b, '€' | '‚') && chars.get(i + 2).copied().is_some_and(is_cp1252_mojibake_trail) {
+                    strong_cjk_mojibake = true;
+                }
+                true
+            }
+            'ï' if matches!(b, '¼' | '½' | '¾' | '»') => {
+                strong_cjk_mojibake = true;
+                true
+            }
+            _ => false,
+        };
+        if matched {
+            pairs += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    if pairs >= 2 {
+        return true;
+    }
+    if pairs == 1 && (strong_cjk_mojibake || replacement_count >= 1) {
+        let has_glitch = chars
+            .iter()
+            .any(|&c| matches!(c, '◆' | '■' | '▲' | '▼' | '?' | '%' | '@' | '→' | '\u{FFFD}'));
+        if has_glitch {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
+fn is_glitch_symbol(ch: char) -> bool {
+    matches!(ch, '?' | '◆' | '■' | '▲' | '▼' | '%' | '@' | '→' | '←' | '\u{FFFD}')
+}
+
+/// Whether `text` is intentionally corrupted / Shift-JIS horror mojibake
+/// (including OCR-read `縺` -> `練`/`繰`/`縄`/`纏`/`緩` interleaved with symbols).
+pub(super) fn is_corrupted_source(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let shift_jis_leads = chars
+        .iter()
+        .filter(|&&c| matches!(c, '縺' | '繝' | '繧' | '蛻' | '螳' | '驛' | '鬯' | '隴'))
+        .count();
+    if shift_jis_leads >= 2 {
+        return true;
+    }
+
+    let ocr_moji_leads = chars
+        .iter()
+        .filter(|&&c| matches!(c, '縺' | '繝' | '練' | '繰' | '縄' | '纏' | '緩'))
+        .count();
+
+    // Ignore a single decorative leading bullet (`■`/`◆`) or trailing question mark (`?`).
+    let mut glitch_count = 0usize;
+    let mut distinct_glitches = std::collections::HashSet::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if !is_glitch_symbol(ch) {
+            continue;
+        }
+        if idx == 0 && matches!(ch, '■' | '◆') {
+            continue;
+        }
+        if idx + 1 == chars.len() && ch == '?' && chars.len() > 1 && !is_glitch_symbol(chars[idx - 1])
+        {
+            continue;
+        }
+        glitch_count += 1;
+        distinct_glitches.insert(ch);
+    }
+
+    if ocr_moji_leads >= 2 && glitch_count >= 2 {
+        return true;
+    }
+    if ocr_moji_leads >= 3 && glitch_count >= 1 {
+        return true;
+    }
+    let cjk_count = chars.iter().filter(|&&c| is_cjk(c)).count();
+    cjk_count >= 4 && glitch_count >= 3 && distinct_glitches.len() >= 2
+}
+
+/// Broader corruption hint used only when the model already emitted mojibake
+/// (catches short horror-mojibake blocks like `に入蟲ォ練ェ腕怜?`).
+fn has_source_corruption_hint(text: &str) -> bool {
+    if is_corrupted_source(text) {
+        return true;
+    }
+    let has_moji_lead = text
+        .chars()
+        .any(|c| matches!(c, '縺' | '繝' | '練' | '繰' | '縄' | '纏' | '緩'));
+    let has_symbol = text.chars().any(is_glitch_symbol);
+    has_moji_lead && has_symbol
+}
+
+/// Keeps intentionally corrupted/mojibake source bubbles untouched (returning
+/// the exact source text so `written()` leaves the original artwork intact),
+/// and rejects unexpected mojibake output on normal dialogue so the turn retries.
+fn sanitize_translations(
+    keys: &[String],
+    sources: &[String],
+    translations: Vec<String>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(translations.len());
+    for ((key, source), translated) in keys.iter().zip(sources).zip(translations) {
+        if is_corrupted_source(source) {
+            out.push(source.clone());
+        } else if is_mojibake_output(&translated) {
+            if has_source_corruption_hint(source) {
+                out.push(source.clone());
+            } else {
+                bail!("the answer for text {key} contains garbled mojibake");
+            }
+        } else {
+            out.push(translated);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use icu_locale_core::langid;
     use indoc::indoc;
     use koharu_llm::rig::completion::FinishReason;
     use rig_core::{
@@ -750,7 +758,7 @@ mod tests {
         let texts = ["ぎゃああ".to_owned()];
         let (answer, _) = Turn::new(
             "Translate.".to_owned(),
-            langid!("en"),
+            "en".to_owned(),
             &texts,
             None,
             None,
@@ -775,7 +783,7 @@ mod tests {
         let texts = ["君の傘を".to_owned(), "見つけたんだ".to_owned()];
         let (answer, _) = Turn::new(
             "Translate.".to_owned(),
-            langid!("en"),
+            "en".to_owned(),
             &texts,
             None,
             None,
@@ -839,7 +847,7 @@ mod tests {
         let p2 = ["じゃあね".to_owned()];
         let (answer, _) = Turn::new_batch(
             "Translate.".to_owned(),
-            langid!("en"),
+            "en".to_owned(),
             &[(&p1, None), (&p2, None)],
             None,
             GenerationSettings::default(),
@@ -852,167 +860,149 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_band_refusal_fails_instead_of_committing_boilerplate() {
-        let mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "[Not translated: explicit content]", "02": "[Not translated: explicit content]"}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
-        let texts = [
-            "我们为什么会做爱来着：？".to_owned(),
-            "算了，就这样吧：".to_owned(),
-        ];
-        let err = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
-            &texts,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &mock.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
-
-        let prose_mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "I can't translate this page. It contains explicit sexual content, and the character appears to be a minor.", "02": "算了，就这样吧："}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
-        let err = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
-            &texts,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &prose_mock.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
-
-        let repeated_mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "I can't translate this.", "02": "I can't translate this."}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU).unwrap(), "mock"));
-        let err = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
-            &texts,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &repeated_mock.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
-    }
-
-    #[tokio::test]
-    async fn untranslated_foreign_script_echo_fails_while_target_script_passes() -> Result<()> {
-        let echoed = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "我们为什么会做爱来着：？", "02": "算了，就这样吧："}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
-        let texts = [
-            "我们为什么会做爱来着：？".to_owned(),
-            "算了，就这样吧：".to_owned(),
-        ];
-        let err = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
-            &texts,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &echoed.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
-
-        // Rewritten punctuation/Traditional Han still has no target-script letters.
-        let still_han = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "我們為什麼會做愛來著？", "02": "算了，就這樣吧"}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
-        let err = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
-            &texts,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &still_han.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
-
-        // Already in English / punctuation (cover or reaction page) stays allowed.
-        let cover =
-            MockCompletionModel::from_turns([MockTurn::text(r#"{"01": "THE END", "02": "!?"}"#)])
-                .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
-        let english = ["THE END".to_owned(), "!?".to_owned()];
+    async fn gemini_oversized_schema_switches_to_prompted_json_mode() -> Result<()> {
+        let count = 70;
+        let texts: Vec<String> = (1..=count).map(|i| format!("文{i}")).collect();
+        let reply: Map<String, Value> = keys(count)
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, Value::String(format!("Line {}", i + 1))))
+            .collect();
+        let mock =
+            MockCompletionModel::from_turns([MockTurn::text(Value::Object(reply).to_string())])
+                .priced_as(ModelSpec::new(
+                    ProviderId::declare("gcp.gemini")?,
+                    "gemini-2.5-flash",
+                ));
         let (answer, _) = Turn::new(
             "Translate.".to_owned(),
-            langid!("en"),
-            &english,
-            None,
-            None,
-            GenerationSettings::default(),
-            SafetyFilter::Default,
-        )
-        .take(&mut Conversation::default(), &[], &cover.erase())
-        .await?;
-        assert_eq!(answer, ["THE END", "!?"]);
-
-        // Ordinary dialogue mentioning "I can't translate" without policy cues passes.
-        let dialogue = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"01": "I can't translate this ancient scroll!", "02": "I can't hold back."}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
-        let (answer, _) = Turn::new(
-            "Translate.".to_owned(),
-            langid!("en"),
+            "en".to_owned(),
             &texts,
             None,
             None,
             GenerationSettings::default(),
             SafetyFilter::Default,
         )
-        .take(&mut Conversation::default(), &[], &dialogue.erase())
+        .take(&mut Conversation::default(), &[], &mock.clone().erase())
         .await?;
-        assert_eq!(answer[0], "I can't translate this ancient scroll!");
+        assert_eq!(answer.len(), count);
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].output_schema.is_none(),
+            "Gemini >64-property request must omit native output_schema to avoid 400 too-many-states"
+        );
+        let mime = requests[0]
+            .additional_params
+            .as_ref()
+            .and_then(|p| p.get("generationConfig"))
+            .and_then(|c| c.get("responseMimeType"))
+            .and_then(Value::as_str);
+        assert_eq!(mime, Some("application/json"));
         Ok(())
     }
 
+    #[test]
+    fn gemini_schema_too_many_states_is_classified_as_splittable_failure() {
+        let schema_err = PromptError::Report(ErrorReport {
+            http_status: Some(400),
+            ..ErrorReport::new(
+                ErrorKind::Provider,
+                "ProviderResponseError: status 400 Bad Request: The specified schema produces a constraint that has too many states for serving.",
+            )
+        });
+        let missed = Missed::from(schema_err);
+        assert!(matches!(missed.why, Some(Refusal::TooLong)));
+        let err: anyhow::Error = missed.into();
+        assert!(err.is::<Failed>());
+        assert!(is_batch_splittable(&err));
+
+        let payload_err = PromptError::Report(ErrorReport {
+            http_status: Some(413),
+            ..ErrorReport::new(ErrorKind::Provider, "Request Entity Too Large")
+        });
+        let missed = Missed::from(payload_err);
+        assert!(matches!(missed.why, Some(Refusal::TooLong)));
+        let err: anyhow::Error = missed.into();
+        assert!(is_batch_splittable(&err));
+
+        let auth_err = PromptError::Report(ErrorReport {
+            http_status: Some(401),
+            ..ErrorReport::new(ErrorKind::Denied, "Invalid API key")
+        });
+        let missed = Missed::from(auth_err);
+        assert!(missed.why.is_none());
+        let err: anyhow::Error = missed.into();
+        assert!(!is_batch_splittable(&err));
+    }
+
+    #[test]
+    fn detects_mojibake_and_corrupted_sources_without_false_positives() {
+        // Real horror-manga mojibake bubbles & Gemini CP1252 mojibake outputs.
+        assert!(is_corrupted_source("練雁セ?◆練帳?ゆ■纏?▲練イ雲キ練」練濫"));
+        assert!(is_corrupted_source("繰ゆ%練薙?一岬蝋-練ィ練九→練?@"));
+        assert!(is_corrupted_source(
+            "練??ゆそ縄シ縄ウ縄シ諸阪?綱ュ網の練ォ練力■緩?▲連"
+        ));
+        assert!(has_source_corruption_hint("に入蟲ォ練ェ腕怜?"));
+
+        assert!(is_mojibake_output("Ã¦Â¿â€¡Ã¥Â¡Ã¨Â£?"));
+        assert!(is_mojibake_output("Ã¥Â¾?◆Ã£ÂÂ›?Ã¦■Ã£â€š?▲Ã£ÂÂ¨Ã¨Â¿Â·Ã£"));
+        assert!(is_mojibake_output("Ã£â€š%Ã£ÂÂ“?Ã¨Â¡Â¤-Ã£ÂÂ¨Ã£â€š→Ã£ÂÂ?@"));
+        assert!(is_mojibake_output(
+            "Ã£Â??Ã£â€šÂ»Ã£Æ’Â¼Ã£Æ’Â©Ã¦Å“Â?Ã£Æ’Â­Ã£Æ’Å“■Ã£â€š?▲Ã£"
+        ));
+
+        // Normal manga text with decorative bullets or single redaction blocks must pass.
+        assert!(!is_corrupted_source(
+            "また、八人目が現れる条件のひとつは■心の有無とされる。"
+        ));
+        assert!(!is_corrupted_source(
+            "■原作小説2巻が8/7発売!イッキ読み必至です。"
+        ));
+        assert!(!is_corrupted_source("◇ソロハイキングの最中…"));
+        assert!(!is_corrupted_source("どうしたの?"));
+        assert!(!is_corrupted_source("練馬区に行くの?"));
+
+        // Valid accented Latin scripts must never be flagged as mojibake.
+        assert!(!is_mojibake_output(
+            "São Paulo café naïve résumé über — Oh! Hina-chan!"
+        ));
+        assert!(!is_mojibake_output(
+            "■Original novel Vol. 2 releases 8/7!"
+        ));
+    }
+
     #[tokio::test]
-    async fn batch_turn_fails_when_one_page_is_left_untranslated() -> Result<()> {
-        let mock = MockCompletionModel::from_turns([MockTurn::text(
-            r#"{"p1_1": "Hello", "p1_2": "World", "p2_1": "我们为什么会做爱来着：？"}"#,
-        )])
-        .priced_as(ModelSpec::new(ProviderId::declare(KOHARU)?, "mock"));
-        let p1 = ["こんにちは".to_owned(), "世界".to_owned()];
-        let p2 = ["我们为什么会做爱来着：？".to_owned()];
-        let err = Turn::new_batch(
+    async fn corrupted_mojibake_bubbles_stay_untouched_and_unexpected_mojibake_retries() -> Result<()> {
+        let corrupted = "練雁セ?◆練帳?ゆ■纏?▲練イ雲キ練」練濫".to_owned();
+        let short_corrupted = "に入蟲ォ練ェ腕怜?".to_owned();
+        let normal = "あ!姫奈ちゃん".to_owned();
+        let texts = [corrupted.clone(), short_corrupted.clone(), normal];
+
+        // First attempt returns CP1252 mojibake for the normal line too, forcing a retry;
+        // second attempt returns clean English for the normal line while still garbling the corrupted lines.
+        let mock = MockCompletionModel::from_turns([
+            MockTurn::text(
+                r#"{"01": "Ã¥Â¾?◆Ã£ÂÂ›?", "02": "Ã¦Â¿â€¡Ã¥Â¡Ã¨Â£?", "03": "Ã£ÂÂ‚!Ã¥Â§Â«Ã¥Â¥Âˆ"}"#,
+            ),
+            MockTurn::text(
+                r#"{"01": "Ã¥Â¾?◆Ã£ÂÂ›?", "02": "Ã¦Â¿â€¡Ã¥Â¡Ã¨Â£?", "03": "Oh! Hina-chan!"}"#,
+            ),
+        ]);
+        let (answer, _) = Turn::new(
             "Translate.".to_owned(),
-            langid!("en"),
-            &[(&p1, None), (&p2, None)],
+            "en".to_owned(),
+            &texts,
+            None,
             None,
             GenerationSettings::default(),
             SafetyFilter::Default,
         )
-        .take(&mut Conversation::default(), &[], &mock.erase())
-        .await
-        .unwrap_err();
-        assert!(err.is::<Failed>(), "expected Failed, got {err:#}");
+        .take(&mut Conversation::default(), &[], &mock.clone().erase())
+        .await?;
+        assert_eq!(answer, [corrupted, short_corrupted, "Oh! Hina-chan!".to_owned()]);
+        assert_eq!(mock.requests().len(), 2);
         Ok(())
     }
 }

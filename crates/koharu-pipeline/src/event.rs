@@ -77,6 +77,7 @@ pub enum Event {
         run: RunId,
         pages: Vec<PageId>,
         stages: Vec<Stage>,
+        stage_steps: BTreeMap<Stage, usize>,
         steps: usize,
         started_at_ms: u64,
     },
@@ -118,6 +119,8 @@ pub enum Event {
         inference_ms: u64,
         tokens: Option<TokenUsage>,
         resources: ResourceSample,
+        /// Whether the page had no work to perform for this stage (e.g. no text blocks).
+        skipped: bool,
     },
     /// A failure that is the page's alone: the run goes on.
     Failed {
@@ -280,7 +283,6 @@ impl Events {
                     record.observe_resources((self.sampler)());
                     record.span = Some(info_span!(
                         "pipeline run",
-                        sentry.op = "pipeline.run",
                         run = run.0,
                         steps,
                         outcome = tracing::field::Empty,
@@ -302,7 +304,6 @@ impl Events {
                         let stage_span = info_span!(
                             parent: span,
                             "pipeline stage",
-                            sentry.op = "pipeline.stage",
                             %stage,
                             %page,
                         );

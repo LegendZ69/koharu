@@ -1,12 +1,9 @@
 //! The task that owns the runs, so nothing is locked. It admits ready jobs
 //! while bounded permits for local-GPU stages are free, running hosted stages
 //! (such as hosted LLM translation) and local stages in parallel without
-//! artificial stage-by-stage barriers.
-//!
-//! When a run includes `Translate` and its conversation is free, the scheduler
-//! prioritizes `Detect` and batched `Recognize` on the next batch window so
-//! translation starts immediately; while translation runs, `Inpaint` on earlier
-//! pages and `Detect`/`Recognize` on the next batch window overlap concurrently.
+//! artificial stage-by-stage barriers. Calls wait for the GPU thread in its
+//! own line, by priority. The stages are known here only by `Stage` and by
+//! the model `stages::key` names.
 
 mod run;
 
@@ -16,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use koharu_scene::{PageId, ProjectId};
+use koharu_scene::{Hash, PageId, ProjectId};
 use parking_lot::{Mutex, RwLock};
 use petgraph::{
     Direction::{Incoming, Outgoing},
@@ -24,7 +21,7 @@ use petgraph::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::{self, JoinError, JoinSet},
     time::{self, Instant},
 };
@@ -115,9 +112,14 @@ pub(crate) struct Scheduler {
     runs: Vec<Run>,
     /// A permit for each local-GPU task in flight.
     ahead: Arc<Semaphore>,
+    /// Woken when a task drops its `ahead` permit early (e.g. local LLM decode).
+    wake: Arc<Notify>,
     tasks: JoinSet<anyhow::Result<()>>,
     running: HashMap<task::Id, Running>,
     conversations: Conversations,
+    /// Full-page detections that legitimately produced zero layers, keyed by
+    /// `(project, page, background_hash)`, so resumed runs skip them too.
+    detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
     /// When the models no setting uses leave: `KEEP` after a run last ended.
     idle: Option<Instant>,
 }
@@ -129,6 +131,7 @@ impl Scheduler {
         config: Arc<RwLock<PipelineConfig>>,
         events: Events,
         loaded: Arc<RwLock<Vec<LoadedModel>>>,
+        detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
     ) -> (mpsc::UnboundedSender<Command>, Gpu) {
         let (sender, commands) = mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
@@ -142,9 +145,11 @@ impl Scheduler {
             config,
             runs: Vec::new(),
             ahead: Arc::new(Semaphore::new(AHEAD)),
+            wake: Arc::new(Notify::new()),
             tasks: JoinSet::new(),
             running: HashMap::new(),
             conversations: Conversations::default(),
+            detected_empty,
             idle: None,
         };
         tokio::spawn(scheduler.run());
@@ -160,6 +165,7 @@ impl Scheduler {
                 },
                 Some(step) = self.progress_rx.recv() => self.complete_step(step),
                 Some(joined) = self.tasks.join_next_with_id() => self.done(joined),
+                () = self.wake.notified() => {}
                 () = time::sleep_until(self.idle.unwrap_or_else(Instant::now)),
                     if self.idle.is_some() =>
                 {
@@ -221,7 +227,12 @@ impl Scheduler {
                 .gpu
                 .run(Turn::Upkeep, |models| models.retain(&HashSet::new())),
             Command::Settle => self.settle(),
-            Command::Close(project) => self.conversations.close(project),
+            Command::Close(project) => {
+                self.conversations.close(project);
+                self.detected_empty
+                    .lock()
+                    .retain(|(project_id, _, _)| *project_id != project);
+            }
         }
     }
 
@@ -262,6 +273,9 @@ impl Scheduler {
             if run.id == step.run
                 && let Some(Job { page, stage, .. }) = run.graph.remove_node(step.job)
             {
+                if step.reason.is_none() && stage == Stage::Detect && run.region.is_none() {
+                    self.record_detection(&run, page);
+                }
                 let elapsed_ms = step.metrics.elapsed_ms();
                 let batch_id = step.metrics.batch_id();
                 self.emit(match step.reason.as_deref() {
@@ -275,6 +289,7 @@ impl Scheduler {
                         inference_ms: step.metrics.inference_ms.load(Ordering::Relaxed),
                         tokens: *step.metrics.tokens.lock(),
                         resources,
+                        skipped: step.metrics.is_skipped(),
                     },
                     Some(reason) => Event::Failed {
                         run: step.run,
@@ -306,10 +321,14 @@ impl Scheduler {
                 if *id == run.id
                     && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
                 {
+                    let failed = reason(*id, *job);
+                    if failed.is_none() && stage == Stage::Detect && run.region.is_none() {
+                        self.record_detection(&run, page);
+                    }
                     let run = *id;
                     let elapsed_ms = metrics.elapsed_ms();
                     let batch_id = metrics.batch_id();
-                    self.emit(match reason(run, *job) {
+                    self.emit(match failed {
                         None => Event::Finished {
                             run,
                             page,
@@ -320,6 +339,7 @@ impl Scheduler {
                             inference_ms: metrics.inference_ms.load(Ordering::Relaxed),
                             tokens: *metrics.tokens.lock(),
                             resources,
+                            skipped: metrics.is_skipped(),
                         },
                         Some(reason) => Event::Failed {
                             run,
@@ -340,11 +360,41 @@ impl Scheduler {
         }
     }
 
+    /// Tracks full-page detections that legitimately found zero layers so
+    /// subsequent runs with `skip_completed` don't re-run detection on blank pages.
+    fn record_detection(&self, run: &Run, page: PageId) {
+        let project = run.session.lock().project();
+        let Ok(shown) = project.page(page) else {
+            return;
+        };
+        let mut empty = self.detected_empty.lock();
+        empty.retain(|(project_id, page_id, _)| !(*project_id == run.project && *page_id == page));
+        if shown.layers.is_empty()
+            && let Some(bg) = shown.background
+        {
+            empty.insert((run.project, page, bg.file));
+        }
+    }
+
     /// The runs `task` worked for end, failed for `reason`.
     fn fail(&mut self, task: &Running, reason: &str) {
-        for run in std::mem::take(&mut self.runs) {
+        for mut run in std::mem::take(&mut self.runs) {
             if task.jobs.iter().any(|(id, _, _)| *id == run.id) {
                 run.cancel.cancel();
+                for (id, job, metrics) in &task.jobs {
+                    if *id == run.id
+                        && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
+                    {
+                        self.emit(Event::Failed {
+                            run: *id,
+                            page,
+                            stage,
+                            batch_id: metrics.batch_id(),
+                            elapsed_ms: metrics.elapsed_ms(),
+                            reason: reason.to_owned(),
+                        });
+                    }
+                }
                 self.events.end_run(
                     run.id,
                     Outcome::Failed {
@@ -487,93 +537,11 @@ impl Scheduler {
             .collect()
     }
 
-    /// Scheduling rank for local-GPU jobs so stages overlap instead of waiting
-    /// 1-by-1:
-    /// - Interactive runs always go first.
-    /// - When a run has `Translate` waiting for its next batch (conversation
-    ///   free), prioritize `Detect` on the feeder window `[head .. head+need]`
-    ///   followed by batched `Recognize` on that window, ahead of `Inpaint`.
-    /// - While `Translate` is already busy, finish `Inpaint` on pages earlier
-    ///   than the next queued translation while pre-running `Detect`/`Recognize`
-    ///   for the upcoming batch window so zero idle gaps occur between batches.
-    fn local_rank(&self, candidate: Candidate) -> (Mode, RunId, u8, usize, Stage) {
-        let run = &self.runs[candidate.run];
-        let next_tr = run
-            .graph
-            .node_weights()
-            .filter(|node| node.stage == Stage::Translate && !node.running)
-            .map(|node| node.index)
-            .min();
-
-        let tier = match next_tr {
-            Some(head) => {
-                let need = run
-                    .config
-                    .translator
-                    .batching
-                    .stream_target()
-                    .min(RECOGNIZE_PAGES);
-                let in_window = candidate.priority.page < head.saturating_add(need);
-                let hungry = !self.conversations.busy(run.project);
-                if hungry {
-                    match candidate.stage {
-                        // Detect the small feeder wave first so Recognize batches them together.
-                        Stage::Detect if in_window => 0,
-                        Stage::Recognize if in_window => 1,
-                        Stage::Translate => 0,
-                        Stage::Inpaint if candidate.priority.page < head => 2,
-                        Stage::Detect => 3,
-                        Stage::Recognize => 4,
-                        Stage::Inpaint => 5,
-                    }
-                } else {
-                    // Translation is in flight! Clean pages currently being
-                    // translated / already translated first, then pre-feed the
-                    // next translation window so it launches instantly.
-                    match candidate.stage {
-                        Stage::Inpaint if candidate.priority.page < head => 0,
-                        Stage::Detect if in_window => 1,
-                        Stage::Recognize if in_window => 2,
-                        Stage::Inpaint => 3,
-                        Stage::Detect => 4,
-                        Stage::Recognize => 5,
-                        Stage::Translate => 6,
-                    }
-                }
-            }
-            None => {
-                // No Translate in run: let Detect stay a few pages ahead of
-                // Recognize so multi-page OCR batching stays effective.
-                let pending_detect_ahead = candidate.stage == Stage::Recognize
-                    && run.graph.node_weights().any(|node| {
-                        node.stage == Stage::Detect
-                            && node.index < candidate.priority.page.saturating_add(RECOGNIZE_PAGES)
-                    });
-                match (candidate.stage, pending_detect_ahead) {
-                    (Stage::Detect, _) => 0,
-                    (Stage::Recognize, true) => 2,
-                    (Stage::Recognize, false) => 1,
-                    (Stage::Inpaint, _) => 1,
-                    (Stage::Translate, _) => 1,
-                }
-            }
-        };
-
-        (
-            candidate.priority.mode,
-            candidate.priority.run,
-            tier,
-            candidate.priority.page,
-            candidate.stage,
-        )
-    }
-
     /// The ready jobs not yet started. A project's translation isn't ready
     /// while another holds its conversation, or while multi-page batching waits
-    /// for its streaming window of `Detect`/`Recognize` jobs to finish. When a
-    /// streaming translation is in the run, local `Detect`/`Recognize` stay a
-    /// bounded lookahead ahead of the next unstarted translation so the GPU
-    /// doesn't overheat racing 100 pages ahead of an API-bound translator.
+    /// for its streaming window of `Detect`/`Recognize` jobs to finish. Other
+    /// stages (`Detect`, `Recognize`, `Inpaint`) run freely in parallel without
+    /// waiting for `Translate`.
     fn ready(&self) -> Vec<Candidate> {
         self.runs
             .iter()
@@ -583,28 +551,12 @@ impl Scheduler {
                     .graph
                     .node_weights()
                     .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize));
-                let translate_lookahead = run
-                    .graph
-                    .node_weights()
-                    .filter(|node| node.stage == Stage::Translate && !node.running)
-                    .map(|node| node.index)
-                    .min()
-                    .map(|head| {
-                        let step = run.config.translator.batching.stream_target();
-                        if step == usize::MAX {
-                            usize::MAX
-                        } else {
-                            head.saturating_add(step.max(RECOGNIZE_PAGES).saturating_mul(2))
-                        }
-                    });
                 run.graph.externals(Incoming).filter_map(move |job| {
                     let node = &run.graph[job];
                     let held = node.stage == Stage::Translate
                         && (self.conversations.busy(run.project)
                             || !Self::translate_batch_ready(run, job, pending_ocr));
-                    let throttled = matches!(node.stage, Stage::Detect | Stage::Recognize)
-                        && translate_lookahead.is_some_and(|limit| node.index >= limit);
-                    (!node.running && !held && !throttled).then_some(Candidate {
+                    (!node.running && !held).then_some(Candidate {
                         run: at,
                         job,
                         stage: node.stage,
@@ -625,7 +577,7 @@ impl Scheduler {
             let ready = self.ready();
             // A stage with no model of Koharu's to load (hosted translation)
             // doesn't wait for the local GPU, so it launches immediately in
-            // parallel with Detect/Recognize/Inpaint!
+            // parallel with Detect/Recognize/Inpaint.
             let hosted = ready
                 .iter()
                 .filter(|candidate| {
@@ -641,10 +593,7 @@ impl Scheduler {
                 self.start(chosen, None);
                 continue;
             }
-            let Some(&first) = ready
-                .iter()
-                .min_by_key(|&&candidate| self.local_rank(candidate))
-            else {
+            let Some(&first) = ready.iter().min_by_key(|candidate| candidate.priority) else {
                 return;
             };
             let Ok(permit) = Arc::clone(&self.ahead).try_acquire_owned() else {
@@ -666,7 +615,7 @@ impl Scheduler {
                     })
                     .copied()
                     .collect();
-                others.sort_by_key(|&other| self.local_rank(other));
+                others.sort_by_key(|other| other.priority);
                 chosen.extend(others.into_iter().take(RECOGNIZE_PAGES - 1));
             }
             self.start(chosen, Some(permit));
@@ -686,7 +635,6 @@ impl Scheduler {
                     page: job.page,
                     index: job.index,
                     blocks: job.blocks.clone(),
-                    translated_only: job.translated_only,
                     session: Arc::clone(&run.session),
                     cancel: run.cancel.clone(),
                     started: Default::default(),
@@ -722,6 +670,7 @@ impl Scheduler {
             events: self.events.clone(),
             progress: self.progress_tx.clone(),
             permit: Mutex::new(permit),
+            wake: Arc::clone(&self.wake),
         };
         let handle = self.tasks.spawn(async move { stages::run(task, inputs).await });
         self.running.insert(handle.id(), running);
@@ -789,7 +738,6 @@ mod tests {
             project.id(),
             config,
             plan,
-            &stages,
         );
 
         // Complete Detect + Recognize ONLY for the first AUTO_STREAM_PAGES pages,
@@ -823,6 +771,94 @@ mod tests {
             Scheduler::translate_chain(&run, head, AUTO_STREAM_PAGES).len(),
             AUTO_STREAM_PAGES
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_stages_stay_ready_ahead_of_translation_without_throttling() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("test.khr"), Meta::default())?;
+        let page_count = 24;
+        let ops = (0..page_count)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let stages = BTreeSet::from([
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let mut run = Run::new(
+            RunId(0),
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        // Complete Detect + Recognize on page 0 and Detect on the last page while
+        // Translate(0) is still pending (or running).
+        let remove = |run: &mut Run, page_index: usize, stage: Stage| {
+            let idx = run
+                .graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == page_index && run.graph[n].stage == stage)
+                .expect("node");
+            run.graph.remove_node(idx);
+        };
+        remove(&mut run, 0, Stage::Detect);
+        remove(&mut run, 0, Stage::Recognize);
+        remove(&mut run, page_count - 1, Stage::Detect);
+
+        let (_cmd_tx, commands) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let mut scheduler = Scheduler {
+            commands,
+            progress_tx,
+            progress_rx,
+            events: Events::new(Arc::new(crate::ResourceSample::default)),
+            gpu: gpu.clone(),
+            config: Arc::new(RwLock::new(PipelineConfig::default())),
+            runs: vec![run],
+            ahead: Arc::new(Semaphore::new(AHEAD)),
+            wake: Arc::new(Notify::new()),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            conversations: Conversations::default(),
+            detected_empty: Arc::default(),
+            idle: None,
+        };
+        // Hold the project's conversation as if Translate(0) were in flight.
+        let _guard = scheduler
+            .conversations
+            .lock(project.id())
+            .expect("conversation free");
+        let ready: Vec<(usize, Stage)> = scheduler
+            .ready()
+            .into_iter()
+            .map(|c| (c.priority.page, c.stage))
+            .collect();
+        // Translate(0) is held while its conversation is busy, but Detect/Recognize/Inpaint
+        // on pages far ahead (including the last page) remain ready without waiting.
+        assert!(!ready.contains(&(0, Stage::Translate)));
+        assert!(ready.contains(&(0, Stage::Inpaint)));
+        assert!(ready.contains(&(page_count - 2, Stage::Detect)));
+        assert!(ready.contains(&(page_count - 1, Stage::Recognize)));
+        assert!(ready.contains(&(page_count - 1, Stage::Inpaint)));
+        gpu.shutdown();
         Ok(())
     }
 

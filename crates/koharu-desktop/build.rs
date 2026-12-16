@@ -105,6 +105,7 @@ fn main() {
         &manifest_dir,
         &["rev-parse", "--show-toplevel"],
     );
+    let cef_version = read_workspace_cef_version(&manifest_dir).unwrap_or_default();
 
     println!("cargo:rustc-env=KOHARU_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=KOHARU_GIT_SHORT_COMMIT={short_commit}");
@@ -114,4 +115,34 @@ fn main() {
     println!("cargo:rustc-env=KOHARU_UPSTREAM_BASE_COMMIT={upstream_base}");
     println!("cargo:rustc-env=KOHARU_GIT_DIRTY={dirty}");
     println!("cargo:rustc-env=KOHARU_WORKSPACE_DIR={workspace_dir}");
+    println!("cargo:rustc-env=KOHARU_CEF_VERSION={cef_version}");
+}
+
+fn read_workspace_cef_version(manifest_dir: &Path) -> Option<String> {
+    let workspace_toml = manifest_dir.parent()?.parent()?.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", workspace_toml.display());
+    let content = std::fs::read_to_string(&workspace_toml).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("cef") {
+            continue;
+        }
+        let Some(after_key) = trimmed.strip_prefix("cef") else {
+            continue;
+        };
+        if !after_key.starts_with([' ', '\t', '=']) {
+            continue;
+        }
+        let Some(ver_idx) = trimmed.find("version") else {
+            continue;
+        };
+        let rest = &trimmed[ver_idx + "version".len()..];
+        let start = rest.find('"')? + 1;
+        let end = rest[start..].find('"')? + start;
+        let raw = rest[start..end].trim().trim_start_matches(['=', '^', '~']);
+        if !raw.is_empty() {
+            return Some(raw.to_owned());
+        }
+    }
+    None
 }

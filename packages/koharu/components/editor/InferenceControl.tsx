@@ -19,7 +19,7 @@ import { OutputPicker } from '@/components/controls/OutputPicker'
 import { NumberField } from '@/components/preferences/PreferenceFields'
 import { modelName, vendorOf } from '@/lib/models'
 import { send, useModels, usePreferences, useProject, useSavePreferences } from '@/lib/queries'
-import { pipelineStages, useKoharuStore, type PipelineScope } from '@/lib/store'
+import { pipelineStages, retryPlanForJobs, useKoharuStore, type PipelineScope } from '@/lib/store'
 import { languageName } from '@/lib/translation'
 import {
   commands,
@@ -56,46 +56,23 @@ export function InferenceControl({
   const running = useKoharuStore((state) =>
     Object.values(state.jobs).some((job) => job.state === 'running'),
   )
-  const failedJobsKey = useKoharuStore((state) =>
-    Object.values(state.jobs)
-      .filter((job) => job.state === 'failed')
-      .map((job) => `${job.id}:${job.failed.join(',')}:${job.failedStages.join(',')}`)
-      .join('|'),
-  )
+  const jobs = useKoharuStore((state) => state.jobs)
   const dismissJob = useKoharuStore((state) => state.dismissJob)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
   const unavailable =
     (scope === 'selected-pages' && selectedPages.length === 0) ||
     (scope === 'untranslated-pages' && untranslatedCount === 0)
 
-  const { failedJobIds, retryablePages, retryStages } = useMemo(() => {
-    if (!failedJobsKey) {
-      return {
-        failedJobIds: [] as string[],
-        retryablePages: [] as string[],
-        retryStages: [] as Stage[],
-      }
-    }
+  const retryPlan = useMemo(() => {
     const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
-    const failedJobs = Object.values(useKoharuStore.getState().jobs).filter(
-      (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
-    )
-    return {
-      failedJobIds: failedJobs.map((job) => String(job.id)),
-      retryablePages: [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
-        pageIds.has(id),
-      ),
-      retryStages: pipelineStages.filter((stage) =>
-        failedJobs.some((job) => job.failedStages.includes(stage)),
-      ),
-    }
-  }, [failedJobsKey, project?.pages])
+    return retryPlanForJobs(Object.values(jobs), pageIds)
+  }, [jobs, project?.pages])
 
   const retryFailed = () => {
-    if (retryablePages.length === 0) return
-    const targetStages = retryStages.length > 0 ? retryStages : stages
-    for (const id of failedJobIds) dismissJob(id)
-    send(commands.runPipeline, { pages: retryablePages }, targetStages)
+    if (retryPlan.pages.length === 0) return
+    const targetStages = retryPlan.stages.length > 0 ? retryPlan.stages : stages
+    for (const id of retryPlan.jobIds) dismissJob(id)
+    send(commands.runPipeline, { pages: retryPlan.pages }, targetStages, retryPlan.skipCompleted)
   }
 
   return (
@@ -122,7 +99,7 @@ export function InferenceControl({
         <span>{t('inference.run')}</span>
       </Button>
 
-      {retryablePages.length > 0 && (
+      {retryPlan.pages.length > 0 && (
         <Tooltip>
           <TooltipTrigger
             render={
@@ -132,7 +109,7 @@ export function InferenceControl({
                 variant='outline'
                 className='h-7 gap-1 rounded-lg px-2 text-[11px]'
                 disabled={disabled}
-                aria-label={t('inference.retryFailed', { count: retryablePages.length })}
+                aria-label={t('inference.retryFailed', { count: retryPlan.pages.length })}
                 onClick={retryFailed}
               />
             }
@@ -141,7 +118,7 @@ export function InferenceControl({
             <span>{t('activity.retry')}</span>
           </TooltipTrigger>
           <TooltipContent side='bottom'>
-            {t('inference.retryFailed', { count: retryablePages.length })}
+            {t('inference.retryFailed', { count: retryPlan.pages.length })}
           </TooltipContent>
         </Tooltip>
       )}

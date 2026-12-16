@@ -6,7 +6,6 @@ mod commands;
 mod decoders;
 mod events;
 mod gallery;
-mod legacy;
 mod library;
 mod profile;
 mod resources;
@@ -19,7 +18,6 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context as _, Result};
 use koharu_pipeline::{Pipeline, PipelineConfig};
 use koharu_renderer::{Gpu, Renderer};
-use sentry::protocol::GpuContext;
 use tauri::{Manager as _, RunEvent};
 use tauri_plugin_log::{Target, TargetKind, log::LevelFilter};
 use tauri_plugin_window_state::StateFlags;
@@ -27,32 +25,6 @@ use tauri_runtime_cef::{Cef, CefRuntime};
 
 use crate::{app::App, library::Library, resources::ResourceMonitor, updates::UpdateManager};
 pub use crate::{commands::bindings, events::bindings as event_bindings};
-
-/// Migrates any legacy `.khrproj` folders inside `projects_root` to `.khr` files
-/// (archiving converted folders into a sibling `legacy-khrproj/` backup folder).
-pub fn migrate_legacy_projects(projects_root: impl Into<PathBuf>) -> Result<usize> {
-    let root = projects_root.into();
-    fs_err::create_dir_all(&root)?;
-    let config: koharu_renderer::RendererConfig = koharu_config::get().unwrap_or_default();
-    let mut meta = koharu_scene::Meta::default();
-    for (kernel, faces) in config.styles {
-        meta.styles.insert(kernel, faces.into_iter().collect());
-    }
-    Ok(legacy::migrate_directory(&root, &meta))
-}
-
-/// Converts a single legacy `.khrproj` folder into a `.khr` file at `dest_khr`.
-pub fn convert_legacy_project(
-    legacy_dir: &std::path::Path,
-    dest_khr: &std::path::Path,
-) -> Result<()> {
-    let config: koharu_renderer::RendererConfig = koharu_config::get().unwrap_or_default();
-    let mut meta = koharu_scene::Meta::default();
-    for (kernel, faces) in config.styles {
-        meta.styles.insert(kernel, faces.into_iter().collect());
-    }
-    legacy::convert_legacy_project(legacy_dir, dest_khr, meta)
-}
 
 /// Runs the app, which opens `files` as a double-click or Open With asked.
 pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<()> {
@@ -72,6 +44,16 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
             .context("the user's local data folder is unknown")?
             .join(&context.config().identifier),
     };
+    if context.config().identifier == "Koharu.Better"
+        && let Some(parent) = data.parent()
+    {
+        let legacy_gcp = parent.join("Koharu.Better.GCP");
+        if legacy_gcp.is_dir()
+            && let Err(error) = migrate_gcp_data_dir(&legacy_gcp, &data)
+        {
+            tracing::warn!("failed to migrate Koharu.Better.GCP data: {error:#}");
+        }
+    }
     let library = Library::new(data.join("projects"))?;
 
     // The process's, which the pipeline draws a painted area's page with.
@@ -89,17 +71,6 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
         adapter.name,
         adapter.backend
     );
-    koharu_sentry::set_context(
-        "gpu",
-        GpuContext {
-            name: adapter.name,
-            id: Some(format!("{:#06x}", adapter.device)),
-            vendor_id: Some(format!("{:#06x}", adapter.vendor)),
-            api_type: Some(adapter.backend.to_string()),
-            driver_version: Some(adapter.driver_info).filter(|version| !version.is_empty()),
-            ..Default::default()
-        },
-    );
 
     let resources = Arc::new(ResourceMonitor::new());
     let pipeline = Pipeline::with_sampler(
@@ -108,10 +79,6 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
     );
     let app = Arc::new(App::new(library, renderer, pipeline, resources));
     app.set_graphics(Arc::clone(&gpu), shared);
-    koharu_sentry::set_screenshot({
-        let app = Arc::clone(&app);
-        move || app.screenshot()
-    });
 
     let cef = Cef::default()
         .with_settings(|settings| {
@@ -183,8 +150,6 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(koharu_sentry::plugin())
-        .on_web_content_process_terminate(koharu_sentry::web_content_process_terminated)
         .manage(app)
         .manage(Arc::new(UpdateManager::new()))
         .invoke_handler(commands::handler())
@@ -211,4 +176,202 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
             }
         });
     Ok(())
+}
+
+/// Migrates projects and JSON metadata from a legacy `Koharu.Better.GCP` data
+/// directory into `Koharu.Better`, preserving any files already present in `dst`.
+pub fn migrate_gcp_data_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if !src.is_dir() || src == dst {
+        return Ok(());
+    }
+    fs_err::create_dir_all(dst)?;
+
+    // 1. Migrate projects/ (.khr files with -wal/-shm sidecars, plus any .khrproj folders).
+    let src_projects = src.join("projects");
+    if src_projects.is_dir() {
+        let dst_projects = dst.join("projects");
+        fs_err::create_dir_all(&dst_projects)?;
+        for entry in fs_err::read_dir(&src_projects)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name.ends_with(".khr-wal") || name.ends_with(".khr-shm") {
+                continue;
+            }
+            let target = dst_projects.join(name);
+            if target.exists() {
+                continue;
+            }
+            if path.is_file() && name.ends_with(".khr") {
+                move_entry(&path, &target)?;
+                for suffix in ["-wal", "-shm"] {
+                    let sidecar_src = src_projects.join(format!("{name}{suffix}"));
+                    if sidecar_src.is_file() {
+                        let sidecar_dst = dst_projects.join(format!("{name}{suffix}"));
+                        let _ = move_entry(&sidecar_src, &sidecar_dst);
+                    }
+                }
+            } else if path.is_dir() && name.ends_with(".khrproj") {
+                move_entry(&path, &target)?;
+            }
+        }
+    }
+
+    // 2. Migrate legacy-khrproj/ backups.
+    let src_legacy = src.join("legacy-khrproj");
+    if src_legacy.is_dir() {
+        let dst_legacy = dst.join("legacy-khrproj");
+        fs_err::create_dir_all(&dst_legacy)?;
+        for entry in fs_err::read_dir(&src_legacy)? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let target = dst_legacy.join(name);
+            if !target.exists() {
+                let _ = move_entry(&path, &target);
+            }
+        }
+    }
+
+    // 3. Merge JSON metadata trackers, rewriting Koharu.Better.GCP paths to Koharu.Better.
+    let src_prefix = src.to_string_lossy().into_owned();
+    let dst_prefix = dst.to_string_lossy().into_owned();
+    for file_name in [
+        "last-pages.json",
+        "last-read-state.json",
+        "exports.json",
+        "last-runs.json",
+        "run-settings.json",
+    ] {
+        let src_file = src.join(file_name);
+        if !src_file.is_file() {
+            continue;
+        }
+        let dst_file = dst.join(file_name);
+        let _ = merge_json_tracker(&src_file, &dst_file, &src_prefix, &dst_prefix);
+    }
+
+    // 4. Copy window state only if missing.
+    let src_win = src.join(".window-state.json");
+    let dst_win = dst.join(".window-state.json");
+    if src_win.is_file() && !dst_win.exists() {
+        let _ = fs_err::copy(&src_win, &dst_win);
+    }
+
+    Ok(())
+}
+
+fn move_entry(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if fs_err::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    if src.is_dir() {
+        copy_dir_recursive(src, dst)?;
+        fs_err::remove_dir_all(src)?;
+    } else {
+        fs_err::copy(src, dst)?;
+        fs_err::remove_file(src)?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    fs_err::create_dir_all(dst)?;
+    for entry in fs_err::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs_err::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_json_tracker(
+    src_file: &std::path::Path,
+    dst_file: &std::path::Path,
+    src_prefix: &str,
+    dst_prefix: &str,
+) -> Result<()> {
+    let Ok(src_raw) = fs_err::read_to_string(src_file) else {
+        return Ok(());
+    };
+    let Ok(serde_json::Value::Object(src_map)) = serde_json::from_str(&src_raw) else {
+        return Ok(());
+    };
+    let mut dst_map = dst_file
+        .is_file()
+        .then(|| fs_err::read_to_string(dst_file).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| match val {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let src_newer = match (
+        src_file.metadata().and_then(|m| m.modified()).ok(),
+        dst_file.metadata().and_then(|m| m.modified()).ok(),
+    ) {
+        (Some(s), Some(d)) => s > d,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    let mut changed = !dst_file.exists();
+    for (key, value) in src_map {
+        let rewritten = if key.starts_with(src_prefix) {
+            format!("{dst_prefix}{}", &key[src_prefix.len()..])
+        } else {
+            key
+        };
+        if src_newer || !dst_map.contains_key(&rewritten) {
+            dst_map.insert(rewritten, value);
+            changed = true;
+        }
+    }
+
+    if changed {
+        let tmp = dst_file.with_extension("json.tmp");
+        fs_err::write(&tmp, serde_json::to_vec_pretty(&dst_map)?)?;
+        fs_err::rename(&tmp, dst_file)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_gcp_projects_and_rewrites_tracker_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("Koharu.Better.GCP");
+        let dst = dir.path().join("Koharu.Better");
+        fs_err::create_dir_all(src.join("projects"))?;
+        fs_err::write(src.join("projects/Manga.khr"), b"sqlite")?;
+        fs_err::write(src.join("projects/Manga.khr-wal"), b"wal")?;
+        let src_key = src.join("projects/Manga.khr").to_string_lossy().into_owned();
+        let expected_key = dst.join("projects/Manga.khr").to_string_lossy().into_owned();
+        fs_err::write(
+            src.join("last-pages.json"),
+            serde_json::to_vec(&serde_json::json!({ src_key: "page-42" }))?,
+        )?;
+
+        migrate_gcp_data_dir(&src, &dst)?;
+
+        assert!(dst.join("projects/Manga.khr").is_file());
+        assert!(dst.join("projects/Manga.khr-wal").is_file());
+        let merged: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&fs_err::read_to_string(dst.join("last-pages.json"))?)?;
+        assert_eq!(merged.get(&expected_key), Some(&serde_json::json!("page-42")));
+        Ok(())
+    }
 }

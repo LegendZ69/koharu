@@ -110,7 +110,7 @@ export function Gallery() {
   const open = (url: string) => openSeries.mutate(url)
 
   return (
-    <div className='mt-7 flex min-h-[390px] grow basis-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)]'>
+    <div className='liquid-glass-card mt-7 flex min-h-[390px] grow basis-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)]'>
       <form
         className='flex shrink-0 items-center gap-2 border-b border-border/70 px-5 py-3'
         onSubmit={submit}

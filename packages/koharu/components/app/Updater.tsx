@@ -177,7 +177,9 @@ export async function checkForUpdates(asked: boolean): Promise<void> {
         overview.fork.commitCheck ||
         overview.upstream.commitCheck,
       )
-      const releaseCheckError = !hasAnyData ? (overview.upstream.error ?? overview.fork.error) : null
+      const releaseCheckError = !hasAnyData
+        ? (overview.upstream.error ?? overview.fork.error)
+        : null
       if (releaseCheckError) {
         setDialog({ kind: 'checkError', message: releaseCheckError })
         return
@@ -446,7 +448,10 @@ function startSyncLocalRepo(repo: RepoKind): void {
     })
 }
 
-function startRebuildLocalApp(repo: RepoKind | null, initialStage = 'Preparing local update…'): void {
+function startRebuildLocalApp(
+  repo: RepoKind | null,
+  initialStage = 'Preparing local update…',
+): void {
   setDialog({ kind: 'rebuilding', repo, stage: initialStage })
   const channel = new Channel<LocalRebuildEvent>()
   channel.onmessage = (event) => {
@@ -982,9 +987,7 @@ export function Updater() {
                     ) : null)}
                   {dialog.kind === 'localSynced' && dialog.result.needsRebuild && (
                     <AlertDialogAction
-                      onClick={() =>
-                        startRebuildLocalApp(null, t('updater.rebuild.buildingStage'))
-                      }
+                      onClick={() => startRebuildLocalApp(null, t('updater.rebuild.buildingStage'))}
                     >
                       <Hammer className='size-3.5' />
                       {t('updater.rebuild.rebuildAndRelaunch')}

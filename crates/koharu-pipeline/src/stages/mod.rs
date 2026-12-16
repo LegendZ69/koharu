@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
 use serde_json::{Value, json};
 use strum::VariantArray;
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::info_span;
 
@@ -58,6 +58,7 @@ pub(crate) struct MemberMetrics {
     pub(crate) inference_ms: AtomicU64,
     pub(crate) batch_id: AtomicU64,
     pub(crate) tokens: Mutex<Option<TokenUsage>>,
+    pub(crate) skipped: AtomicBool,
 }
 
 impl MemberMetrics {
@@ -108,6 +109,14 @@ impl MemberMetrics {
     pub(crate) fn set_tokens(&self, usage: TokenUsage) {
         *self.tokens.lock() = Some(usage);
     }
+
+    pub(crate) fn set_skipped(&self, skipped: bool) {
+        self.skipped.store(skipped, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_skipped(&self) -> bool {
+        self.skipped.load(Ordering::Relaxed)
+    }
 }
 
 /// A page of a run that a task works on.
@@ -121,9 +130,6 @@ pub(crate) struct Member {
     /// The blocks a run on blocks works on; every block of the page when
     /// `None`.
     pub(crate) blocks: Option<Arc<[LayerId]>>,
-    /// When inpainting follows translation in the same run, skip blocks that
-    /// weren't translated.
-    pub(crate) translated_only: bool,
     pub(crate) session: Arc<Mutex<Session>>,
     pub(crate) cancel: CancellationToken,
     /// Whether the app was told the stage started on the page, which it's
@@ -225,6 +231,8 @@ pub(crate) struct Task {
     pub(crate) progress: mpsc::UnboundedSender<StepDone>,
     /// Optional local-stage permit that can be released early once off the GPU thread.
     pub(crate) permit: Mutex<Option<OwnedSemaphorePermit>>,
+    /// Notifies the scheduler immediately when a permit is released early.
+    pub(crate) wake: Arc<Notify>,
 }
 
 /// A stage's failure on one page alone, which its run goes past.
@@ -239,9 +247,12 @@ pub(crate) struct Stopped;
 
 impl Task {
     /// Drops this task's local-GPU admission permit early (e.g. after a local
-    /// LLM has cloned its engine handle and moved off the GPU thread).
+    /// LLM has cloned its engine handle and moved off the GPU thread) and wakes
+    /// the scheduler so waiting local stages admit immediately.
     pub(crate) fn release_permit(&self) {
-        self.permit.lock().take();
+        if self.permit.lock().take().is_some() {
+            self.wake.notify_one();
+        }
     }
 
     /// Marks `member` finished (or failed with `reason`) immediately in the
@@ -318,7 +329,8 @@ impl Task {
     ) -> anyhow::Result<T> {
         let stage = self.stage;
         let cancels: Vec<CancellationToken> = members.iter().map(|m| m.cancel.clone()).collect();
-        let metrics: Vec<Arc<MemberMetrics>> = members.iter().map(|m| Arc::clone(&m.metrics)).collect();
+        let metrics: Vec<Arc<MemberMetrics>> =
+            members.iter().map(|m| Arc::clone(&m.metrics)).collect();
         let started = self.started_events(members);
         let pages: Vec<usize> = members.iter().map(|member| member.index + 1).collect();
         let events = self.events.clone();

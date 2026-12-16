@@ -335,6 +335,14 @@ impl Project {
         self.tiles.get(&layer)
     }
 
+    /// Whether `layer` has any stored raster or mask tiles.
+    #[must_use]
+    pub fn has_tiles(&self, layer: LayerId) -> bool {
+        self.tiles
+            .get(&layer)
+            .is_some_and(|tiles| !tiles.is_empty())
+    }
+
     /// The first of `layer` and the layers above it that is locked; `None`
     /// for one outside the pages' trees, such as a block's part.
     #[must_use]

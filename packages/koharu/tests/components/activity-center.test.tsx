@@ -85,6 +85,7 @@ describe('pipeline job actions', () => {
       run: 7,
       pages: ['p1', 'p2'],
       stages: ['detect'],
+      stage_steps: { detect: 2 },
       steps: 2,
       started_at_ms: 0,
     })
@@ -101,6 +102,7 @@ describe('pipeline job actions', () => {
       run: 8,
       pages: ['p2'],
       stages: ['translate'],
+      stage_steps: { translate: 1 },
       steps: 1,
       started_at_ms: 2,
     })
@@ -132,8 +134,82 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(showPage).toHaveBeenCalledWith('p2', null))
 
     fireEvent.click(screen.getByRole('button', { name: translations.activity.retry }))
-    await waitFor(() => expect(run).toHaveBeenCalledWith({ pages: ['p2'] }, ['translate']))
+    await waitFor(() => expect(run).toHaveBeenCalledWith({ pages: ['p2'] }, ['translate'], false))
     expect(useKoharuStore.getState().jobs['8']).toBeUndefined()
+  })
+
+  it('excludes textless skipped pages from translated count and resumes unfinished stages on retry', async () => {
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 0, translated: 0 },
+        { id: 'p2', size: { width: 100, height: 100 }, background: null, texts: 4, translated: 0 },
+        { id: 'p3', size: { width: 100, height: 100 }, background: null, texts: 3, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    const run = vi.spyOn(commands, 'runPipeline').mockResolvedValue(22)
+
+    receivePipeline({
+      kind: 'queued',
+      run: 19,
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['inpaint', 'translate'],
+      stage_steps: { inpaint: 3, translate: 3 },
+      steps: 6,
+      started_at_ms: 0,
+    })
+    // p1 has no text, so both inpaint and translate skip it.
+    for (const stage of ['inpaint', 'translate'] as const) {
+      receivePipeline({
+        kind: 'finished',
+        run: 19,
+        page: 'p1',
+        stage,
+        batch_id: null,
+        elapsed_ms: 0,
+        queue_wait_ms: 0,
+        inference_ms: 0,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: true,
+      })
+    }
+    // p2 failed translation while p3 never finished inpaint or translate.
+    receivePipeline({
+      kind: 'failed',
+      run: 19,
+      page: 'p2',
+      stage: 'translate',
+      batch_id: null,
+      elapsed_ms: 10,
+      reason: 'schema limit',
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 19,
+      outcome: { kind: 'failed', page: 'p2', stage: 'translate', reason: 'schema limit' },
+      elapsed_ms: 20,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    show()
+
+    // Translation shows 0/2 (excluding the 1 textless skipped page) instead of 1/3.
+    expect(screen.getAllByText('0/2').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('1 skipped').length).toBeGreaterThanOrEqual(2)
+
+    // Retry resumes both unfinished pages (p2 and p3) across both unfinished stages with skipCompleted=true.
+    fireEvent.click(screen.getByRole('button', { name: translations.activity.retry }))
+    await waitFor(() =>
+      expect(run).toHaveBeenCalledWith({ pages: ['p2', 'p3'] }, ['inpaint', 'translate'], true),
+    )
   })
 
   it('expands job details by default with a bounded scrollable viewport', () => {
@@ -153,6 +229,7 @@ describe('pipeline job actions', () => {
       run: 10,
       pages: ['p1', 'p2'],
       stages: ['detect', 'recognize', 'inpaint', 'translate'],
+      stage_steps: { detect: 2, recognize: 2, inpaint: 2, translate: 2 },
       steps: 8,
       started_at_ms: 1000,
     })

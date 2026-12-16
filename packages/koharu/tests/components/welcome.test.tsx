@@ -140,11 +140,18 @@ describe('StartView', () => {
     await waitFor(() => expect(newWindow).toHaveBeenCalledWith('Uramichi Fudousan'))
 
     await user.click(screen.getByRole('button', { name: 'Read in Mangayomi' }))
-    await waitFor(() => expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'read', null))
+    await waitFor(() =>
+      expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'read', null),
+    )
 
     await user.click(screen.getByRole('button', { name: 'Locate in Mangayomi' }))
     await waitFor(() =>
       expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'locate', null),
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Show in Local Source' }))
+    await waitFor(() =>
+      expect(openInMangayomi).toHaveBeenCalledWith('Uramichi Fudousan', 'local_source', null),
     )
 
     await user.click(screen.getByRole('button', { name: 'Duplicate' }))

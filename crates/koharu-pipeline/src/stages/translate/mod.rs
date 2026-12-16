@@ -58,7 +58,7 @@ pub enum Batching {
     Auto,
     /// All ready pages together, halving on overflow or cut-off down to one page.
     Halving,
-    /// All ready pages in one request without halving.
+    /// All ready pages in one request, recursively halving on failure down to one page.
     All,
     /// Fixed number of pages per request.
     Custom { pages: u32 },
@@ -89,7 +89,7 @@ impl Batching {
     }
 
     pub(crate) fn halves(self) -> bool {
-        matches!(self, Self::Auto | Self::Halving)
+        matches!(self, Self::Auto | Self::Halving | Self::All)
     }
 }
 
@@ -99,10 +99,10 @@ const AUTO_IMAGE_TOKENS: u64 = 1200;
 pub(crate) const AUTO_MAX_TEXTS: usize = 200;
 
 /// Default system prompt for translating a single page (`{target}` is replaced with the language name).
-pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
+pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. If a value is intentionally corrupted, garbled, mojibake, or unreadable glitch/symbol text, return that exact original value unchanged rather than emitting Latin/UTF-8 mojibake. Output only the translated JSON, without any explanation.";
 
 /// Default system prompt for translating a multi-page batch (`{target}` is replaced with the language name).
-pub const DEFAULT_BATCH_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
+pub const DEFAULT_BATCH_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. If a value is intentionally corrupted, garbled, mojibake, or unreadable glitch/symbol text, return that exact original value unchanged rather than emitting Latin/UTF-8 mojibake. Output only the translated JSON, without any explanation.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -230,8 +230,8 @@ pub(crate) async fn translate(
             let mut out = Vec::with_capacity(members.len());
             let mut skipped = Vec::new();
             for member in members {
-                let _span =
-                    info_span!("read", stage = %Stage::Translate, page = member.index + 1).entered();
+                let _span = info_span!("read", stage = %Stage::Translate, page = member.index + 1)
+                    .entered();
                 match page(&member, vision, &target)? {
                     Some(page) => out.push((member, page)),
                     None => skipped.push(member),
@@ -242,6 +242,7 @@ pub(crate) async fn translate(
         .await??;
     for member in &skipped {
         member.metrics.set_elapsed_ms(0);
+        member.metrics.set_skipped(true);
         task.complete_member(member, None);
     }
     if loaded.is_empty() {
@@ -284,7 +285,7 @@ pub(crate) async fn translate(
         task.started(&batch_refs);
         let turn = Turn::new(
             single_sys,
-            translator.target.clone(),
+            target_lang(&translator.target),
             &page.texts,
             page.image.as_deref(),
             translator.reasoning,
@@ -295,9 +296,26 @@ pub(crate) async fn translate(
         let answer = turn
             .take(conversation, &page.history, &model)
             .instrument(info_span!("llm", texts = page.texts.len()));
-        let (translations, usage) = tokio::select! {
-            answer = answer => answer?,
-            () = member.cancel.cancelled() => return Err(Stopped.into()),
+        let result = tokio::select! {
+            answer = answer => answer,
+            () = member.cancel.cancelled() => Err(Stopped.into()),
+        };
+        let (translations, usage) = match result {
+            Ok(done) => done,
+            Err(error) => {
+                let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                member.metrics.set_elapsed_ms(elapsed_ms);
+                let queue_wait_ms = member.metrics.queue_wait_ms.load(Ordering::Relaxed);
+                task.emit_batch_finished(
+                    batch_id,
+                    &batch_refs,
+                    elapsed_ms,
+                    queue_wait_ms,
+                    None,
+                    false,
+                );
+                return Err(error);
+            }
         };
         member
             .metrics
@@ -351,7 +369,7 @@ pub(crate) async fn translate(
             let (member, page) = &loaded[chunk[0]];
             let turn = Turn::new(
                 single_sys.clone(),
-                translator.target.clone(),
+                target_lang(&translator.target),
                 &page.texts,
                 page.image.as_deref(),
                 translator.reasoning,
@@ -364,7 +382,19 @@ pub(crate) async fn translate(
                 .instrument(info_span!("llm", texts = page.texts.len()));
             let result = tokio::select! {
                 answer = answer => answer,
-                () = member.cancel.cancelled() => return Err(Stopped.into()),
+                () = member.cancel.cancelled() => {
+                    let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                    member.metrics.set_elapsed_ms(elapsed_ms);
+                    task.emit_batch_finished(
+                        batch_id,
+                        &chunk_members,
+                        elapsed_ms,
+                        member.metrics.queue_wait_ms.load(Ordering::Relaxed),
+                        None,
+                        false,
+                    );
+                    return Err(Stopped.into());
+                }
             };
             let inf_ms = inf_started.elapsed().as_millis() as u64;
             member.metrics.set_inference_ms(inf_ms);
@@ -403,7 +433,19 @@ pub(crate) async fn translate(
                         Some(format!("{} failed: {error:#}", Stage::Translate)),
                     );
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                    member.metrics.set_elapsed_ms(elapsed_ms);
+                    task.emit_batch_finished(
+                        batch_id,
+                        &chunk_members,
+                        elapsed_ms,
+                        member.metrics.queue_wait_ms.load(Ordering::Relaxed),
+                        None,
+                        false,
+                    );
+                    return Err(error);
+                }
             }
             continue;
         }
@@ -418,7 +460,7 @@ pub(crate) async fn translate(
         let total_texts: usize = batch_inputs.iter().map(|(texts, _)| texts.len()).sum();
         let turn = Turn::new_batch(
             batch_sys.clone(),
-            translator.target.clone(),
+            target_lang(&translator.target),
             &batch_inputs,
             translator.reasoning,
             translator.generation.clone(),
@@ -430,7 +472,23 @@ pub(crate) async fn translate(
             .instrument(info_span!("llm", pages = chunk.len(), texts = total_texts));
         let result = tokio::select! {
             answer = answer => answer,
-            () = cancel.cancelled() => return Err(Stopped.into()),
+            () = cancel.cancelled() => {
+                let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                let queue_wait_ms = loaded[chunk[0]]
+                    .0
+                    .metrics
+                    .queue_wait_ms
+                    .load(Ordering::Relaxed);
+                task.emit_batch_finished(
+                    batch_id,
+                    &chunk_members,
+                    batch_elapsed_ms,
+                    queue_wait_ms,
+                    None,
+                    false,
+                );
+                return Err(Stopped.into());
+            }
         };
         let inf_ms = inf_started.elapsed().as_millis() as u64;
         let queue_wait_ms = loaded[chunk[0]]
@@ -475,7 +533,7 @@ pub(crate) async fn translate(
                     task.complete_member(&loaded[idx].0, None);
                 }
             }
-            Err(error) if error.is::<Failed>() && translator.batching.halves() => {
+            Err(error) if translator.batching.halves() && turn::is_batch_splittable(&error) => {
                 task.emit_batch_finished(
                     batch_id,
                     &chunk_members,
@@ -489,7 +547,8 @@ pub(crate) async fn translate(
                 tracing::info!(
                     left = chunk.len(),
                     right = right.len(),
-                    "batch translation refused; splitting in half"
+                    error = %error,
+                    "batch translation failed; splitting in half"
                 );
                 queue.push_front(right);
                 queue.push_front(chunk);
@@ -514,7 +573,18 @@ pub(crate) async fn translate(
                     task.complete_member(member, Some(reason.clone()));
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                task.emit_batch_finished(
+                    batch_id,
+                    &chunk_members,
+                    batch_elapsed_ms,
+                    queue_wait_ms,
+                    None,
+                    false,
+                );
+                return Err(error);
+            }
         }
     }
 
@@ -671,10 +741,14 @@ struct Translated {
     placed: Option<Value>,
 }
 
-/// Whether `text` is `block`'s source given back: its clean-up would erase
+/// Whether `text` is `block`'s source given back, intentionally corrupted
+/// mojibake source text, or garbled mojibake output: its clean-up would erase
 /// the lettering for the translation to redraw it in another hand.
 fn unchanged(block: &Block, text: &str) -> bool {
-    text.trim() == block.source.content.text().trim()
+    let source = block.source.content.text();
+    text.trim() == source.trim()
+        || turn::is_corrupted_source(&source)
+        || turn::is_mojibake_output(text)
 }
 
 /// `translated` placed on `page`, as it is now.
@@ -719,6 +793,13 @@ fn written(project: &Project, translated: Vec<Translated>, config: &TranslatorCo
                     layer: block.into(),
                     patch: json!({"translation": null, "cleanup": {"visible": false}}),
                 });
+                let parameters = json!({"sourceLanguage": each.source, "targetLanguage": target});
+                ops.push(Op::SetAttribute {
+                    layer: block.into(),
+                    namespace: "c2pa".to_owned(),
+                    key: "translation".to_owned(),
+                    value: Some(action("c2pa.translated", &config.model, Some(parameters))),
+                });
             }
             continue;
         };
@@ -762,7 +843,7 @@ fn named(target: &LanguageIdentifier) -> LanguageIdentifier {
 
 /// The target as PLaMo 3 Translate's chat template reads `target_lang`: the
 /// language and the script it's [`named`] by, in lower case, such as `zh-hans`.
-pub(super) fn target_lang(target: &LanguageIdentifier) -> String {
+fn target_lang(target: &LanguageIdentifier) -> String {
     let mut target = named(target);
     target.region = None;
     target.to_string().to_ascii_lowercase()
@@ -894,5 +975,70 @@ mod tests {
         );
         let unlimited = pack_chunks(&[(500, 10), (500, 10)], None, 200);
         assert_eq!(unlimited, VecDeque::from([vec![0, 1]]));
+    }
+
+    #[test]
+    fn all_pages_batching_enables_recursive_halving() {
+        assert!(Batching::All.halves());
+        assert!(Batching::Auto.halves());
+        assert!(Batching::Halving.halves());
+        assert!(!Batching::Single.halves());
+        assert!(!Batching::Custom { pages: 4 }.halves());
+    }
+
+    #[test]
+    fn unchanged_translation_still_records_c2pa_target_language() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(
+            dir.path().join("unchanged.khr"),
+            koharu_scene::Meta::default(),
+        )?;
+        session.apply(Edit {
+            label: "test".to_owned(),
+            ops: serde_json::from_value(json!([
+                {"op": "add_page", "id": "$p", "index": 0, "size": {"width": 200, "height": 200}},
+                {"op": "add_layer", "page": "$p", "index": 0, "layer": {
+                    "kind": "block",
+                    "source": {
+                        "content": "!?",
+                        "language": "ja",
+                        "frame": {"box": {"bounds": {"x": 10.0, "y": 10.0, "width": 40.0, "height": 40.0}}}
+                    }
+                }},
+            ]))?,
+        })?;
+        let project = session.project();
+        let page = project.pages().next().context("a page")?.id;
+        let (block_id, _) = project
+            .blocks(page)?
+            .into_iter()
+            .next()
+            .context("a block")?;
+        let config = TranslatorConfig::default();
+        let ops = written(
+            &project,
+            vec![Translated {
+                block: block_id,
+                source: langid!("ja"),
+                text: "!?".to_owned(),
+                placed: None,
+            }],
+            &config,
+        );
+        session.apply(Edit {
+            label: "translate".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let layer = project.layer(block_id)?;
+        let target = layer
+            .attributes
+            .get("c2pa")
+            .and_then(|c| c.get("translation"))
+            .and_then(|t| t.get("parameters"))
+            .and_then(|p| p.get("targetLanguage"))
+            .and_then(Value::as_str);
+        assert_eq!(target, Some(config.target.to_string().as_str()));
+        Ok(())
     }
 }

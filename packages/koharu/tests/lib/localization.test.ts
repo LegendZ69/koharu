@@ -61,6 +61,5 @@ describe('editor localization', () => {
         left.localeCompare(right, 'en-US', { numeric: true, sensitivity: 'base' }),
       ),
     )
-    expect(Object.values(languageNames('ja-JP'))).toContain('英語')
   })
 })

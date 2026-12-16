@@ -9,16 +9,18 @@ usage() {
   cat <<'EOF'
 Usage: scripts/rebuild-install.sh [options]
 
-Always syncs the latest upstream/main commit & workspace version (unless
---no-sync is passed), regenerates IPC bindings, builds the macOS app bundle,
-patches Info.plist with the workspace version and bundle metadata, ad-hoc
-codesigns it, and installs it into /Applications.
+Incrementally syncs upstream/main (unless --no-sync is passed), skips unchanged
+IPC/frontend builds, compiles with the fast `local-release` profile (no DWARF
+overhead, incremental enabled), and performs an APFS copy-on-write binary-only
+update of the installed .app bundle when CEF & bundle metadata are unchanged.
 
 Options:
   --no-sync             Skip fetching and merging upstream/main
   --allow-dirty         Allow building with uncommitted tracked changes
-  --app-name <name>     Installed app name (default: Better Koharu GCP)
-  --bundle-id <id>      CFBundleIdentifier (default: Koharu.Better.GCP)
+  --full                Force full frontend, IPC, and Tauri .app bundle rebuild
+  --profile <name>      Cargo profile (default: local-release; CI uses release)
+  --app-name <name>     Installed app name (default: Better Koharu)
+  --bundle-id <id>      CFBundleIdentifier (default: Koharu.Better)
   --install-dir <dir>   Install directory (default: /Applications)
   -h, --help            Show this help message
 EOF
@@ -26,8 +28,10 @@ EOF
 
 SYNC_UPSTREAM=1
 ALLOW_DIRTY=0
-APP_NAME="Better Koharu GCP"
-BUNDLE_ID="Koharu.Better.GCP"
+FORCE_FULL=0
+CARGO_PROFILE="local-release"
+APP_NAME="Better Koharu"
+BUNDLE_ID="Koharu.Better"
 INSTALL_DIR="/Applications"
 
 while [[ $# -gt 0 ]]; do
@@ -39,6 +43,14 @@ while [[ $# -gt 0 ]]; do
     --allow-dirty)
       ALLOW_DIRTY=1
       shift
+      ;;
+    --full)
+      FORCE_FULL=1
+      shift
+      ;;
+    --profile)
+      CARGO_PROFILE="$2"
+      shift 2
       ;;
     --app-name)
       APP_NAME="$2"
@@ -136,7 +148,7 @@ if is_dirty; then
   DIRTY_FLAG="true"
 fi
 
-echo "==> Building ${APP_NAME}"
+echo "==> Building ${APP_NAME} (profile=${CARGO_PROFILE})"
 echo "    Bundle ID:     ${BUNDLE_ID}"
 echo "    Version:       ${VERSION}"
 echo "    Commit:        ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"
@@ -154,39 +166,156 @@ if [[ -n "$UPSTREAM_BASE" ]]; then
   export KOHARU_UPSTREAM_BASE_COMMIT="$UPSTREAM_BASE"
 fi
 
-echo "==> Regenerating IPC bindings..."
-cargo run -p koharu-desktop --bin ipc
+mkdir -p "$REPO_ROOT/target"
 
-BUILT_APP="$REPO_ROOT/target/release/bundle/macos/${APP_NAME}.app"
+# 1. Regenerate IPC bindings only when IPC-affecting Rust/TS inputs changed,
+#    using the same Cargo profile to avoid maintaining a separate debug build.
+IPC_HASH_FILE="$REPO_ROOT/target/.koharu-ipc.sha256"
+IPC_HASH="$(
+  {
+    git rev-parse HEAD:crates/koharu-desktop/src 2>/dev/null || true
+    git rev-parse HEAD:packages/ipc/src/protocol.ts 2>/dev/null || true
+    git diff HEAD -- crates/koharu-desktop/src packages/ipc/src/protocol.ts 2>/dev/null || true
+  } | shasum -a 256 | awk '{print $1}'
+)"
+if [[ "$FORCE_FULL" -eq 1 ]] \
+  || [[ ! -f "$REPO_ROOT/packages/ipc/src/protocol.ts" ]] \
+  || [[ ! -f "$IPC_HASH_FILE" ]] \
+  || [[ "$(cat "$IPC_HASH_FILE" 2>/dev/null || true)" != "$IPC_HASH" ]]; then
+  echo "==> Regenerating IPC bindings..."
+  cargo run --profile "$CARGO_PROFILE" -p koharu-desktop --bin ipc
+  printf '%s\n' "$IPC_HASH" > "$IPC_HASH_FILE"
+else
+  echo "==> IPC bindings up to date (skipping regeneration)."
+fi
+
+# 2. Build frontend UI incrementally (preserving Next.js `.next` cache), or skip
+#    entirely when `packages/` and `bun.lock` are unchanged and `out/` exists.
+FRONTEND_HASH_FILE="$REPO_ROOT/target/.koharu-frontend.sha256"
+FRONTEND_HASH="$(
+  {
+    git rev-parse HEAD:packages 2>/dev/null || true
+    git rev-parse HEAD:bun.lock 2>/dev/null || true
+    git diff HEAD -- packages bun.lock 2>/dev/null || true
+    git ls-files --others --exclude-standard -- packages 2>/dev/null | sort
+  } | shasum -a 256 | awk '{print $1}'
+)"
+if [[ "$FORCE_FULL" -eq 1 ]] \
+  || [[ ! -f "$REPO_ROOT/packages/koharu/out/index.html" ]] \
+  || [[ ! -f "$FRONTEND_HASH_FILE" ]] \
+  || [[ "$(cat "$FRONTEND_HASH_FILE" 2>/dev/null || true)" != "$FRONTEND_HASH" ]]; then
+  if [[ "$FORCE_FULL" -eq 1 ]]; then
+    rm -rf "$REPO_ROOT/packages/koharu/.next"
+  fi
+  echo "==> Building frontend UI..."
+  bun run --filter @koharu/app build
+  printf '%s\n' "$FRONTEND_HASH" > "$FRONTEND_HASH_FILE"
+else
+  echo "==> Frontend UI up to date (skipping Next.js rebuild)."
+fi
+
+# 3. Determine whether we can perform a fast APFS-clone binary-only update
+#    (skips re-bundling and deep-resigning the 325 MB Chromium Embedded Framework).
+CEF_LOCK_VERSION="$(awk '
+  $0 == "name = \"cef\"" { found = 1; next }
+  found && /^version = / {
+    gsub(/^version = "/, "")
+    gsub(/".*$/, "")
+    print
+    exit
+  }
+' "$REPO_ROOT/Cargo.lock")"
+CEF_CHROMIUM_VER="${CEF_LOCK_VERSION#*+}"
+TAURI_CEF_REV="$(grep -E '^tauri-runtime-cef[[:space:]]*=' "$REPO_ROOT/Cargo.toml" | head -n 1 || true)"
+BUNDLE_FINGERPRINT="$(
+  {
+    printf '%s\n%s\n%s\n%s\n' "$APP_NAME" "$BUNDLE_ID" "$CEF_LOCK_VERSION" "$TAURI_CEF_REV"
+    shasum -a 256 "$REPO_ROOT/crates/koharu/tauri.conf.json"
+  } | shasum -a 256 | awk '{print $1}'
+)"
+
+DEST_APP="${INSTALL_DIR}/${APP_NAME}.app"
+DEST_CEF_PLIST="${DEST_APP}/Contents/Frameworks/Chromium Embedded Framework.framework/Resources/Info"
+DEST_FP_FILE="${DEST_APP}/Contents/Resources/.bundle-fingerprint"
+
+CAN_FAST_BINARY_UPDATE=0
+if [[ "$FORCE_FULL" -eq 0 ]] \
+  && [[ -d "$DEST_APP" ]] \
+  && [[ -f "${DEST_APP}/Contents/MacOS/koharu" ]] \
+  && [[ -d "${DEST_APP}/Contents/Frameworks/Chromium Embedded Framework.framework" ]]; then
+  if [[ -f "$DEST_FP_FILE" ]] && [[ "$(cat "$DEST_FP_FILE" 2>/dev/null || true)" == "$BUNDLE_FINGERPRINT" ]]; then
+    CAN_FAST_BINARY_UPDATE=1
+  elif [[ ! -f "$DEST_FP_FILE" ]] && [[ -n "$CEF_CHROMIUM_VER" ]]; then
+    INSTALLED_CEF_VER="$(defaults read "$DEST_CEF_PLIST" CFBundleShortVersionString 2>/dev/null || true)"
+    INSTALLED_BID="$(defaults read "${DEST_APP}/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
+    if [[ "$INSTALLED_CEF_VER" == "${CEF_CHROMIUM_VER}"* ]] && [[ "$INSTALLED_BID" == "$BUNDLE_ID" ]]; then
+      CAN_FAST_BINARY_UPDATE=1
+    fi
+  fi
+fi
+
+# Frontend is already freshly built (or verified up to date) above, so disable
+# Tauri's `beforeBuildCommand` to avoid invoking Next.js twice.
 TAURI_BUILD_CONFIG="$(
   bun -e '
     const [productName, identifier] = process.argv.slice(1);
     console.log(JSON.stringify({
       productName,
       identifier,
+      build: { beforeBuildCommand: "" },
       bundle: { createUpdaterArtifacts: false },
     }));
   ' "$APP_NAME" "$BUNDLE_ID"
 )"
 
-echo "==> Building macOS .app bundle..."
-rm -rf "$REPO_ROOT/packages/koharu/.next" "$BUILT_APP"
-cargo tauri build --bundles app --config "$TAURI_BUILD_CONFIG"
-
-if [[ ! -d "$BUILT_APP" ]]; then
-  echo "Error: expected built app bundle at $BUILT_APP" >&2
-  exit 1
+# Stage on the same APFS volume as INSTALL_DIR when writable so `cp -cR` and
+# atomic `renamex_np` swaps complete in milliseconds.
+if [[ -w "$INSTALL_DIR" ]]; then
+  STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.koharu-install.XXXXXX")"
+else
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/koharu-install.XXXXXX")"
 fi
-
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/koharu-install.XXXXXX")"
 cleanup() {
   rm -rf "$STAGE_DIR"
 }
 trap cleanup EXIT
-
 STAGED_APP="${STAGE_DIR}/${APP_NAME}.app"
-echo "==> Staging ${APP_NAME}.app (v${VERSION})..."
-ditto "$BUILT_APP" "$STAGED_APP"
+
+if [[ "$CAN_FAST_BINARY_UPDATE" -eq 1 ]]; then
+  echo "==> Compiling Koharu binary (incremental ${CARGO_PROFILE})..."
+  cargo tauri build --no-bundle --config "$TAURI_BUILD_CONFIG" -- --profile "$CARGO_PROFILE"
+
+  BUILT_BIN="$REPO_ROOT/target/${CARGO_PROFILE}/koharu"
+  if [[ ! -f "$BUILT_BIN" ]]; then
+    echo "Error: expected built binary at $BUILT_BIN" >&2
+    exit 1
+  fi
+
+  echo "==> Cloning installed app bundle via APFS and swapping binary..."
+  if ! cp -cR "$DEST_APP" "$STAGED_APP" 2>/dev/null; then
+    rm -rf "$STAGED_APP"
+    ditto "$DEST_APP" "$STAGED_APP"
+  fi
+  rm -f "${STAGED_APP}/Contents/MacOS/koharu"
+  cp -f "$BUILT_BIN" "${STAGED_APP}/Contents/MacOS/koharu"
+  chmod +x "${STAGED_APP}/Contents/MacOS/koharu"
+else
+  BUILT_APP="$REPO_ROOT/target/${CARGO_PROFILE}/bundle/macos/${APP_NAME}.app"
+  echo "==> Building full macOS .app bundle (${CARGO_PROFILE})..."
+  rm -rf "$BUILT_APP"
+  cargo tauri build --bundles app --config "$TAURI_BUILD_CONFIG" -- --profile "$CARGO_PROFILE"
+
+  if [[ ! -d "$BUILT_APP" ]]; then
+    echo "Error: expected built app bundle at $BUILT_APP" >&2
+    exit 1
+  fi
+
+  echo "==> Staging ${APP_NAME}.app (v${VERSION})..."
+  if ! cp -cR "$BUILT_APP" "$STAGED_APP" 2>/dev/null; then
+    rm -rf "$STAGED_APP"
+    ditto "$BUILT_APP" "$STAGED_APP"
+  fi
+fi
 
 PLIST="${STAGED_APP}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName ${APP_NAME}" "$PLIST"
@@ -199,19 +328,47 @@ fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$PLIST"
 
-echo "==> Ad-hoc codesigning ${APP_NAME}.app..."
-codesign --force --deep --sign - "$STAGED_APP"
-codesign --verify --deep --strict "$STAGED_APP"
+mkdir -p "${STAGED_APP}/Contents/Resources"
+printf '%s\n' "$BUNDLE_FINGERPRINT" > "${STAGED_APP}/Contents/Resources/.bundle-fingerprint"
 
-DEST_APP="${INSTALL_DIR}/${APP_NAME}.app"
+if [[ "$CAN_FAST_BINARY_UPDATE" -eq 1 ]]; then
+  echo "==> Ad-hoc codesigning updated binary..."
+  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/koharu"
+  codesign --force --sign - "$STAGED_APP"
+else
+  echo "==> Ad-hoc codesigning ${APP_NAME}.app..."
+  codesign --force --deep --sign - "$STAGED_APP"
+  codesign --verify --deep --strict "$STAGED_APP"
+fi
+
 echo "==> Installing to ${DEST_APP}..."
-rm -rf "$DEST_APP"
-ditto "$STAGED_APP" "$DEST_APP"
+SWAPPED=0
+if [[ -e "$DEST_APP" ]]; then
+  SWAP_RES="$(/usr/bin/osascript -l JavaScript -e 'function run(a){ObjC.import("stdio");return $.renamex_np(a[0],a[1],2)===0?"ok":"err";}' "$STAGED_APP" "$DEST_APP" 2>/dev/null || true)"
+  if [[ "$SWAP_RES" == "ok" ]]; then
+    SWAPPED=1
+  fi
+fi
+if [[ "$SWAPPED" -eq 0 ]]; then
+  BACKUP_APP="${STAGE_DIR}/previous.app"
+  if [[ -e "$DEST_APP" ]]; then
+    mv "$DEST_APP" "$BACKUP_APP"
+  fi
+  if ! mv "$STAGED_APP" "$DEST_APP"; then
+    if [[ -e "$BACKUP_APP" ]]; then
+      mv "$BACKUP_APP" "$DEST_APP" || true
+    fi
+    echo "Error: failed to move updated app bundle into ${DEST_APP}" >&2
+    exit 1
+  fi
+fi
+
 xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
+touch "$DEST_APP" 2>/dev/null || true
 
 INSTALLED_VERSION="$(defaults read "${DEST_APP}/Contents/Info" CFBundleShortVersionString)"
 INSTALLED_BUNDLE_ID="$(defaults read "${DEST_APP}/Contents/Info" CFBundleIdentifier)"
-echo "==> Installed ${DEST_APP}"
+echo "==> Installed ${DEST_APP} (fast_binary_update=${CAN_FAST_BINARY_UPDATE})"
 echo "    CFBundleIdentifier:         ${INSTALLED_BUNDLE_ID}"
 echo "    CFBundleShortVersionString: ${INSTALLED_VERSION}"
 echo "    Commit:                     ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"

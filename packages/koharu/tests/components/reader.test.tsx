@@ -83,6 +83,32 @@ describe('Reader', () => {
     await waitFor(() => expect(fitSpy).toHaveBeenCalled())
     expect(useKoharuStore.getState().readerFit).toBe('window')
   })
+
+  it('toggles borderless reading from the reader bar and exits on Escape', async () => {
+    const user = userEvent.setup()
+    seedProject()
+    useKoharuStore.setState({ readerBorderless: false, readerLayout: 'continuous' })
+    vi.spyOn(commands, 'getPageImage').mockResolvedValue(new Uint8Array([0xff, 0xd8, 0xff]).buffer)
+    vi.spyOn(commands, 'setViewport').mockResolvedValue(null)
+    vi.spyOn(commands, 'setOriginal').mockResolvedValue(null)
+    vi.spyOn(commands, 'show').mockResolvedValue(null)
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <Reader />
+      </QueryClientProvider>,
+    )
+
+    const borderlessButton = screen.getByRole('button', { name: 'Borderless' })
+    expect(borderlessButton).toHaveAttribute('aria-pressed', 'false')
+
+    await user.click(borderlessButton)
+    expect(useKoharuStore.getState().readerBorderless).toBe(true)
+    expect(borderlessButton).toHaveAttribute('aria-pressed', 'true')
+
+    await user.keyboard('{Escape}')
+    expect(useKoharuStore.getState().readerBorderless).toBe(false)
+  })
 })
 
 describe('HistoryWindow', () => {

@@ -2,8 +2,10 @@
 
 import {
   ArrowLeft,
+  CircleOff,
   Contrast,
   Cpu,
+  Droplets,
   Gpu,
   Keyboard,
   KeyRound,
@@ -14,6 +16,7 @@ import {
   Palette,
   Pencil,
   RotateCcw,
+  Sparkles,
   Sun,
   Type,
 } from 'lucide-react'
@@ -51,13 +54,14 @@ import {
 } from '@/lib/queries'
 import {
   DEFAULT_CANVAS_SETTINGS,
+  DEFAULT_LIQUID_GLASS,
   useKoharuStore,
   type CanvasColor,
   type ReaderFit,
   type ReaderLayout,
   type SettingsTab,
 } from '@/lib/store'
-import { commands } from '@koharu/ipc/protocol'
+import { commands, type GlassStyle } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Switch } from '@koharu/ui/components/switch'
@@ -110,9 +114,9 @@ export function SettingsPage() {
       value={settingsTab}
       onValueChange={(next) => setSettingsTab(next as SettingsTab)}
       orientation='vertical'
-      className='settings-page min-h-0 flex-1 gap-0 bg-[var(--surface-sidebar)] text-foreground'
+      className='settings-page min-h-0 flex-1 gap-0 bg-transparent text-foreground'
     >
-      <nav className='flex w-64 shrink-0 flex-col px-3 py-4'>
+      <nav className='flex w-64 shrink-0 flex-col bg-[var(--surface-sidebar)] px-3 py-4'>
         <Button
           type='button'
           variant='ghost'
@@ -151,94 +155,96 @@ export function SettingsPage() {
           </Button>
         </div>
       </nav>
-      <main className='relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-2xl bg-[var(--surface-canvas)] shadow-[var(--shadow-content)]'>
-        <header className='flex h-14 shrink-0 items-center border-b border-border/80 px-8'>
-          <h1 className='text-[13px] font-semibold tracking-[-0.02em]'>{t('settings.title')}</h1>
-        </header>
-        <ScrollArea className='min-h-0 flex-1'>
-          <div className='mx-auto w-full max-w-4xl px-10 py-10'>
-            <TabsContent value='appearance'>
-              <AppearancePreferences />
-            </TabsContent>
-            <TabsContent value='canvas'>
-              <CanvasPreferences />
-            </TabsContent>
-            <TabsContent value='keyboard'>
-              <KeyboardPreferences />
-            </TabsContent>
-            <TabsContent value='hardware'>
-              <HardwarePreferences />
-            </TabsContent>
-            <TabsContent value='pipeline'>
-              {preferences ? (
-                <PipelinePreferences
-                  value={preferences.pipeline}
-                  defaults={defaultPreferences?.pipeline}
-                  onChange={(pipeline) => edit({ ...preferences, pipeline })}
-                />
-              ) : (
-                <LoadingPreferences />
-              )}
-            </TabsContent>
-            <TabsContent value='providers'>
-              {preferences ? (
-                <ProviderPreferences
-                  value={preferences.providers}
-                  onChange={(providers) => edit({ ...preferences, providers })}
-                />
-              ) : (
-                <LoadingPreferences />
-              )}
-            </TabsContent>
-            <TabsContent value='translation'>
-              {preferences ? (
-                <TranslationPreferences
-                  value={preferences.pipeline.translator ?? {}}
-                  agent={preferences.agent}
-                  defaults={defaultPreferences?.pipeline.translator ?? undefined}
-                  agentDefaults={defaultPreferences?.agent}
-                  models={models}
-                  modelsLoading={modelsQuery.isFetching}
-                  onRefreshModels={() => void modelsQuery.refetch()}
-                  onChange={(translator) =>
-                    edit({
-                      ...preferences,
-                      pipeline: { ...preferences.pipeline, translator },
-                    })
-                  }
-                  onAgentChange={(agent) => edit({ ...preferences, agent })}
-                  onResetAll={() =>
-                    edit({
-                      ...preferences,
-                      pipeline: {
-                        ...preferences.pipeline,
-                        translator: defaultPreferences?.pipeline.translator ?? {},
-                      },
-                      agent: defaultPreferences?.agent ?? {},
-                    })
-                  }
-                />
-              ) : (
-                <LoadingPreferences />
-              )}
-            </TabsContent>
-            <TabsContent value='gallery'>
-              <GalleryPreferences />
-            </TabsContent>
-            <TabsContent value='typesetting'>
-              {preferences ? (
-                <TypesettingPreferences
-                  value={preferences.renderer}
-                  defaults={defaultPreferences?.renderer}
-                  onChange={(renderer) => edit({ ...preferences, renderer })}
-                />
-              ) : (
-                <LoadingPreferences />
-              )}
-            </TabsContent>
-          </div>
-        </ScrollArea>
-      </main>
+      <div className='workspace-corner-mask relative z-10 flex min-w-0 flex-1 rounded-tl-2xl bg-transparent shadow-[var(--shadow-content)]'>
+        <main className='flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-2xl bg-[var(--surface-sheet)]'>
+          <header className='flex h-14 shrink-0 items-center border-b border-border/80 px-8'>
+            <h1 className='text-[13px] font-semibold tracking-[-0.02em]'>{t('settings.title')}</h1>
+          </header>
+          <ScrollArea className='min-h-0 flex-1'>
+            <div className='mx-auto w-full max-w-4xl px-10 py-10'>
+              <TabsContent value='appearance'>
+                <AppearancePreferences />
+              </TabsContent>
+              <TabsContent value='canvas'>
+                <CanvasPreferences />
+              </TabsContent>
+              <TabsContent value='keyboard'>
+                <KeyboardPreferences />
+              </TabsContent>
+              <TabsContent value='hardware'>
+                <HardwarePreferences />
+              </TabsContent>
+              <TabsContent value='pipeline'>
+                {preferences ? (
+                  <PipelinePreferences
+                    value={preferences.pipeline}
+                    defaults={defaultPreferences?.pipeline}
+                    onChange={(pipeline) => edit({ ...preferences, pipeline })}
+                  />
+                ) : (
+                  <LoadingPreferences />
+                )}
+              </TabsContent>
+              <TabsContent value='providers'>
+                {preferences ? (
+                  <ProviderPreferences
+                    value={preferences.providers}
+                    onChange={(providers) => edit({ ...preferences, providers })}
+                  />
+                ) : (
+                  <LoadingPreferences />
+                )}
+              </TabsContent>
+              <TabsContent value='translation'>
+                {preferences ? (
+                  <TranslationPreferences
+                    value={preferences.pipeline.translator ?? {}}
+                    agent={preferences.agent}
+                    defaults={defaultPreferences?.pipeline.translator ?? undefined}
+                    agentDefaults={defaultPreferences?.agent}
+                    models={models}
+                    modelsLoading={modelsQuery.isFetching}
+                    onRefreshModels={() => void modelsQuery.refetch()}
+                    onChange={(translator) =>
+                      edit({
+                        ...preferences,
+                        pipeline: { ...preferences.pipeline, translator },
+                      })
+                    }
+                    onAgentChange={(agent) => edit({ ...preferences, agent })}
+                    onResetAll={() =>
+                      edit({
+                        ...preferences,
+                        pipeline: {
+                          ...preferences.pipeline,
+                          translator: defaultPreferences?.pipeline.translator ?? {},
+                        },
+                        agent: defaultPreferences?.agent ?? {},
+                      })
+                    }
+                  />
+                ) : (
+                  <LoadingPreferences />
+                )}
+              </TabsContent>
+              <TabsContent value='gallery'>
+                <GalleryPreferences />
+              </TabsContent>
+              <TabsContent value='typesetting'>
+                {preferences ? (
+                  <TypesettingPreferences
+                    value={preferences.renderer}
+                    defaults={defaultPreferences?.renderer}
+                    onChange={(renderer) => edit({ ...preferences, renderer })}
+                  />
+                ) : (
+                  <LoadingPreferences />
+                )}
+              </TabsContent>
+            </div>
+          </ScrollArea>
+        </main>
+      </div>
     </Tabs>
   )
 }
@@ -246,13 +252,21 @@ export function SettingsPage() {
 function AppearancePreferences() {
   const { theme, setTheme } = useTheme()
   const { t, i18n } = useTranslation()
+  const liquidGlass = useKoharuStore((state) => state.liquidGlass)
+  const setLiquidGlass = useKoharuStore((state) => state.setLiquidGlass)
   const themes = [
     ['light', Sun],
     ['dark', Moon],
     ['oled', Contrast],
     ['system', Monitor],
   ] as const
+  const glassStyles = [
+    ['off', CircleOff],
+    ['regular', Sparkles],
+    ['clear', Droplets],
+  ] as const satisfies ReadonlyArray<readonly [GlassStyle, typeof Sparkles]>
   const themeModified = (theme ?? 'system') !== 'system'
+  const glassModified = liquidGlass !== DEFAULT_LIQUID_GLASS
   const languageModified = (i18n.resolvedLanguage ?? i18n.language) !== 'en-US'
 
   return (
@@ -261,9 +275,10 @@ function AppearancePreferences() {
       description={t('settings.appearance.description')}
       onReset={() => {
         setTheme('system')
+        setLiquidGlass(DEFAULT_LIQUID_GLASS)
         void i18n.changeLanguage('en-US')
       }}
-      resetDisabled={!themeModified && !languageModified}
+      resetDisabled={!themeModified && !glassModified && !languageModified}
     >
       <PreferenceSection title={t('settings.appearance.interface')}>
         <PreferenceRow
@@ -285,6 +300,31 @@ function AppearancePreferences() {
               >
                 <Icon className='size-3.5 shrink-0' />{' '}
                 <span className='truncate'>{t(`settings.appearance.themes.${value}`)}</span>
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.appearance.liquidGlass')}
+          description={t('settings.appearance.liquidGlassDescription')}
+          onReset={glassModified ? () => setLiquidGlass(DEFAULT_LIQUID_GLASS) : undefined}
+        >
+          <ToggleGroup
+            value={[liquidGlass]}
+            onValueChange={([next]) => next && setLiquidGlass(next as GlassStyle)}
+            aria-label={t('settings.appearance.liquidGlass')}
+            className='grid w-full grid-cols-3 gap-0 rounded-xl border border-input bg-background p-0.5'
+          >
+            {glassStyles.map(([value, Icon]) => (
+              <ToggleGroupItem
+                key={value}
+                value={value}
+                className='h-9 gap-1.5 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+              >
+                <Icon className='size-3.5 shrink-0' />{' '}
+                <span className='truncate'>
+                  {t(`settings.appearance.liquidGlassStyles.${value}`)}
+                </span>
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
@@ -334,6 +374,8 @@ function CanvasPreferences() {
   const setReaderLayout = useKoharuStore((state) => state.setReaderLayout)
   const readerFit = useKoharuStore((state) => state.readerFit)
   const setReaderFit = useKoharuStore((state) => state.setReaderFit)
+  const readerBorderless = useKoharuStore((state) => state.readerBorderless)
+  const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
   const resetCanvasSettings = useKoharuStore((state) => state.resetCanvasSettings)
   const colors = Object.fromEntries(
     canvasColors.map((color) => [color, t(`settings.canvas.colors.${color}`)]),
@@ -357,13 +399,15 @@ function CanvasPreferences() {
   const scrollPagesModified = editScrollPages !== DEFAULT_CANVAS_SETTINGS.editScrollPages
   const layoutModified = readerLayout !== DEFAULT_CANVAS_SETTINGS.readerLayout
   const fitModified = readerFit !== DEFAULT_CANVAS_SETTINGS.readerFit
+  const borderlessModified = readerBorderless !== DEFAULT_CANVAS_SETTINGS.readerBorderless
   const canvasModified =
     colorModified ||
     gridModified ||
     fitWidthModified ||
     scrollPagesModified ||
     layoutModified ||
-    fitModified
+    fitModified ||
+    borderlessModified
 
   return (
     <PreferencePage
@@ -506,6 +550,21 @@ function CanvasPreferences() {
             choices={readerFits}
             label={t('settings.canvas.readerFit')}
             onChange={setReaderFit}
+          />
+        </PreferenceRow>
+        <PreferenceRow
+          title={t('settings.canvas.readerBorderless')}
+          description={t('settings.canvas.readerBorderlessDescription')}
+          onReset={
+            borderlessModified
+              ? () => setReaderBorderless(DEFAULT_CANVAS_SETTINGS.readerBorderless)
+              : undefined
+          }
+        >
+          <Switch
+            aria-label={t('settings.canvas.readerBorderless')}
+            checked={readerBorderless}
+            onCheckedChange={setReaderBorderless}
           />
         </PreferenceRow>
       </PreferenceSection>

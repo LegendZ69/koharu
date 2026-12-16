@@ -32,6 +32,7 @@ function RootLayout({
   return (
     <html
       lang='en-US'
+      data-glass='regular'
       className={`${notoSans.variable} ${notoSansCJK.variable}`}
       suppressHydrationWarning
       style={{ backgroundColor: 'transparent' }}

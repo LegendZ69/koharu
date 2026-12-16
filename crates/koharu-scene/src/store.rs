@@ -402,6 +402,7 @@ impl Store {
             exported_at_ms,
             ..ProjectFileStats::default()
         };
+        let mut textless_processed = 0u32;
         let mut stmt = conn.prepare("SELECT page FROM pages")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -417,10 +418,14 @@ impl Store {
             }
             stats.total_texts = stats.total_texts.saturating_add(page_texts);
             stats.translated_texts = stats.translated_texts.saturating_add(page_translated);
-            if (page_texts > 0 && page_translated >= page_texts) || (has_layers && page_texts == 0)
-            {
+            if page_texts > 0 && page_translated >= page_texts {
                 stats.completed_pages = stats.completed_pages.saturating_add(1);
+            } else if has_layers && page_texts == 0 {
+                textless_processed = textless_processed.saturating_add(1);
             }
+        }
+        if stats.total_texts == 0 || stats.translated_texts >= stats.total_texts {
+            stats.completed_pages = stats.completed_pages.saturating_add(textless_processed);
         }
         Ok(stats)
     }
@@ -500,6 +505,7 @@ pub(crate) fn compute_project_stats(
         exported_at_ms,
         ..ProjectFileStats::default()
     };
+    let mut textless_processed = 0u32;
     for page in project.pages() {
         stats.pages = stats.pages.saturating_add(1);
         let mut page_texts = 0u32;
@@ -522,9 +528,14 @@ pub(crate) fn compute_project_stats(
         }
         stats.total_texts = stats.total_texts.saturating_add(page_texts);
         stats.translated_texts = stats.translated_texts.saturating_add(page_translated);
-        if (page_texts > 0 && page_translated >= page_texts) || (has_layers && page_texts == 0) {
+        if page_texts > 0 && page_translated >= page_texts {
             stats.completed_pages = stats.completed_pages.saturating_add(1);
+        } else if has_layers && page_texts == 0 {
+            textless_processed = textless_processed.saturating_add(1);
         }
+    }
+    if stats.total_texts == 0 || stats.translated_texts >= stats.total_texts {
+        stats.completed_pages = stats.completed_pages.saturating_add(textless_processed);
     }
     stats
 }

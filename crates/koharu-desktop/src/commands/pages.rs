@@ -152,10 +152,13 @@ pub async fn show(
     Ok(tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let _showing = showing;
         let ws = app.workspace(&label);
-        let alone = {
+        let (alone, project_path) = {
             let mut project = ws.project.lock();
             let project = project.as_mut().context("no project is open")?;
-            let pages = project.session.lock().project();
+            let session_guard = project.session.lock();
+            let pages = session_guard.project();
+            let path = session_guard.path().to_path_buf();
+            drop(session_guard);
             pages.page(page)?;
             if let Some(facing) = facing {
                 pages.page(facing.page)?;
@@ -166,8 +169,9 @@ pub async fn show(
             project.page = Some(page);
             project.page_order = pages.pages().map(|page| page.id).collect();
             project.facing = facing;
-            alone
+            (alone, path)
         };
+        app.library.save_last_page(&project_path, page);
         app.emit_to(&label, events::PAGE, Some(page));
         if alone {
             screen.show_alone();

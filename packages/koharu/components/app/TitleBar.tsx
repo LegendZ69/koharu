@@ -1,12 +1,19 @@
 'use client'
 
-import * as Sentry from '@sentry/nextjs'
 import { useIsMutating, useMutation } from '@tanstack/react-query'
-import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { BookOpen, FilePlus2, FolderOpen, LoaderCircle, LocateFixed, PenLine } from 'lucide-react'
+import {
+  BookMarked,
+  BookOpen,
+  FilePlus2,
+  FolderOpen,
+  FolderSearch,
+  LoaderCircle,
+  LocateFixed,
+  PenLine,
+} from 'lucide-react'
 import Image from 'next/image'
-import { useState, type ComponentProps } from 'react'
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { AboutDialog } from '@/components/app/AboutDialog'
@@ -32,7 +39,7 @@ import {
 } from '@/lib/queries'
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
 import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
-import { pipelineStages, untranslatedPageIds, useKoharuStore } from '@/lib/store'
+import { pipelineStages, retryPlanForJobs, untranslatedPageIds, useKoharuStore } from '@/lib/store'
 import {
   commands,
   type ImageFormat,
@@ -104,16 +111,20 @@ export function TitleBar() {
   const settingsOpen = useKoharuStore((state) => state.settingsOpen)
   const reading = useKoharuStore((state) => state.reading)
   const setReading = useKoharuStore((state) => state.setReading)
+  const setProjectReadingMode = useKoharuStore((state) => state.setProjectReadingMode)
+  const updateReading = (next: boolean) => {
+    if (project) setProjectReadingMode(project.name, next)
+    else setReading(next)
+  }
+  const readerBorderless = useKoharuStore((state) => state.readerBorderless)
+  const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
   const jobs = useKoharuStore((state) => state.jobs)
   const dismissJob = useKoharuStore((state) => state.dismissJob)
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
   const activeRuns = Object.values(jobs).filter((job) => job.state === 'running')
-  const pageIds = new Set(pages.map((p) => p.id))
-  const failedJobs = Object.values(jobs).filter(
-    (job) => job.state === 'failed' && job.failed.some((id) => pageIds.has(id)),
-  )
-  const failedPages = [...new Set(failedJobs.flatMap((job) => job.failed))].filter((id) =>
-    pageIds.has(id),
+  const retryPlan = useMemo(
+    () => retryPlanForJobs(Object.values(jobs), new Set((project?.pages ?? []).map((p) => p.id))),
+    [jobs, project?.pages],
   )
   const untranslatedPages = untranslatedPageIds(pages, pipelineStages)
   const selectedBlocks = (page?.layers ?? [])
@@ -128,6 +139,59 @@ export function TitleBar() {
   // adds there, and the View menu changes how the editor shows it, so, as their shortcuts, only
   // while it shows. The reader draws its pages on the same canvas, fit and as they are.
   const editing = !settingsOpen && !reading
+  const borderlessReading = Boolean(project && !settingsOpen && reading && readerBorderless)
+  const [topRevealed, setTopRevealed] = useState(false)
+  const [headerHovered, setHeaderHovered] = useState(false)
+  const [headerFocused, setHeaderFocused] = useState(false)
+  const [openMenus, setOpenMenus] = useState<Record<string, boolean>>({})
+  const menuOpenChange = (name: string) => (open: boolean) =>
+    setOpenMenus((current) => (current[name] === open ? current : { ...current, [name]: open }))
+  const hasOpenMenu = Object.values(openMenus).some(Boolean)
+
+  useEffect(() => {
+    if (!borderlessReading) {
+      setTopRevealed(false)
+      setHeaderHovered(false)
+      setHeaderFocused(false)
+      return
+    }
+    const handlePointerMove = (event: PointerEvent) => {
+      if (event.clientY <= 16) setTopRevealed(true)
+      else if (event.clientY > 48) setTopRevealed(false)
+    }
+    const handlePointerLeave = () => setTopRevealed(false)
+    window.addEventListener('pointermove', handlePointerMove)
+    document.documentElement.addEventListener('pointerleave', handlePointerLeave)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      document.documentElement.removeEventListener('pointerleave', handlePointerLeave)
+    }
+  }, [borderlessReading])
+
+  const titleBarVisible =
+    !borderlessReading ||
+    topRevealed ||
+    headerHovered ||
+    headerFocused ||
+    hasOpenMenu ||
+    aboutOpen ||
+    exportOpen
+  const controlsHiddenRef = useRef(false)
+  useEffect(() => {
+    const shouldHide = !titleBarVisible
+    if (shouldHide === controlsHiddenRef.current) return
+    controlsHiddenRef.current = shouldHide
+    send(commands.setWindowControlsVisible, !shouldHide)
+  }, [titleBarVisible])
+  useEffect(
+    () => () => {
+      if (controlsHiddenRef.current) {
+        controlsHiddenRef.current = false
+        send(commands.setWindowControlsVisible, true)
+      }
+    },
+    [],
+  )
   const { importPages, importing } = useImportPages()
   const paste = usePaste()
   const updateOverview = useUpdateOverview()
@@ -143,69 +207,32 @@ export function TitleBar() {
   }
   useShortcut('newWindow', () => send(commands.newWindow, null), { preventDefault: true })
 
-  /** Sentry's feedback form, in the interface's language; it leaves the page when it closes. */
-  const sendFeedback = async () => {
-    const feedback = Sentry.getFeedback()
-    if (!feedback) return
-    // The window, its native canvas included, goes with the feedback: the form's own
-    // screenshot asks for a screen capture, which CEF refuses. The capture waits for the Help
-    // menu to close and for CEF to paint the page without it, two frames after that.
-    for (let frame = 0, clear = 0; frame < 30 && clear < 4; frame++) {
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-      clear = document.querySelector('[role="menu"]') ? 0 : clear + 1
-    }
-    const image = new Uint8Array(await invoke<ArrayBuffer>('capture'))
-    const attach = Sentry.getClient()?.on('preprocessEvent', (event, hint) => {
-      if (event.type === 'feedback' && hint) {
-        hint.attachments = [
-          ...(hint.attachments ?? []),
-          { filename: 'screenshot.png', data: image },
-        ]
-      }
-    })
-    const form = await feedback.createForm({
-      formTitle: t('feedback.title'),
-      nameLabel: t('feedback.name'),
-      namePlaceholder: t('feedback.namePlaceholder'),
-      emailLabel: t('feedback.email'),
-      emailPlaceholder: t('feedback.emailPlaceholder'),
-      messageLabel: t('feedback.message'),
-      messagePlaceholder: t('feedback.messagePlaceholder'),
-      isRequiredLabel: t('feedback.required'),
-      submitButtonLabel: t('feedback.submit'),
-      cancelButtonLabel: t('feedback.cancel'),
-      successMessageText: t('feedback.sent'),
-      errorEmptyMessageText: t('feedback.emptyMessage'),
-      errorNoClientText: t('feedback.noClient'),
-      errorTimeoutText: t('feedback.timeout'),
-      errorForbiddenText: t('feedback.forbidden'),
-      errorGenericText: t('feedback.failed'),
-      onFormClose: () => {
-        release()
-        form.removeFromDom()
-      },
-      onFormSubmitted: () => release(),
-    })
-    // Keys typed in the form stay in it: the editor's shortcuts can't see into its shadow DOM
-    // and would take them for the page's, deleting the selection on Backspace.
-    const host = document.getElementById('sentry-feedback')
-    const keep = (event: Event) => event.stopPropagation()
-    host?.addEventListener('keydown', keep)
-    host?.addEventListener('keyup', keep)
-    const release = () => {
-      attach?.()
-      host?.removeEventListener('keydown', keep)
-      host?.removeEventListener('keyup', keep)
-    }
-    form.appendToDom()
-    form.open()
-  }
-
   return (
     <>
       <header
         data-tauri-drag-region='deep'
-        className='relative flex h-10 shrink-0 items-center bg-[var(--surface-titlebar)] text-[12px]'
+        data-borderless={borderlessReading ? 'true' : undefined}
+        data-visible={titleBarVisible ? 'true' : 'false'}
+        data-liquid-glass={borderlessReading && titleBarVisible ? 'surface' : undefined}
+        onPointerEnter={() => borderlessReading && setHeaderHovered(true)}
+        onPointerLeave={() => setHeaderHovered(false)}
+        onFocusCapture={() => borderlessReading && setHeaderFocused(true)}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setHeaderFocused(false)
+          }
+        }}
+        className={cn(
+          'flex h-10 shrink-0 items-center bg-[var(--surface-titlebar)] text-[12px]',
+          borderlessReading
+            ? cn(
+                'liquid-glass-surface absolute inset-x-0 top-0 z-40 border-b border-border/60 shadow-[var(--shadow-floating)] transition-[opacity,transform] duration-150',
+                titleBarVisible
+                  ? 'translate-y-0 opacity-100'
+                  : 'pointer-events-none -translate-y-full opacity-0',
+              )
+            : 'relative',
+        )}
       >
         {macOS ? (
           <div className='w-[84px] shrink-0' />
@@ -223,7 +250,7 @@ export function TitleBar() {
           </div>
         )}
         <Menubar className='relative z-10 h-full shrink-0 gap-0 border-0 bg-transparent p-0 shadow-none'>
-          <MenubarMenu>
+          <MenubarMenu onOpenChange={menuOpenChange('file')}>
             <MenubarTrigger>{t('menu.file')}</MenubarTrigger>
             <MenubarContent>
               <MenubarItem onClick={() => send(commands.newWindow, null)}>
@@ -308,6 +335,47 @@ export function TitleBar() {
                 <LocateFixed />
                 {t('start.locateInMangayomi')}
               </MenubarItem>
+              <MenubarItem
+                disabled={!project}
+                onClick={() =>
+                  project && send(commands.openInMangayomi, project.name, 'local_source', null)
+                }
+              >
+                <FolderSearch />
+                {t('start.showInLocalSource')}
+              </MenubarItem>
+              <MenubarSeparator />
+              <MenubarItem
+                disabled={!project}
+                onClick={() =>
+                  project &&
+                  send(
+                    commands.openInAnymex,
+                    project.name,
+                    'read',
+                    pageNumber > 0 ? pageNumber - 1 : null,
+                  )
+                }
+              >
+                <BookMarked />
+                {t('start.readInAnymex')}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project}
+                onClick={() => project && send(commands.openInAnymex, project.name, 'locate', null)}
+              >
+                <LocateFixed />
+                {t('start.locateInAnymex')}
+              </MenubarItem>
+              <MenubarItem
+                disabled={!project}
+                onClick={() =>
+                  project && send(commands.openInAnymex, project.name, 'local_source', null)
+                }
+              >
+                <FolderSearch />
+                {t('start.showInAnymexLocal')}
+              </MenubarItem>
               <MenubarSeparator />
               <MenubarItem disabled={!project} onClick={() => send(commands.close)}>
                 {t('menu.closeProject')}
@@ -317,7 +385,7 @@ export function TitleBar() {
             </MenubarContent>
           </MenubarMenu>
 
-          <MenubarMenu>
+          <MenubarMenu onOpenChange={menuOpenChange('edit')}>
             <MenubarTrigger>{t('menu.edit')}</MenubarTrigger>
             <MenubarContent>
               <MenubarItem
@@ -365,19 +433,19 @@ export function TitleBar() {
             </MenubarContent>
           </MenubarMenu>
 
-          <MenubarMenu>
+          <MenubarMenu onOpenChange={menuOpenChange('process')}>
             <MenubarTrigger>{t('menu.process')}</MenubarTrigger>
             <MenubarContent className='w-max'>
               <MenubarItem
                 disabled={!project || pages.length === 0}
-                onClick={() => send(commands.runPipeline, 'project', [...pipelineStages])}
+                onClick={() => send(commands.runPipeline, 'project', [...pipelineStages], true)}
               >
                 {t('menu.processProject')}
               </MenubarItem>
               <MenubarItem
                 disabled={!project || exportable.length === 0}
                 onClick={() =>
-                  send(commands.runPipeline, { pages: exportable }, [...pipelineStages])
+                  send(commands.runPipeline, { pages: exportable }, [...pipelineStages], true)
                 }
               >
                 {t('menu.processPages')}
@@ -385,7 +453,12 @@ export function TitleBar() {
               <MenubarItem
                 disabled={!project || untranslatedPages.length === 0}
                 onClick={() =>
-                  send(commands.runPipeline, { pages: untranslatedPages }, [...pipelineStages])
+                  send(
+                    commands.runPipeline,
+                    { pages: untranslatedPages },
+                    [...pipelineStages],
+                    true,
+                  )
                 }
               >
                 {t('menu.processUntranslated', { count: untranslatedPages.length })}
@@ -393,7 +466,12 @@ export function TitleBar() {
               <MenubarItem
                 disabled={!project || selectedBlocks.length === 0}
                 onClick={() =>
-                  send(commands.runPipeline, { blocks: selectedBlocks }, ['recognize', 'translate'])
+                  send(
+                    commands.runPipeline,
+                    { blocks: selectedBlocks },
+                    ['recognize', 'translate'],
+                    false,
+                  )
                 }
               >
                 {t('menu.processLayers')}
@@ -403,27 +481,25 @@ export function TitleBar() {
                 <MenubarItem
                   key={stage}
                   disabled={!project || pages.length === 0}
-                  onClick={() => send(commands.runPipeline, 'project', [stage])}
+                  onClick={() => send(commands.runPipeline, 'project', [stage], false)}
                 >
                   {t('menu.runPhase', { phase: t(`phase.${stage}`) })}
                 </MenubarItem>
               ))}
               <MenubarSeparator />
               <MenubarItem
-                disabled={failedPages.length === 0}
+                disabled={retryPlan.pages.length === 0}
                 onClick={() => {
-                  const stages = pipelineStages.filter((stage) =>
-                    failedJobs.some((job) => job.failedStages.includes(stage)),
-                  )
-                  for (const job of failedJobs) dismissJob(String(job.id))
+                  for (const id of retryPlan.jobIds) dismissJob(id)
                   send(
                     commands.runPipeline,
-                    { pages: failedPages },
-                    stages.length > 0 ? stages : [...pipelineStages],
+                    { pages: retryPlan.pages },
+                    retryPlan.stages.length > 0 ? retryPlan.stages : [...pipelineStages],
+                    retryPlan.skipCompleted,
                   )
                 }}
               >
-                {t('menu.retryFailed', { count: failedPages.length })}
+                {t('menu.retryFailed', { count: retryPlan.pages.length })}
               </MenubarItem>
               <MenubarItem
                 disabled={activeRuns.length === 0}
@@ -435,7 +511,7 @@ export function TitleBar() {
             </MenubarContent>
           </MenubarMenu>
 
-          <MenubarMenu>
+          <MenubarMenu onOpenChange={menuOpenChange('view')}>
             <MenubarTrigger>{t('menu.view')}</MenubarTrigger>
             {/* As wide as its longest item, so a long label and its shortcut keep one line. */}
             <MenubarContent className='w-max'>
@@ -531,10 +607,22 @@ export function TitleBar() {
               >
                 {t('menu.history')}
               </MenubarCheckboxItem>
+              <MenubarSeparator />
+              <MenubarCheckboxItem
+                disabled={!project || settingsOpen}
+                checked={borderlessReading}
+                onCheckedChange={(checked) => {
+                  setReaderBorderless(checked)
+                  if (checked && !reading) updateReading(true)
+                }}
+                closeOnClick
+              >
+                {t('menu.borderlessReading')}
+              </MenubarCheckboxItem>
             </MenubarContent>
           </MenubarMenu>
 
-          <MenubarMenu>
+          <MenubarMenu onOpenChange={menuOpenChange('help')}>
             <MenubarTrigger className='gap-1.5'>
               {t('menu.help')}
               {hasUpdateIndicator && (
@@ -561,9 +649,6 @@ export function TitleBar() {
                 }
               >
                 {t('menu.donate')}
-              </MenubarItem>
-              <MenubarItem onClick={() => void sendFeedback().catch(() => undefined)}>
-                {t('menu.feedback')}
               </MenubarItem>
               <MenubarSeparator />
               <MenubarItem disabled={updateCheck.isPending} onClick={() => updateCheck.mutate()}>
@@ -624,6 +709,25 @@ export function TitleBar() {
                     size='icon-sm'
                     variant='ghost'
                     className='size-7 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                    aria-label={t('start.showInLocalSource')}
+                    onClick={() =>
+                      send(commands.openInMangayomi, project.name, 'local_source', null)
+                    }
+                  />
+                }
+              >
+                <FolderSearch className='size-3.5' />
+              </TooltipTrigger>
+              <TooltipContent side='bottom'>{t('start.showInLocalSource')}</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    size='icon-sm'
+                    variant='ghost'
+                    className='size-7 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
                     aria-label={t('start.readInMangayomi')}
                     onClick={() =>
                       send(
@@ -640,9 +744,33 @@ export function TitleBar() {
               </TooltipTrigger>
               <TooltipContent side='bottom'>{t('start.readInMangayomi')}</TooltipContent>
             </Tooltip>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    size='icon-sm'
+                    variant='ghost'
+                    className='size-7 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground'
+                    aria-label={t('start.readInAnymex')}
+                    onClick={() =>
+                      send(
+                        commands.openInAnymex,
+                        project.name,
+                        'read',
+                        pageNumber > 0 ? pageNumber - 1 : null,
+                      )
+                    }
+                  />
+                }
+              >
+                <BookMarked className='size-3.5' />
+              </TooltipTrigger>
+              <TooltipContent side='bottom'>{t('start.readInAnymex')}</TooltipContent>
+            </Tooltip>
             <ToggleGroup
               value={[reading ? 'read' : 'edit']}
-              onValueChange={([next]) => next && setReading(next === 'read')}
+              onValueChange={([next]) => next && updateReading(next === 'read')}
               aria-label={t('reader.mode')}
               className='rounded-md border border-input bg-background p-0.5'
             >

@@ -8,13 +8,11 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use koharu_renderer::RendererConfig;
-use koharu_scene::{EXTENSION, Meta, ProjectFileStats, Session};
+use koharu_scene::{EXTENSION, Meta, PageId, ProjectFileStats, Session};
 use parking_lot::Mutex;
 use sanitize_filename::OptionsForCheck;
 use serde::Serialize;
 use specta::Type;
-
-use crate::legacy;
 
 /// Metadata for one project row on the start screen.
 #[derive(Clone, Debug, Serialize, Type)]
@@ -37,71 +35,17 @@ type CachedStats = (Option<SystemTime>, u64, ProjectFileStats);
 pub struct Library {
     root: PathBuf,
     stats_cache: Mutex<HashMap<PathBuf, CachedStats>>,
+    last_pages_lock: Mutex<()>,
 }
 
 impl Library {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs_err::create_dir_all(&root)?;
-        let library = Self {
+        Ok(Self {
             root,
             stats_cache: Mutex::new(HashMap::new()),
-        };
-        library.migrate_legacy();
-        Ok(library)
-    }
-
-    /// Converts any legacy `.khrproj` folders inside `self.root` into `.khr` files.
-    pub fn migrate_legacy(&self) -> usize {
-        let meta = preferred().unwrap_or_default();
-        legacy::migrate_directory(&self.root, &meta)
-    }
-
-    /// Converts an external legacy `.khrproj` folder into a managed `.khr` file
-    /// inside `self.root` (without altering the source folder) and opens it.
-    pub fn import_legacy_dir(&self, legacy_dir: &Path) -> Result<(String, Session)> {
-        let raw_stem = legacy_dir
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Untitled");
-        let base = legacy::sanitized_project_name(raw_stem);
-        let name = if !self.path(&base)?.exists() {
-            base
-        } else {
-            self.next_imported_name(&base)?
-        };
-        let dest = self.path(&name)?;
-        let meta = preferred()?;
-        legacy::convert_legacy_project(legacy_dir, &dest, meta.clone())?;
-        let session = Session::open(&dest, meta)
-            .with_context(|| format!("failed to open converted project {}", dest.display()))?;
-        Ok((name, session))
-    }
-
-    /// The projects' names, the last changed first; two changed at once in
-    /// name order, numbers by value.
-    #[cfg(test)]
-    pub fn list(&self) -> Result<Vec<String>> {
-        self.migrate_legacy();
-        let mut projects: Vec<(Option<SystemTime>, String)> = fs_err::read_dir(&self.root)?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = path
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
-                    .then(|| Some(path.file_stem()?.to_str()?.to_owned()))
-                    .flatten()?;
-                let changed = entry.metadata().and_then(|metadata| metadata.modified());
-                Some((changed.ok(), name))
-            })
-            .collect();
-        projects.sort_by(|(a_changed, a), (b_changed, b)| {
-            b_changed
-                .cmp(a_changed)
-                .then_with(|| alphanumeric_sort::compare_str(a, b))
-        });
-        Ok(projects.into_iter().map(|(_, name)| name).collect())
+            last_pages_lock: Mutex::new(()),
+        })
     }
 
     /// Lists managed projects with modification time, translation progress,
@@ -112,7 +56,6 @@ impl Library {
         &self,
         open_stats: impl Fn(&str) -> Option<ProjectFileStats>,
     ) -> Result<Vec<ProjectSummary>> {
-        self.migrate_legacy();
         let mut seen = HashSet::new();
         let mut entries: Vec<(Option<SystemTime>, ProjectSummary)> = Vec::new();
         for entry in fs_err::read_dir(&self.root)? {
@@ -194,7 +137,7 @@ impl Library {
     /// Creates a new project derived from `raw_base`, appending a numeric
     /// suffix when needed so importing into a new project never collides.
     pub fn create_unique(&self, raw_base: &str) -> Result<(String, Session)> {
-        let base = legacy::sanitized_project_name(raw_base);
+        let base = sanitized_project_name(raw_base);
         let name = if !self.path(&base)?.exists() {
             base
         } else {
@@ -225,10 +168,33 @@ impl Library {
         self.load(&self.path(name)?)
     }
 
-    /// The project file at `path`, in this folder or not.
+    /// The project file at `path`, in this folder or not. Touches its modified
+    /// time after opening succeeds so recently opened projects surface first.
     pub fn load(&self, path: &Path) -> Result<Session> {
-        Session::open(path, preferred()?)
-            .with_context(|| format!("failed to open {}", path.display()))
+        let session = Session::open(path, preferred()?)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        Self::touch_path(path);
+        Ok(session)
+    }
+
+    /// Updates a managed project's last-modified timestamp (e.g. when opened or focused).
+    pub fn touch(&self, name: &str) {
+        if let Ok(path) = self.path(name) {
+            Self::touch_path(&path);
+        }
+    }
+
+    /// Updates `path`'s filesystem modification time to now so recent-activity
+    /// sorting reflects opens as well as edits.
+    pub fn touch_path(path: &Path) {
+        let now = SystemTime::now();
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .or_else(|_| std::fs::File::open(path));
+        if let Ok(file) = opened {
+            let _ = file.set_modified(now);
+        }
     }
 
     pub fn exists(&self, name: &str) -> Result<bool> {
@@ -245,7 +211,15 @@ impl Library {
 
     pub fn delete(&self, name: &str) -> Result<()> {
         let path = self.path(name)?;
-        Session::remove(&path).with_context(|| format!("failed to delete {}", path.display()))
+        Session::remove(&path).with_context(|| format!("failed to delete {}", path.display()))?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        self.remove_last_page(&path);
+        Ok(())
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -261,7 +235,9 @@ impl Library {
             bail!("a project named {to:?} already exists");
         }
         Session::rename(&src, &dst)
-            .with_context(|| format!("failed to rename {} to {}", src.display(), dst.display()))
+            .with_context(|| format!("failed to rename {} to {}", src.display(), dst.display()))?;
+        self.rename_last_page(&src, &dst);
+        Ok(())
     }
 
     pub fn duplicate(&self, name: &str, new_name: Option<&str>) -> Result<String> {
@@ -301,18 +277,87 @@ impl Library {
         bail!("couldn't pick a free copy name for {name:?}")
     }
 
-    fn next_imported_name(&self, name: &str) -> Result<String> {
-        for n in 1u32..=9999 {
-            let candidate = if n == 1 {
-                format!("{name} (imported)")
-            } else {
-                format!("{name} (imported {n})")
-            };
-            if !self.path(&candidate)?.exists() {
-                return Ok(candidate);
+    /// Path to `<app_support>/last-pages.json` shared with Better Mangayomi.
+    pub fn last_pages_path(&self) -> PathBuf {
+        self.root
+            .parent()
+            .unwrap_or(&self.root)
+            .join("last-pages.json")
+    }
+
+    /// Reads the last viewed page ID for `project_path` from `last-pages.json`.
+    pub fn last_page(&self, project_path: &Path) -> Option<PageId> {
+        let _guard = self.last_pages_lock.lock();
+        let map = read_last_pages(&self.last_pages_path());
+        let key = project_path.to_string_lossy();
+        if let Some(id) = map.get(key.as_ref()).and_then(|s| s.parse::<PageId>().ok()) {
+            return Some(id);
+        }
+        let target_stem = project_path.file_stem().and_then(|s| s.to_str())?;
+        map.iter().find_map(|(k, v)| {
+            let stem = Path::new(k).file_stem().and_then(|s| s.to_str())?;
+            (stem == target_stem)
+                .then(|| v.parse::<PageId>().ok())
+                .flatten()
+        })
+    }
+
+    /// Persists `page` as the last viewed page for `project_path` in `last-pages.json`.
+    pub fn save_last_page(&self, project_path: &Path, page: PageId) {
+        let _guard = self.last_pages_lock.lock();
+        let tracker = self.last_pages_path();
+        let mut map = read_last_pages(&tracker);
+        let key = project_path.to_string_lossy().into_owned();
+        let value = page.to_string();
+        if map.get(&key).is_some_and(|existing| existing == &value) {
+            return;
+        }
+        map.insert(key, value);
+        if let Err(error) = write_last_pages(&tracker, &map) {
+            tracing::warn!("failed to save last-pages.json: {error:#}");
+        }
+    }
+
+    /// Removes `project_path` from `last-pages.json`.
+    pub fn remove_last_page(&self, project_path: &Path) {
+        let _guard = self.last_pages_lock.lock();
+        let tracker = self.last_pages_path();
+        let mut map = read_last_pages(&tracker);
+        let key = project_path.to_string_lossy();
+        let target_stem = project_path.file_stem().and_then(|s| s.to_str());
+        let before = map.len();
+        map.retain(|k, _| {
+            if k == key.as_ref() {
+                return false;
+            }
+            if let Some(stem) = target_stem
+                && Path::new(k).file_stem().and_then(|s| s.to_str()) == Some(stem)
+                && k.ends_with(&format!(".{EXTENSION}"))
+            {
+                return false;
+            }
+            true
+        });
+        if map.len() != before
+            && let Err(error) = write_last_pages(&tracker, &map)
+        {
+            tracing::warn!("failed to prune last-pages.json: {error:#}");
+        }
+    }
+
+    /// Moves a project's last-page entry when renamed on disk.
+    pub fn rename_last_page(&self, from: &Path, to: &Path) {
+        let _guard = self.last_pages_lock.lock();
+        let tracker = self.last_pages_path();
+        let mut map = read_last_pages(&tracker);
+        let from_key = from.to_string_lossy().into_owned();
+        let to_key = to.to_string_lossy().into_owned();
+        if let Some(val) = map.remove(&from_key) {
+            map.insert(to_key, val);
+            if let Err(error) = write_last_pages(&tracker, &map) {
+                tracing::warn!("failed to update last-pages.json on rename: {error:#}");
             }
         }
-        bail!("couldn't pick a free import name for {name:?}")
     }
 
     /// A project's file, for a name that is a file name on every platform.
@@ -330,6 +375,51 @@ impl Library {
     }
 }
 
+fn sanitized_project_name(raw_stem: &str) -> String {
+    let trimmed = raw_stem.trim();
+    let check = OptionsForCheck {
+        windows: true,
+        truncate: true,
+    };
+    if !trimmed.is_empty() && sanitize_filename::is_sanitized_with_options(trimmed, check) {
+        return trimmed.to_owned();
+    }
+    let sanitized = sanitize_filename::sanitize_with_options(
+        trimmed,
+        sanitize_filename::Options {
+            windows: true,
+            truncate: true,
+            replacement: "_",
+        },
+    );
+    let sanitized = sanitized.trim().to_owned();
+    if sanitized.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn read_last_pages(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(raw) = fs_err::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_last_pages(
+    path: &Path,
+    map: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs_err::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs_err::write(&tmp, serde_json::to_vec(map)?)?;
+    fs_err::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// What a new project holds, and a file from before projects held their own
 /// styles takes: Preferences' styles, as a new InDesign document takes the
 /// styles made with none open.
@@ -340,4 +430,61 @@ fn preferred() -> Result<Meta> {
         meta.styles.insert(kernel, faces.into_iter().collect());
     }
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn opening_older_project_updates_modified_ms_and_sorts_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::new(dir.path().to_path_buf())?;
+        drop(library.create("older")?);
+        drop(library.create("newer")?);
+
+        let older_path = library.file_path("older")?;
+        let past = SystemTime::now() - Duration::from_secs(120);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&older_path)?
+            .set_modified(past)?;
+
+        let before = library.list_summaries(|_| None)?;
+        assert_eq!(before[0].name, "newer");
+        assert_eq!(before[1].name, "older");
+        let older_before_ms = before[1].modified_ms;
+
+        // Opening the older project without editing it updates mtime and brings it to the top.
+        let session = library.open("older")?;
+        drop(session);
+
+        let after = library.list_summaries(|_| None)?;
+        assert_eq!(after[0].name, "older");
+        assert!(after[0].modified_ms > older_before_ms);
+        Ok(())
+    }
+
+    #[test]
+    fn persists_renames_and_clears_last_viewed_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let library = Library::new(dir.path().join("projects"))?;
+        drop(library.create("sample")?);
+        let path = library.file_path("sample")?;
+        let page = PageId(koharu_scene::Uuid::from_u128(42));
+
+        assert_eq!(library.last_page(&path), None);
+        library.save_last_page(&path, page);
+        assert_eq!(library.last_page(&path), Some(page));
+
+        library.rename("sample", "renamed")?;
+        let renamed_path = library.file_path("renamed")?;
+        assert_eq!(library.last_page(&renamed_path), Some(page));
+
+        library.delete("renamed")?;
+        assert_eq!(library.last_page(&renamed_path), None);
+        Ok(())
+    }
 }

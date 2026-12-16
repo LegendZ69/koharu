@@ -9,6 +9,7 @@ import {
   Eye,
   File,
   GalleryVertical,
+  Maximize,
   Maximize2,
   MoveHorizontal,
 } from 'lucide-react'
@@ -96,6 +97,8 @@ export function Reader() {
   const setReaderLayout = useKoharuStore((state) => state.setReaderLayout)
   const readerFit = useKoharuStore((state) => state.readerFit)
   const setReaderFit = useKoharuStore((state) => state.setReaderFit)
+  const readerBorderless = useKoharuStore((state) => state.readerBorderless)
+  const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
   const [original, setOriginal] = useState(false)
   const [shifted, setShifted] = useState(false)
 
@@ -118,6 +121,11 @@ export function Reader() {
   }, [])
 
   useShortcut('original', () => setOriginal((current) => !current), { preventDefault: true })
+  useHotkeys('escape', () => setReaderBorderless(false), {
+    enabled: readerBorderless,
+    preventDefault: true,
+    ignoreEventWhen: () => document.querySelector('[role="menu"], [role="dialog"]') !== null,
+  })
 
   const canSpread = wide && reading?.direction !== 'vertical'
   const effectiveLayout: ReaderLayout =
@@ -164,10 +172,12 @@ export function Reader() {
           direction={direction}
           canSpread={canSpread}
           readerLayout={readerLayout}
+          readerBorderless={readerBorderless}
           barVisible={barVisible}
           onBarHoverChange={setBarHovered}
           onLayoutChange={setReaderLayout}
           onFitChange={setReaderFit}
+          onBorderlessToggle={() => setReaderBorderless(!readerBorderless)}
           onOriginalToggle={() => setOriginal((current) => !current)}
           onFlip={flip}
           showDirection={false}
@@ -184,11 +194,13 @@ export function Reader() {
           firstAlone={firstAlone}
           readerLayout={readerLayout}
           readerFit={readerFit}
+          readerBorderless={readerBorderless}
           original={original}
           barVisible={barVisible}
           onBarHoverChange={setBarHovered}
           onLayoutChange={setReaderLayout}
           onFitChange={setReaderFit}
+          onBorderlessToggle={() => setReaderBorderless(!readerBorderless)}
           onShiftToggle={() => setShifted((current) => !current)}
           onOriginalToggle={() => setOriginal((current) => !current)}
           onFlip={flip}
@@ -209,11 +221,13 @@ interface BarSharedProps {
   canSpread: boolean
   readerLayout: ReaderLayout
   readerFit: ReaderFit
+  readerBorderless: boolean
   original: boolean
   barVisible: boolean
   onBarHoverChange: (hovered: boolean) => void
   onLayoutChange: (layout: ReaderLayout) => void
   onFitChange: (fit: ReaderFit) => void
+  onBorderlessToggle: () => void
   onOriginalToggle: () => void
   onFlip: () => void
   showDirection: boolean
@@ -230,10 +244,12 @@ function ContinuousReader({
   direction,
   canSpread,
   readerLayout,
+  readerBorderless,
   barVisible,
   onBarHoverChange,
   onLayoutChange,
   onFitChange,
+  onBorderlessToggle,
   onOriginalToggle,
   onFlip,
   showDirection,
@@ -303,7 +319,7 @@ function ContinuousReader({
     [pages, viewport.width, viewport.height, readerFit],
   )
 
-  const gap = readerFit === 'window' ? 12 : 0
+  const gap = readerFit === 'window' && !readerBorderless ? 12 : 0
   const virtualizer = useVirtualizer({
     count: pages.length,
     getScrollElement: () => scrollRef.current,
@@ -490,11 +506,13 @@ function ContinuousReader({
         firstAlone={false}
         readerLayout={readerLayout}
         readerFit={readerFit}
+        readerBorderless={readerBorderless}
         original={original}
         barVisible={barVisible}
         onBarHoverChange={onBarHoverChange}
         onLayoutChange={onLayoutChange}
         onFitChange={onFitChange}
+        onBorderlessToggle={onBorderlessToggle}
         onOriginalToggle={onOriginalToggle}
         onFlip={onFlip}
         showDirection={showDirection}
@@ -583,11 +601,13 @@ function PagedReader({
   firstAlone,
   readerLayout,
   readerFit,
+  readerBorderless,
   original,
   barVisible,
   onBarHoverChange,
   onLayoutChange,
   onFitChange,
+  onBorderlessToggle,
   onShiftToggle,
   onOriginalToggle,
   onFlip,
@@ -733,11 +753,13 @@ function PagedReader({
         firstAlone={firstAlone}
         readerLayout={readerLayout}
         readerFit={readerFit}
+        readerBorderless={readerBorderless}
         original={original}
         barVisible={barVisible}
         onBarHoverChange={onBarHoverChange}
         onLayoutChange={onLayoutChange}
         onFitChange={onFitChange}
+        onBorderlessToggle={onBorderlessToggle}
         onShiftToggle={onShiftToggle}
         onOriginalToggle={onOriginalToggle}
         onFlip={onFlip}
@@ -758,11 +780,13 @@ function ReaderBar({
   firstAlone,
   readerLayout,
   readerFit,
+  readerBorderless,
   original,
   barVisible,
   onBarHoverChange,
   onLayoutChange,
   onFitChange,
+  onBorderlessToggle,
   onShiftToggle,
   onOriginalToggle,
   onFlip,
@@ -793,10 +817,11 @@ function ReaderBar({
     >
       <div
         data-testid='reader-bar'
+        data-liquid-glass={barVisible ? 'surface' : undefined}
         onPointerEnter={() => onBarHoverChange(true)}
         onPointerLeave={() => onBarHoverChange(false)}
         className={cn(
-          'flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
+          'liquid-glass-surface flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
           barVisible && 'pointer-events-auto',
         )}
       >
@@ -867,6 +892,17 @@ function ReaderBar({
             <Maximize2 className='size-3.5' />
           )}
           {readerFit === 'width' ? t('menu.fitWidth') : t('menu.fit')}
+        </Button>
+        <Button
+          type='button'
+          size='sm'
+          variant='ghost'
+          className={buttonClass}
+          aria-pressed={readerBorderless}
+          onClick={onBorderlessToggle}
+        >
+          <Maximize className='size-3.5' />
+          {t('reader.borderless')}
         </Button>
         {spreading && onShiftToggle && (
           <Button

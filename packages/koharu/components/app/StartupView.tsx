@@ -11,7 +11,7 @@ export function StartupView() {
   const macOS = useMacOS()
 
   return (
-    <div className='relative flex h-screen w-screen flex-col overflow-hidden bg-[var(--surface-titlebar)] text-foreground'>
+    <div className='relative flex h-screen w-screen flex-col overflow-hidden bg-transparent text-foreground'>
       <header
         data-tauri-drag-region='deep'
         className='grid h-10 shrink-0 grid-cols-[132px_1fr_132px] items-center border-b border-border/80 bg-[var(--surface-titlebar)] shadow-[var(--shadow-titlebar)]'
@@ -37,7 +37,7 @@ export function StartupView() {
         {!macOS && <WindowControls />}
       </header>
 
-      <main className='relative grid min-h-0 flex-1 place-items-center overflow-hidden bg-[var(--surface-canvas)]'>
+      <main className='relative grid min-h-0 flex-1 place-items-center overflow-hidden bg-[var(--surface-sheet)]'>
         <section
           className='w-full max-w-[620px] px-10 text-center'
           role='status'

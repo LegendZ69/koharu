@@ -17,6 +17,9 @@ pub struct Request {
     /// For this run only; the pipeline's own otherwise.
     #[serde(default)]
     pub config: Option<PipelineConfig>,
+    /// Skip stages already completed on each page instead of re-running them.
+    #[serde(default)]
+    pub skip_completed: bool,
 }
 
 /// What a run works on. It runs every stage it's given on everything it

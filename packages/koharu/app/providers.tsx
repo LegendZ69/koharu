@@ -4,6 +4,7 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { useEffect, useRef, type ReactNode } from 'react'
 import { I18nextProvider } from 'react-i18next'
 
+import { LiquidGlassBridge } from '@/components/app/LiquidGlassBridge'
 import { StartupView } from '@/components/app/StartupView'
 import { Updater } from '@/components/app/Updater'
 import ClientOnly from '@/components/ClientOnly'
@@ -44,6 +45,7 @@ export function Providers({ children }: { children: ReactNode }) {
       <I18nextProvider i18n={i18n}>
         <TooltipProvider delay={0}>
           <ClientOnly>
+            <LiquidGlassBridge />
             <StartupBoundary>{children}</StartupBoundary>
             <Toaster />
           </ClientOnly>

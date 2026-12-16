@@ -36,7 +36,9 @@
       "batchState": {
         "done": "Done",
         "running": "Running",
-        "split": "Split"
+        "split": "Split",
+        "failed": "Failed",
+        "stopped": "Stopped"
       },
       "batches": "Batches",
       "cached": "{{count}} cached",
@@ -49,8 +51,11 @@
       "queueWait": "Queued {{time}}",
       "stages": "Stages",
       "tokensShort": "{{in}} in / {{out}} out",
-      "vram": "Peak VRAM"
-    }
+      "vram": "Peak VRAM",
+      "skipped": "{{count}} skipped",
+      "skippedShort": "skipped"
+    },
+    "alreadyCompleted": "Already completed"
   },
   "agent": {
     "cancel": "Cancel",
@@ -396,7 +401,8 @@
     "processLayers": "Process Selected Text Blocks",
     "runPhase": "Run {{phase}}",
     "retryFailed": "Retry Failed Pages ({{count}})",
-    "stopAllRuns": "Stop All Runs"
+    "stopAllRuns": "Stop All Runs",
+    "borderlessReading": "Borderless Reading"
   },
   "model": {
     "baseUrl": "Base URL",
@@ -523,7 +529,8 @@
     "jumpToPage": "Jump to page",
     "singlePage": "Single page",
     "spread": "Two-page spread",
-    "continuous": "Continuous scroll"
+    "continuous": "Continuous scroll",
+    "borderless": "Borderless"
   },
   "reasoning": {
     "high": "High",
@@ -539,6 +546,13 @@
       "description": "Match your workspace to the room without changing how artwork is rendered.",
       "interface": "Interface",
       "language": "Language",
+      "liquidGlass": "Liquid Glass",
+      "liquidGlassDescription": "Translucent glass chrome with native macOS refraction and live canvas blur.",
+      "liquidGlassStyles": {
+        "off": "Off",
+        "regular": "Regular",
+        "clear": "Clear"
+      },
       "theme": "Theme",
       "themeDescription": "System follows the operating-system setting.",
       "themes": {
@@ -580,7 +594,9 @@
       "reader": "Reader",
       "readerDescription": "Default layout and scaling in Read mode.",
       "readerLayout": "Layout",
-      "readerFit": "Fit"
+      "readerFit": "Fit",
+      "readerBorderless": "Borderless reading",
+      "readerBorderlessDescription": "Hide the title bar in Read mode and show it when moving the pointer to the top edge."
     },
     "gallery": {
       "accounts": "Accounts",
@@ -787,7 +803,7 @@
         "single": "Translate one page per request.",
         "auto": "Choose batch size automatically from model context.",
         "halving": "Start with larger batches and split if a request fails.",
-        "all": "Send all selected pages in a single request.",
+        "all": "Send all selected pages in one request, halving on failure.",
         "custom": "Send a fixed number of pages per request."
       },
       "prompts": "Prompts",
@@ -871,7 +887,11 @@
       "notExported": "Not exported"
     },
     "locateInMangayomi": "Locate in Mangayomi",
-    "readInMangayomi": "Read in Mangayomi"
+    "readInMangayomi": "Read in Mangayomi",
+    "showInLocalSource": "Show in Local Source",
+    "locateInAnymex": "Locate in AnymeX",
+    "readInAnymex": "Read in AnymeX",
+    "showInAnymexLocal": "Show in AnymeX Local Library"
   },
   "startup": {
     "description": "Loading local AI runtimes and preparing the workspace. First launch can take a moment.",

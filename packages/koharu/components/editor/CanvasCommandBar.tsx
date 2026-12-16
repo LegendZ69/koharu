@@ -34,7 +34,7 @@ export function CanvasCommandBar() {
       if (orderedSelected.length === 0) return
       target = { pages: orderedSelected }
     }
-    send(commands.runPipeline, target, ordered)
+    send(commands.runPipeline, target, ordered, true)
   }
 
   return (

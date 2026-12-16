@@ -12,7 +12,10 @@ use kurbo::Rect;
 use tokio::sync::oneshot;
 use winit::window::Window;
 
-use super::paint::{Paint, Painted};
+use super::{
+    glass::{GlassRegion, GlassStyle},
+    paint::{Paint, Painted},
+};
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -48,21 +51,169 @@ fn fragment(vertex: Vertex) -> @location(0) vec4<f32> {
 }
 ";
 
+/// Draws a frosted, refracting Liquid Glass backdrop over the canvas texture
+/// inside a rounded rectangle, before CEF paints its floating UI on top.
+const GLASS_SHADER: &str = r"
+struct GlassUniforms {
+    // Clipped draw quad in physical window pixels: (x0, y0, x1, y1)
+    quad: vec4<f32>,
+    // Full rounded-rect region in physical window pixels: (x0, y0, x1, y1)
+    region: vec4<f32>,
+    // Canvas viewport in physical window pixels: (x0, y0, x1, y1)
+    canvas: vec4<f32>,
+    // (window_width, window_height, corner_radius_px, scale_factor)
+    metrics: vec4<f32>,
+    // (blur_radius_px, refract_px, saturation, is_dark)
+    params: vec4<f32>,
+    // (rim_intensity, chromatic_px, is_clear, _pad)
+    optics: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: GlassUniforms;
+@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+
+struct GlassVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) pixel: vec2<f32>,
+}
+
+@vertex
+fn vertex(@builtin(vertex_index) index: u32) -> GlassVertex {
+    let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    let px = mix(u.quad.x, u.quad.z, uv.x);
+    let py = mix(u.quad.y, u.quad.w, uv.y);
+    let ndc = vec2<f32>(
+        px / u.metrics.x * 2.0 - 1.0,
+        1.0 - py / u.metrics.y * 2.0,
+    );
+    return GlassVertex(vec4<f32>(ndc, 0.0, 1.0), vec2<f32>(px, py));
+}
+
+fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(p) - (half_size - vec2<f32>(radius));
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+@fragment
+fn fragment(v: GlassVertex) -> @location(0) vec4<f32> {
+    let center = 0.5 * (u.region.xy + u.region.zw);
+    let half_size = 0.5 * (u.region.zw - u.region.xy);
+    let radius = min(u.metrics.z, min(half_size.x, half_size.y));
+    let rel = v.pixel - center;
+    let d = sd_rounded_box(rel, half_size, radius);
+    let mask = smoothstep(0.5, -0.5, d);
+    if mask <= 0.001 {
+        discard;
+    }
+
+    let scale = max(u.metrics.w, 1.0);
+    let gx = sd_rounded_box(rel + vec2<f32>(1.0, 0.0), half_size, radius)
+           - sd_rounded_box(rel - vec2<f32>(1.0, 0.0), half_size, radius);
+    let gy = sd_rounded_box(rel + vec2<f32>(0.0, 1.0), half_size, radius)
+           - sd_rounded_box(rel - vec2<f32>(0.0, 1.0), half_size, radius);
+    let n = normalize(vec2<f32>(gx, gy) + vec2<f32>(1e-5, 0.0));
+
+    let bevel_width = clamp(min(half_size.x, half_size.y) * 0.48, 8.0 * scale, 20.0 * scale);
+    let edge_t = clamp(1.0 + d / bevel_width, 0.0, 1.0);
+    let lens = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let curve = lens * lens;
+
+    let canvas_size = max(u.canvas.zw - u.canvas.xy, vec2<f32>(1.0));
+    let px_to_uv = 1.0 / canvas_size;
+    let base_uv = (v.pixel - u.canvas.xy) * px_to_uv;
+    let refracted_uv = base_uv - n * (u.params.y * curve) * px_to_uv;
+
+    // 25-tap Vogel disk Gaussian blur over the refracted canvas pixels.
+    let blur_radius = u.params.x;
+    var acc = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    let golden_angle = 2.39996323;
+    for (var i: i32 = 0; i < 25; i = i + 1) {
+        let fi = f32(i) + 0.5;
+        let r_norm = sqrt(fi / 25.0);
+        let theta = fi * golden_angle;
+        let offset = vec2<f32>(cos(theta), sin(theta)) * (r_norm * blur_radius) * px_to_uv;
+        let sample_uv = clamp(refracted_uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
+        let w = exp(-2.2 * r_norm * r_norm);
+        acc += textureSampleLevel(source, linear_sampler, sample_uv, 0.0).rgb * w;
+        weight_sum += w;
+    }
+    var rgb = acc / max(weight_sum, 1e-4);
+
+    // Subtle crystal chromatic dispersion right along the curved lens rim.
+    if curve > 0.02 && u.optics.y > 0.0 {
+        let disp = n * (u.optics.y * curve) * px_to_uv;
+        let uv_r = clamp(refracted_uv + disp, vec2<f32>(0.001), vec2<f32>(0.999));
+        let uv_b = clamp(refracted_uv - disp, vec2<f32>(0.001), vec2<f32>(0.999));
+        let r_sample = textureSampleLevel(source, linear_sampler, uv_r, 0.0).r;
+        let b_sample = textureSampleLevel(source, linear_sampler, uv_b, 0.0).b;
+        let disp_mix = curve * 0.38;
+        rgb.r = mix(rgb.r, r_sample, disp_mix);
+        rgb.b = mix(rgb.b, b_sample, disp_mix);
+    }
+
+    // Vibrancy lift so artwork colors glow through the glass without turning muddy.
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(vec3<f32>(luma), rgb, u.params.z), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Directional Fresnel specular highlight along the curved rim.
+    let rim = smoothstep(2.5 * scale, 0.0, -d);
+    let top_light = max(0.0, dot(n, normalize(vec2<f32>(-0.45, -0.89))));
+    let bot_light = max(0.0, dot(n, normalize(vec2<f32>(0.45, 0.89))));
+    let specular = rim * (0.24 + 0.76 * pow(top_light, 1.6) + 0.30 * pow(bot_light, 2.0)) * u.optics.x;
+    rgb = clamp(rgb + vec3<f32>(specular), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    return vec4<f32>(rgb, mask);
+}
+";
+
+const MAX_GLASS_REGIONS: usize = 24;
+const GLASS_UNIFORM_STRIDE: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GlassUniforms {
+    quad: [f32; 4],
+    region: [f32; 4],
+    canvas: [f32; 4],
+    metrics: [f32; 4],
+    params: [f32; 4],
+    optics: [f32; 4],
+}
+
 pub struct Compositor {
     surface: wgpu::Surface<'static>,
     /// On X11, the window the surface is on, inside the window's own.
     #[cfg(target_os = "linux")]
     child: Option<Arc<x11::Child>>,
     config: wgpu::SurfaceConfiguration,
+    /// Preferred alpha mode when Liquid Glass makes window chrome translucent.
+    transparent_alpha: Option<wgpu::CompositeAlphaMode>,
+    /// Preferred alpha mode when Liquid Glass is disabled.
+    opaque_alpha: wgpu::CompositeAlphaMode,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The canvas, which covers its viewport.
     opaque: wgpu::RenderPipeline,
     /// CEF's premultiplied paints.
     blended: wgpu::RenderPipeline,
+    /// Liquid Glass pass refracting and blurring `canvas` under floating UI.
+    glass_pipeline: wgpu::RenderPipeline,
+    glass_layout: wgpu::BindGroupLayout,
+    glass_sampler: wgpu::Sampler,
+    glass_uniforms: wgpu::Buffer,
+    glass_source: Option<GlassSource>,
+    glass_count: usize,
+    glass_style: GlassStyle,
     canvas: Layer,
     view: Layer,
     popup: Layer,
+}
+
+struct GlassSource {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
 }
 
 /// One textured rectangle of the frame.
@@ -100,6 +251,20 @@ impl Compositor {
             .copied()
             .find(|format| !format.is_srgb())
             .context("the window's surface has no format without sRGB encoding")?;
+        let opaque_alpha = if capabilities
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::Opaque)
+        {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            wgpu::CompositeAlphaMode::Auto
+        };
+        let transparent_alpha = [
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            wgpu::CompositeAlphaMode::PostMultiplied,
+        ]
+        .into_iter()
+        .find(|mode| capabilities.alpha_modes.contains(mode));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -108,7 +273,7 @@ impl Compositor {
             height: 0,
             desired_maximum_frame_latency: 2,
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            alpha_mode: opaque_alpha,
             view_formats: Vec::new(),
         };
 
@@ -191,6 +356,107 @@ impl Compositor {
         };
         let opaque = pipeline(wgpu::BlendState::REPLACE);
         let blended = pipeline(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+
+        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("koharu liquid glass"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<GlassUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let glass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("koharu liquid glass"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let glass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("koharu liquid glass"),
+            source: wgpu::ShaderSource::Wgsl(GLASS_SHADER.into()),
+        });
+        let glass_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("koharu liquid glass"),
+                bind_group_layouts: &[Some(&glass_layout)],
+                immediate_size: 0,
+            });
+        // Blends refracted RGB over the canvas while preserving destination
+        // alpha (1.0), so the canvas viewport never leaks desktop transparency.
+        let glass_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("koharu liquid glass"),
+            layout: Some(&glass_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &glass_module,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &glass_module,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(glass_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let glass_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("koharu liquid glass uniforms"),
+            size: (MAX_GLASS_REGIONS * GLASS_UNIFORM_STRIDE) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let layer = || Layer {
             placement: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("koharu compositor placement"),
@@ -206,10 +472,19 @@ impl Compositor {
             #[cfg(target_os = "linux")]
             child,
             config,
+            transparent_alpha,
+            opaque_alpha,
             layout,
             sampler,
             opaque,
             blended,
+            glass_pipeline,
+            glass_layout,
+            glass_sampler,
+            glass_uniforms,
+            glass_source: None,
+            glass_count: 0,
+            glass_style: GlassStyle::Off,
             canvas: layer(),
             view: layer(),
             popup: layer(),
@@ -218,18 +493,32 @@ impl Compositor {
 
     /// Draws a frame of the window's `size`, from CEF's latest paints and
     /// the canvas's texture in its viewport, and answers `captures` with it.
+    #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
         gpu: &Gpu,
         size: (u32, u32),
+        scale: f64,
+        glass_style: GlassStyle,
+        glass_dark: bool,
+        glass_regions: &[GlassRegion],
         painted: &mut Painted,
         canvas: Option<(&wgpu::Texture, Rect)>,
         captures: Vec<oneshot::Sender<RgbaImage>>,
     ) -> Result<()> {
-        if (self.config.width, self.config.height) != size {
+        let wanted_alpha = if glass_style.is_enabled() {
+            self.transparent_alpha.unwrap_or(self.opaque_alpha)
+        } else {
+            self.opaque_alpha
+        };
+        self.glass_style = glass_style;
+        let size_changed = (self.config.width, self.config.height) != size;
+        let alpha_changed = self.config.alpha_mode != wanted_alpha;
+        if size_changed || alpha_changed {
             (self.config.width, self.config.height) = size;
+            self.config.alpha_mode = wanted_alpha;
             #[cfg(target_os = "linux")]
-            if let Some(child) = &self.child {
+            if size_changed && let Some(child) = &self.child {
                 child.resize(size)?;
             }
             self.configure(gpu)?;
@@ -261,9 +550,22 @@ impl Compositor {
             (None, _) => None,
         };
         self.canvas.rect = None;
+        self.glass_count = 0;
         if let Some((texture, viewport)) = canvas {
             self.canvas.show(gpu, &self.layout, &self.sampler, texture);
             self.canvas.rect = Some(viewport);
+            if glass_style.is_enabled() && !glass_regions.is_empty() {
+                self.prepare_glass(
+                    gpu,
+                    texture,
+                    size,
+                    viewport,
+                    scale as f32,
+                    glass_style,
+                    glass_dark,
+                    glass_regions,
+                );
+            }
         }
         for layer in [&self.canvas, &self.view, &self.popup] {
             layer.place(gpu, size);
@@ -313,7 +615,118 @@ impl Compositor {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_glass(
+        &mut self,
+        gpu: &Gpu,
+        canvas_texture: &wgpu::Texture,
+        (width, height): (u32, u32),
+        viewport: Rect,
+        scale: f32,
+        style: GlassStyle,
+        dark: bool,
+        regions: &[GlassRegion],
+    ) {
+        if self
+            .glass_source
+            .as_ref()
+            .is_none_or(|source| source.texture != *canvas_texture)
+        {
+            let view = canvas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group =
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("koharu liquid glass"),
+                    layout: &self.glass_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.glass_uniforms,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(
+                                    std::mem::size_of::<GlassUniforms>() as u64
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.glass_sampler),
+                        },
+                    ],
+                });
+            self.glass_source = Some(GlassSource {
+                texture: canvas_texture.clone(),
+                bind_group,
+            });
+        }
+
+        let is_clear = style == GlassStyle::Clear;
+        let blur_px = if is_clear { 7.0 } else { 15.0 } * scale;
+        let refract_px = if is_clear { 11.0 } else { 8.5 } * scale;
+        let saturation = if is_clear { 1.12 } else { 1.22 };
+        let rim_intensity = match (is_clear, dark) {
+            (true, true) => 0.22,
+            (true, false) => 0.30,
+            (false, true) => 0.16,
+            (false, false) => 0.24,
+        };
+        let chromatic_px = if is_clear { 2.0 } else { 1.4 } * scale;
+
+        let cx0 = viewport.x0 as f32;
+        let cy0 = viewport.y0 as f32;
+        let cx1 = viewport.x1 as f32;
+        let cy1 = viewport.y1 as f32;
+        let mut staged = [0u8; MAX_GLASS_REGIONS * GLASS_UNIFORM_STRIDE];
+        let mut count = 0usize;
+
+        for region in regions {
+            if count >= MAX_GLASS_REGIONS {
+                break;
+            }
+            let rx0 = region.x * scale;
+            let ry0 = region.y * scale;
+            let rx1 = (region.x + region.width) * scale;
+            let ry1 = (region.y + region.height) * scale;
+            let qx0 = rx0.max(cx0);
+            let qy0 = ry0.max(cy0);
+            let qx1 = rx1.min(cx1);
+            let qy1 = ry1.min(cy1);
+            if qx1 - qx0 < 1.0 || qy1 - qy0 < 1.0 {
+                continue;
+            }
+            let uniforms = GlassUniforms {
+                quad: [qx0, qy0, qx1, qy1],
+                region: [rx0, ry0, rx1, ry1],
+                canvas: [cx0, cy0, cx1, cy1],
+                metrics: [width as f32, height as f32, region.radius * scale, scale],
+                params: [blur_px, refract_px, saturation, f32::from(dark)],
+                optics: [rim_intensity, chromatic_px, f32::from(is_clear), 0.0],
+            };
+            let bytes = bytemuck::bytes_of(&uniforms);
+            let offset = count * GLASS_UNIFORM_STRIDE;
+            staged[offset..offset + bytes.len()].copy_from_slice(bytes);
+            count += 1;
+        }
+        if count > 0 {
+            gpu.queue.write_buffer(
+                &self.glass_uniforms,
+                0,
+                &staged[..count * GLASS_UNIFORM_STRIDE],
+            );
+        }
+        self.glass_count = count;
+    }
+
     fn draw(&self, gpu: &Gpu, target: &wgpu::TextureView) {
+        let clear = if self.glass_style.is_enabled() && self.transparent_alpha.is_some() {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu::Color::BLACK
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -327,7 +740,7 @@ impl Compositor {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -336,13 +749,24 @@ impl Compositor {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for (layer, pipeline) in [
-                (&self.canvas, &self.opaque),
-                (&self.view, &self.blended),
-                (&self.popup, &self.blended),
-            ] {
+            if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
+                pass.set_pipeline(&self.opaque);
+                pass.set_bind_group(0, &source.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+                if self.glass_count > 0
+                    && let Some(glass) = &self.glass_source
+                {
+                    pass.set_pipeline(&self.glass_pipeline);
+                    for index in 0..self.glass_count {
+                        let offset = (index * GLASS_UNIFORM_STRIDE) as u32;
+                        pass.set_bind_group(0, &glass.bind_group, &[offset]);
+                        pass.draw(0..4, 0..1);
+                    }
+                }
+            }
+            for layer in [&self.view, &self.popup] {
                 if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
-                    pass.set_pipeline(pipeline);
+                    pass.set_pipeline(&self.blended);
                     pass.set_bind_group(0, &source.bind_group, &[]);
                     pass.draw(0..4, 0..1);
                 }

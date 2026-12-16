@@ -296,6 +296,7 @@ impl Tool for Run {
             target: args.target,
             stages: args.stages,
             config: None,
+            skip_completed: false,
         };
         let run = tools
             .pipeline

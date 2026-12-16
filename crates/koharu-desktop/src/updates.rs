@@ -4,10 +4,13 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::LazyLock,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -22,7 +25,7 @@ use specta::Type;
 use tar::Archive;
 use tauri::{AppHandle, Runtime, ipc::Channel};
 use tauri_plugin_updater::UpdaterExt as _;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use url::Url;
 
 const USER_AGENT: &str = concat!("Koharu/", env!("CARGO_PKG_VERSION"));
@@ -34,6 +37,9 @@ const UPSTREAM_REPO: &str = "koharu";
 const UPSTREAM_BRANCH: &str = "main";
 const UPSTREAM_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ1QjAxQjRENzYxOTE1MDYKUldRR0ZSbDJUUnV3MWFXN09pNjhoRmNMSTV2Ylh3Wm9CZHhiRE01RVZtYXFLWVd4Vi9SbkE4QnUK";
 const CACHE_TTL: Duration = Duration::from_secs(120);
+const PARALLEL_DOWNLOAD_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const PARALLEL_DOWNLOAD_CONCURRENCY: usize = 6;
+const MAX_CACHED_UPDATES: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +296,7 @@ impl BundleKind {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssetFormat {
+    MacAppDeltaTarGz,
     MacAppTarGz,
     MacDmg,
     MacZip,
@@ -303,9 +310,18 @@ enum AssetFormat {
 }
 
 #[derive(Default)]
+struct InFlightDownload {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+    completed: AtomicBool,
+    done: Notify,
+}
+
+#[derive(Default)]
 pub struct UpdateManager {
     cache: Mutex<Option<CachedOverview>>,
     assets: Mutex<HashMap<(RepoKind, String), CachedRelease>>,
+    inflight: Arc<Mutex<HashMap<String, Arc<InFlightDownload>>>>,
 }
 
 struct CachedOverview {
@@ -317,6 +333,7 @@ struct CachedOverview {
 struct CachedRelease {
     manifest_url: Option<String>,
     asset: Option<(ReleaseAsset, AssetFormat)>,
+    standalone_asset: Option<(ReleaseAsset, AssetFormat)>,
     install_method: Option<InstallMethod>,
 }
 
@@ -363,17 +380,38 @@ impl UpdateManager {
                     .as_ref()
                     .and_then(|asset| classify_asset(&asset.name, std::env::consts::OS));
                 let asset = release.asset.clone().zip(format);
+                let standalone_asset = asset
+                    .as_ref()
+                    .filter(|(_, fmt)| *fmt != AssetFormat::MacAppDeltaTarGz)
+                    .cloned();
                 asset_map.insert(
                     (repo_info.repo, release.tag_name.clone()),
                     CachedRelease {
                         manifest_url: release.manifest_url.clone(),
                         asset,
+                        standalone_asset,
                         install_method: release.install_method,
                     },
                 );
             }
         }
         *self.assets.lock().await = asset_map;
+
+        // Silently pre-download a newer fork release asset in the background on
+        // packaged builds so clicking "Update" swaps & relaunches immediately.
+        #[cfg(not(test))]
+        if build.can_install_in_app
+            && !build.is_dev
+            && let Some(candidate) = fork.latest_release.as_ref()
+            && candidate.is_update_candidate
+            && let Some(asset) = candidate.asset.clone()
+        {
+            let inflight = Arc::clone(&self.inflight);
+            let tag = candidate.tag_name.clone();
+            tokio::spawn(async move {
+                let _ = download_asset_cached(&inflight, RepoKind::Fork, &tag, &asset, None).await;
+            });
+        }
 
         let checked_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -420,7 +458,12 @@ impl UpdateManager {
             RepoKind::Upstream => Some(upstream_updater_pubkey(handle)),
         };
 
-        if cached.install_method == Some(InstallMethod::TauriUpdater)
+        // Prefer a verified macOS CEF-compatible delta asset over the full
+        // Tauri updater archive when available (typically 5-8x smaller).
+        let prefer_delta = matches!(cached.asset, Some((_, AssetFormat::MacAppDeltaTarGz)));
+
+        if !prefer_delta
+            && cached.install_method == Some(InstallMethod::TauriUpdater)
             && let (Some(manifest_url), Some(pubkey)) = (cached.manifest_url.as_ref(), pubkey)
         {
             match install_via_tauri_updater(handle, manifest_url, &pubkey, &on_event).await {
@@ -444,7 +487,8 @@ impl UpdateManager {
         let (asset, format) = cached
             .asset
             .context("no compatible installer asset was found for this platform")?;
-        install_direct_asset(handle, &asset, format, &tag_name, &on_event).await
+        let inflight = Arc::clone(&self.inflight);
+        install_direct_asset(handle, &inflight, repo, &asset, format, &tag_name, &on_event).await
     }
 
     /// Downloads a compatible release asset in-app (for unpackaged/local builds
@@ -463,11 +507,12 @@ impl UpdateManager {
             guard.get(&(repo, tag_name.clone())).cloned()
         };
         let cached = match cached {
-            Some(entry) => entry,
-            None => fetch_single_release(handle, repo, &tag_name, &build).await?,
+            Some(entry) if entry.standalone_asset.is_some() => entry,
+            _ => fetch_single_release(handle, repo, &tag_name, &build).await?,
         };
         let (asset, _format) = cached
-            .asset
+            .standalone_asset
+            .or(cached.asset)
             .context("no compatible release asset was found for this platform")?;
 
         let dest_dir = dirs::download_dir()
@@ -479,9 +524,11 @@ impl UpdateManager {
             .unwrap_or("koharu-update.bin");
         let dest_path = dest_dir.join(safe_name);
 
-        let tmp = download_asset_to_temp(&asset, &on_event).await?;
+        let inflight = Arc::clone(&self.inflight);
+        let cached_path =
+            download_asset_cached(&inflight, repo, &tag_name, &asset, Some(&on_event)).await?;
         let _ = on_event.send(UpdateDownloadEvent::Installing);
-        fs_err::copy(tmp.path(), &dest_path)
+        fs_err::copy(&cached_path, &dest_path)
             .with_context(|| format!("failed to save {}", dest_path.display()))?;
         let _ = on_event.send(UpdateDownloadEvent::Finished);
         Ok(dest_path.to_string_lossy().into_owned())
@@ -690,11 +737,17 @@ impl UpdateManager {
                 .asset
                 .as_ref()
                 .and_then(|asset| classify_asset(&asset.name, std::env::consts::OS));
+            let asset = release.asset.clone().zip(format);
+            let standalone_asset = asset
+                .as_ref()
+                .filter(|(_, fmt)| *fmt != AssetFormat::MacAppDeltaTarGz)
+                .cloned();
             assets.insert(
                 (repo, release.tag_name.clone()),
                 CachedRelease {
                     manifest_url: release.manifest_url.clone(),
-                    asset: release.asset.clone().zip(format),
+                    asset,
+                    standalone_asset,
                     install_method: release.install_method,
                 },
             );
@@ -1004,8 +1057,8 @@ impl UpdateManager {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_bundle_target() -> (String, String, String) {
-    let default_name = "Better Koharu GCP".to_owned();
-    let default_bundle_id = "Koharu.Better.GCP".to_owned();
+    let default_name = "Better Koharu".to_owned();
+    let default_bundle_id = "Koharu.Better".to_owned();
     let default_dir = "/Applications".to_owned();
 
     let Ok(exe) = std::env::current_exe() else {
@@ -1020,7 +1073,7 @@ fn detect_macos_bundle_target() -> (String, String, String) {
         return (default_name, default_bundle_id, default_dir);
     };
 
-    let app_name = app_bundle
+    let mut app_name = app_bundle
         .file_stem()
         .and_then(|s| s.to_str())
         .map(ToOwned::to_owned)
@@ -1030,7 +1083,7 @@ fn detect_macos_bundle_target() -> (String, String, String) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or(default_dir);
     let plist_path = app_bundle.join("Contents").join("Info");
-    let bundle_id = Command::new("/usr/bin/defaults")
+    let mut bundle_id = Command::new("/usr/bin/defaults")
         .arg("read")
         .arg(&plist_path)
         .arg("CFBundleIdentifier")
@@ -1039,6 +1092,12 @@ fn detect_macos_bundle_target() -> (String, String, String) {
         .filter(|o| o.status.success())
         .and_then(|o| non_empty(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or(default_bundle_id);
+
+    // Upgrade legacy Better Koharu GCP installs in place into Better Koharu.
+    if app_name == "Better Koharu GCP" || bundle_id == "Koharu.Better.GCP" {
+        app_name = "Better Koharu".to_owned();
+        bundle_id = "Koharu.Better".to_owned();
+    }
 
     (app_name, bundle_id, install_dir)
 }
@@ -1953,6 +2012,43 @@ fn local_git_compare_counts(
     Some((status, behind, ahead))
 }
 
+fn current_cef_version() -> Option<&'static str> {
+    let v = env!("KOHARU_CEF_VERSION").trim();
+    (!v.is_empty()).then_some(v)
+}
+
+fn extract_commit_from_release_body(body: Option<&str>) -> Option<String> {
+    let text = body?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if let Some(r) = lower.strip_prefix("commit:") {
+            Some(&trimmed[trimmed.len() - r.len()..])
+        } else if let Some(idx) = lower.find("<!-- commit:") {
+            let after = &trimmed[idx + "<!-- commit:".len()..];
+            Some(after.split("-->").next().unwrap_or(after))
+        } else {
+            None
+        };
+        if let Some(candidate) = rest {
+            let sha = candidate.trim().trim_matches('`').split_whitespace().next().unwrap_or("");
+            if is_commit_sha(sha) {
+                return Some(sha.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn effective_release_commit(release: &GitHubRelease) -> Option<String> {
+    if let Some(target) = release.target_commitish.as_deref()
+        && is_commit_sha(target)
+    {
+        return Some(target.to_owned());
+    }
+    extract_commit_from_release_body(release.body.as_deref())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_release_entry(
     repo: RepoKind,
@@ -1971,17 +2067,16 @@ fn build_release_entry(
         _ => false,
     };
 
+    let release_commit = effective_release_commit(&release);
     let target_matches_commit = build.commit.as_deref().is_some_and(|commit| {
-        release
-            .target_commitish
+        release_commit
             .as_deref()
-            .is_some_and(|target| is_commit_sha(target) && sha_matches(commit, target))
+            .is_some_and(|target| sha_matches(commit, target))
     });
     let target_matches_upstream_base = build.upstream_base_commit.as_deref().is_some_and(|base| {
-        release
-            .target_commitish
+        release_commit
             .as_deref()
-            .is_some_and(|target| is_commit_sha(target) && sha_matches(base, target))
+            .is_some_and(|target| sha_matches(base, target))
     });
     let version_matches = parsed_version
         .as_ref()
@@ -2000,7 +2095,12 @@ fn build_release_entry(
         && !is_current
         && (is_newer_semver
             || (commit_check.is_some_and(|c| c.status == CommitComparisonStatus::Behind)
-                && is_release_newer_than_build(&release, build, commit_check)));
+                && is_release_newer_than_build(
+                    &release,
+                    release_commit.as_deref(),
+                    build,
+                    commit_check,
+                )));
     let is_update_candidate = match repo {
         RepoKind::Fork => is_newer_fork_release,
         RepoKind::Upstream => !is_current && is_newer_semver,
@@ -2012,7 +2112,14 @@ fn build_release_entry(
         .find(|asset| asset.name == "latest.json")
         .map(|asset| asset.browser_download_url.clone());
 
-    let asset = select_release_asset(&release.assets, os, arch, bundle).map(|(a, _)| a);
+    let installed_cef = if build.can_install_in_app {
+        current_cef_version()
+    } else {
+        None
+    };
+    let asset =
+        select_release_asset_with_cef(&release.assets, os, arch, bundle, installed_cef)
+            .map(|(a, _)| a);
     let install_method = if !build.can_install_in_app {
         None
     } else if manifest_url.is_some() && has_pubkey {
@@ -2032,7 +2139,7 @@ fn build_release_entry(
             .and_then(non_empty)
             .unwrap_or(release.tag_name),
         version: parsed_version.map(|v| v.to_string()),
-        target_commitish: release.target_commitish,
+        target_commitish: release_commit.or(release.target_commitish),
         body: release.body.as_deref().and_then(non_empty),
         prerelease: release.prerelease,
         published_at: release.published_at,
@@ -2048,14 +2155,12 @@ fn build_release_entry(
 
 fn is_release_newer_than_build(
     release: &GitHubRelease,
+    release_commit: Option<&str>,
     build: &BuildInfo,
     commit_check: Option<&CommitCheck>,
 ) -> bool {
     if let (Some(target), Some(build_commit), Some(check)) = (
-        release
-            .target_commitish
-            .as_deref()
-            .filter(|s| is_commit_sha(s)),
+        release_commit.filter(|s| is_commit_sha(s)),
         build.commit.as_deref(),
         commit_check,
     ) {
@@ -2108,11 +2213,24 @@ async fn fetch_single_release<R: Runtime>(
         RepoKind::Upstream => true,
     };
     let bundle = detect_bundle_kind();
-    let asset = select_release_asset(
+    let installed_cef = if build.can_install_in_app {
+        current_cef_version()
+    } else {
+        None
+    };
+    let asset = select_release_asset_with_cef(
         &release.assets,
         std::env::consts::OS,
         std::env::consts::ARCH,
         bundle,
+        installed_cef,
+    );
+    let standalone_asset = select_release_asset_with_cef(
+        &release.assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        bundle,
+        None,
     );
     let install_method = if !build.can_install_in_app {
         None
@@ -2126,6 +2244,7 @@ async fn fetch_single_release<R: Runtime>(
     Ok(CachedRelease {
         manifest_url,
         asset,
+        standalone_asset,
         install_method,
     })
 }
@@ -2180,11 +2299,439 @@ fn is_missing_target_error(error: &anyhow::Error) -> bool {
     })
 }
 
-async fn download_asset_to_temp(
+#[derive(Serialize, Deserialize)]
+struct CachedAssetMeta {
+    url: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+fn update_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("koharu")
+        .join("updates")
+}
+
+fn sanitize_cache_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn cached_asset_paths(repo: RepoKind, tag_name: &str, asset: &ReleaseAsset) -> (String, PathBuf, PathBuf) {
+    let repo_str = match repo {
+        RepoKind::Fork => "fork",
+        RepoKind::Upstream => "upstream",
+    };
+    let key = format!(
+        "{repo_str}-{}-{}",
+        sanitize_cache_segment(tag_name),
+        sanitize_cache_segment(&asset.name)
+    );
+    let dir = update_cache_dir();
+    let file_path = dir.join(&key);
+    let meta_path = dir.join(format!("{key}.meta.json"));
+    (key, file_path, meta_path)
+}
+
+fn is_valid_cached_asset(file_path: &Path, meta_path: &Path, asset: &ReleaseAsset) -> bool {
+    let Ok(meta_bytes) = std::fs::read(meta_path) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<CachedAssetMeta>(&meta_bytes) else {
+        return false;
+    };
+    if meta.url != asset.download_url || meta.digest != asset.digest {
+        return false;
+    }
+    let Ok(fs_meta) = std::fs::metadata(file_path) else {
+        return false;
+    };
+    if fs_meta.len() == 0 {
+        return false;
+    }
+    if asset.size > 0 && fs_meta.len() != asset.size {
+        return false;
+    }
+    meta.size == fs_meta.len()
+}
+
+fn prune_update_cache(dir: &Path, keep_path: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, SystemTime)> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p != keep_path
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".meta.json") || n.starts_with("koharu_update_"))
+        })
+        .map(|p| {
+            let mtime = p
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            (p, mtime)
+        })
+        .collect();
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    for (old_path, _) in files.into_iter().skip(MAX_CACHED_UPDATES.saturating_sub(1)) {
+        let _ = std::fs::remove_file(&old_path);
+        if let Some(name) = old_path.file_name().and_then(|n| n.to_str()) {
+            let _ = std::fs::remove_file(dir.join(format!("{name}.meta.json")));
+        }
+    }
+}
+
+fn write_all_at_file(file: &std::fs::File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        while !buf.is_empty() {
+            let written = file.write_at(buf, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write chunk at offset",
+                ));
+            }
+            offset += written as u64;
+            buf = &buf[written..];
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        while !buf.is_empty() {
+            let written = file.seek_write(buf, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write chunk at offset",
+                ));
+            }
+            offset += written as u64;
+            buf = &buf[written..];
+        }
+        Ok(())
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(512 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_vec())
+}
+
+async fn download_asset_cached(
+    inflight: &Arc<Mutex<HashMap<String, Arc<InFlightDownload>>>>,
+    repo: RepoKind,
+    tag_name: &str,
     asset: &ReleaseAsset,
-    on_event: &Channel<UpdateDownloadEvent>,
-) -> Result<tempfile::NamedTempFile> {
+    on_event: Option<&Channel<UpdateDownloadEvent>>,
+) -> Result<PathBuf> {
+    let (key, cached_path, meta_path) = cached_asset_paths(repo, tag_name, asset);
+    if is_valid_cached_asset(&cached_path, &meta_path, asset) {
+        let size = std::fs::metadata(&cached_path)
+            .map(|m| m.len())
+            .unwrap_or(asset.size);
+        if let Some(ch) = on_event {
+            let _ = ch.send(UpdateDownloadEvent::Started {
+                content_length: Some(size),
+            });
+            let _ = ch.send(UpdateDownloadEvent::Progress {
+                chunk_length: usize::try_from(size).unwrap_or(usize::MAX),
+            });
+        }
+        return Ok(cached_path);
+    }
+
+    // Check if another task (e.g., silent background prefetch) is already
+    // downloading this exact asset; if so, join it and forward progress.
+    let existing = {
+        let mut map = inflight.lock().await;
+        if let Some(active) = map.get(&key) {
+            Some(Arc::clone(active))
+        } else {
+            let handle = Arc::new(InFlightDownload::default());
+            map.insert(key.clone(), handle);
+            None
+        }
+    };
+
+    if let Some(active) = existing {
+        let mut reported = 0u64;
+        let mut started = false;
+        loop {
+            let notified = active.done.notified();
+            let cur = active.downloaded.load(Ordering::Relaxed);
+            let total = active.total.load(Ordering::Relaxed);
+            if let Some(ch) = on_event {
+                if !started && (total > 0 || cur > 0) {
+                    started = true;
+                    let _ = ch.send(UpdateDownloadEvent::Started {
+                        content_length: (total > 0).then_some(total).or(Some(asset.size)),
+                    });
+                }
+                if cur > reported {
+                    let delta = cur - reported;
+                    reported = cur;
+                    let _ = ch.send(UpdateDownloadEvent::Progress {
+                        chunk_length: usize::try_from(delta).unwrap_or(usize::MAX),
+                    });
+                }
+            }
+            if active.completed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                _ = notified => break,
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+        }
+        if is_valid_cached_asset(&cached_path, &meta_path, asset) {
+            return Ok(cached_path);
+        }
+        // Background prefetch failed; take over cleanly below.
+        let mut map = inflight.lock().await;
+        map.insert(key.clone(), Arc::new(InFlightDownload::default()));
+    }
+
+    let tracker = {
+        let map = inflight.lock().await;
+        map.get(&key).cloned().unwrap_or_default()
+    };
+
+    let result = download_and_persist_asset(asset, &cached_path, &meta_path, on_event, &tracker).await;
+
+    tracker.completed.store(true, Ordering::Release);
+    tracker.done.notify_waiters();
+    inflight.lock().await.remove(&key);
+    result
+}
+
+async fn download_and_persist_asset(
+    asset: &ReleaseAsset,
+    cached_path: &Path,
+    meta_path: &Path,
+    on_event: Option<&Channel<UpdateDownloadEvent>>,
+    tracker: &Arc<InFlightDownload>,
+) -> Result<PathBuf> {
+    let cache_dir = cached_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(update_cache_dir);
+    std::fs::create_dir_all(&cache_dir)?;
+
+    let (tmp, total_bytes) = download_asset_to_temp_in(&cache_dir, asset, on_event, tracker).await?;
+
+    let persist_path = cached_path.to_path_buf();
+    tmp.persist(&persist_path).map_err(|err| {
+        anyhow!(
+            "failed to store downloaded update at {}: {}",
+            persist_path.display(),
+            err.error
+        )
+    })?;
+    let meta = CachedAssetMeta {
+        url: asset.download_url.clone(),
+        size: total_bytes,
+        digest: asset.digest.clone(),
+    };
+    if let Ok(json) = serde_json::to_vec(&meta) {
+        let _ = std::fs::write(meta_path, json);
+    }
+    prune_update_cache(&cache_dir, &persist_path);
+    Ok(persist_path)
+}
+
+async fn download_asset_to_temp_in(
+    dir: &Path,
+    asset: &ReleaseAsset,
+    on_event: Option<&Channel<UpdateDownloadEvent>>,
+    tracker: &Arc<InFlightDownload>,
+) -> Result<(tempfile::NamedTempFile, u64)> {
     let client = download_client()?;
+
+    // Probe HEAD once to resolve GitHub CDN redirects and check Range support
+    // so parallel workers hit the final CDN endpoint directly.
+    if let Ok(head) = client
+        .head(&asset.download_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        && head.status().is_success()
+    {
+        let final_url = head.url().clone();
+        let accepts_ranges = head
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+        let head_len = head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        if accepts_ranges
+            && let Some(total) = head_len
+            && total >= PARALLEL_DOWNLOAD_MIN_BYTES
+        {
+            match download_parallel_to_temp(&client, dir, &final_url, total, asset, on_event, tracker).await {
+                Ok(tmp) => return Ok((tmp, total)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Parallel update download fell back to single stream for {}: {err:#}",
+                        asset.name
+                    );
+                    tracker.downloaded.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    download_single_stream_to_temp(&client, dir, asset, on_event, tracker).await
+}
+
+async fn download_parallel_to_temp(
+    client: &reqwest::Client,
+    dir: &Path,
+    final_url: &Url,
+    total: u64,
+    asset: &ReleaseAsset,
+    on_event: Option<&Channel<UpdateDownloadEvent>>,
+    tracker: &Arc<InFlightDownload>,
+) -> Result<tempfile::NamedTempFile> {
+    tracker.total.store(total, Ordering::Relaxed);
+    tracker.downloaded.store(0, Ordering::Relaxed);
+    if let Some(ch) = on_event {
+        let _ = ch.send(UpdateDownloadEvent::Started {
+            content_length: Some(total),
+        });
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("koharu_update_")
+        .tempfile_in(dir)
+        .context("failed to create temporary file for update download")?;
+    tmp.as_file()
+        .set_len(total)
+        .context("failed to preallocate temporary update file")?;
+    let shared_file = Arc::new(
+        tmp.as_file()
+            .try_clone()
+            .context("failed to clone temp file handle")?,
+    );
+
+    let worker_count = PARALLEL_DOWNLOAD_CONCURRENCY
+        .min((total / (2 * 1024 * 1024)).max(2) as usize)
+        .max(2);
+    let chunk_size = total / worker_count as u64;
+    let mut handles = Vec::with_capacity(worker_count);
+
+    for idx in 0..worker_count {
+        let start = idx as u64 * chunk_size;
+        let end = if idx + 1 == worker_count {
+            total - 1
+        } else {
+            (idx as u64 + 1) * chunk_size - 1
+        };
+        let expected_len = end - start + 1;
+        let client = client.clone();
+        let url = final_url.clone();
+        let file = Arc::clone(&shared_file);
+        let event_ch = on_event.cloned();
+        let tracker_clone = Arc::clone(tracker);
+        let asset_name = asset.name.clone();
+
+        handles.push(tokio::spawn(async move {
+            let response = client
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch chunk {idx} of {asset_name}"))?;
+            ensure!(
+                response.status() == StatusCode::PARTIAL_CONTENT,
+                "server returned {} instead of 206 Partial Content for chunk {idx}",
+                response.status()
+            );
+
+            let mut offset = start;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk
+                    .with_context(|| format!("failed reading chunk {idx} of {asset_name}"))?;
+                let len = chunk.len() as u64;
+                ensure!(
+                    offset + len <= end + 1,
+                    "chunk {idx} overflowed expected range"
+                );
+                let file_ref = Arc::clone(&file);
+                let write_offset = offset;
+                let data = chunk;
+                tokio::task::spawn_blocking(move || write_all_at_file(&file_ref, write_offset, &data))
+                    .await??;
+                offset += len;
+                tracker_clone.downloaded.fetch_add(len, Ordering::Relaxed);
+                if let Some(ch) = event_ch.as_ref() {
+                    let _ = ch.send(UpdateDownloadEvent::Progress {
+                        chunk_length: len as usize,
+                    });
+                }
+            }
+            ensure!(
+                offset - start == expected_len,
+                "chunk {idx} truncated (received {} of {expected_len} bytes)",
+                offset - start
+            );
+            Ok::<(), anyhow::Error>(())
+        }));
+    }
+
+    for result in futures::future::join_all(handles).await {
+        result??;
+    }
+
+    if let Some(expected_digest) = asset.digest.as_deref() {
+        let path = tmp.path().to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || sha256_file(&path)).await??;
+        verify_sha256(expected_digest, &actual)?;
+    }
+
+    Ok(tmp)
+}
+
+async fn download_single_stream_to_temp(
+    client: &reqwest::Client,
+    dir: &Path,
+    asset: &ReleaseAsset,
+    on_event: Option<&Channel<UpdateDownloadEvent>>,
+    tracker: &Arc<InFlightDownload>,
+) -> Result<(tempfile::NamedTempFile, u64)> {
     let response = client
         .get(&asset.download_url)
         .send()
@@ -2193,46 +2740,63 @@ async fn download_asset_to_temp(
         .error_for_status()
         .with_context(|| format!("download returned an error for {}", asset.name))?;
 
-    let content_length = response.content_length().or(Some(asset.size));
-    let _ = on_event.send(UpdateDownloadEvent::Started { content_length });
+    let content_length = response
+        .content_length()
+        .or_else(|| (asset.size > 0).then_some(asset.size));
+    tracker
+        .total
+        .store(content_length.unwrap_or(0), Ordering::Relaxed);
+    tracker.downloaded.store(0, Ordering::Relaxed);
+    if let Some(ch) = on_event {
+        let _ = ch.send(UpdateDownloadEvent::Started { content_length });
+    }
 
     let mut tmp = tempfile::Builder::new()
         .prefix("koharu_update_")
-        .tempfile()
+        .tempfile_in(dir)
         .context("failed to create temporary file for update download")?;
     let mut hasher = Sha256::new();
+    let mut total_written = 0u64;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| format!("failed while downloading {}", asset.name))?;
         hasher.update(&chunk);
         tmp.write_all(&chunk)
             .with_context(|| format!("failed writing downloaded chunk for {}", asset.name))?;
-        let _ = on_event.send(UpdateDownloadEvent::Progress {
-            chunk_length: chunk.len(),
-        });
+        total_written += chunk.len() as u64;
+        tracker
+            .downloaded
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        if let Some(ch) = on_event {
+            let _ = ch.send(UpdateDownloadEvent::Progress {
+                chunk_length: chunk.len(),
+            });
+        }
     }
     tmp.flush()?;
 
     if let Some(expected_digest) = asset.digest.as_deref() {
         verify_sha256(expected_digest, &hasher.finalize())?;
     }
-    Ok(tmp)
+    Ok((tmp, total_written))
 }
 
 async fn install_direct_asset<R: Runtime>(
     handle: &AppHandle<R>,
+    inflight: &Arc<Mutex<HashMap<String, Arc<InFlightDownload>>>>,
+    repo: RepoKind,
     asset: &ReleaseAsset,
     format: AssetFormat,
     tag_name: &str,
     on_event: &Channel<UpdateDownloadEvent>,
 ) -> Result<bool> {
-    let tmp = download_asset_to_temp(asset, on_event).await?;
+    let cached_path =
+        download_asset_cached(inflight, repo, tag_name, asset, Some(on_event)).await?;
     let _ = on_event.send(UpdateDownloadEvent::Installing);
     let handle_clone = handle.clone();
     let tag = tag_name.to_owned();
     let needs_relaunch = tokio::task::spawn_blocking(move || {
-        let bytes = std::fs::read(tmp.path())?;
-        install_platform_bytes(&handle_clone, format, &bytes, &tag)
+        install_platform_file(&handle_clone, format, &cached_path, &tag)
     })
     .await??;
 
@@ -2272,7 +2836,26 @@ fn select_latest_release(releases: &[ReleaseEntry]) -> Option<ReleaseEntry> {
             })
             .map(|(_, release)| release.clone())
     };
-    pick_highest(false).or_else(|| pick_highest(true))
+    let stable = pick_highest(false);
+    // For the fork, if the highest stable release is already installed (not an
+    // update candidate) and a newer rolling nightly/pre-release IS a candidate,
+    // surface the pre-release so one-click updates pick up nightly CI builds.
+    if let Some(ref stable_rel) = stable
+        && stable_rel.repo == RepoKind::Fork
+        && !stable_rel.is_update_candidate
+        && let Some(pre) = releases
+            .iter()
+            .filter(|r| r.prerelease && r.is_update_candidate)
+            .max_by_key(|r| {
+                r.published_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc_secs)
+                    .unwrap_or(0)
+            })
+    {
+        return Some(pre.clone());
+    }
+    stable.or_else(|| pick_highest(true))
 }
 
 fn parse_release_version(tag: &str) -> Option<Version> {
@@ -2322,7 +2905,9 @@ fn classify_asset(name: &str, os: &str) -> Option<AssetFormat> {
 
     match os {
         "macos" => {
-            if lower.ends_with(".app.tar.gz") || lower.ends_with(".tar.gz") {
+            if lower.ends_with(".app-delta.tar.gz") {
+                Some(AssetFormat::MacAppDeltaTarGz)
+            } else if lower.ends_with(".app.tar.gz") || lower.ends_with(".tar.gz") {
                 Some(AssetFormat::MacAppTarGz)
             } else if lower.ends_with(".dmg") {
                 Some(AssetFormat::MacDmg)
@@ -2399,11 +2984,38 @@ fn matches_arch(name_lower: &str, arch: &str) -> Option<i32> {
     }
 }
 
+/// Extracts the required CEF version from a macOS delta archive name such as
+/// `Better_Koharu_GCP_cef156.6.1_aarch64.app-delta.tar.gz`.
+fn extract_delta_cef_version(name_lower: &str) -> Option<&str> {
+    for prefix in ["_cef", "-cef"] {
+        if let Some(idx) = name_lower.find(prefix) {
+            let rest = &name_lower[idx + prefix.len()..];
+            let end = rest.find(['_', '-']).unwrap_or(rest.len());
+            let ver = &rest[..end];
+            if !ver.is_empty() && ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn select_release_asset(
     assets: &[GitHubAsset],
     os: &str,
     arch: &str,
     bundle: Option<BundleKind>,
+) -> Option<(ReleaseAsset, AssetFormat)> {
+    select_release_asset_with_cef(assets, os, arch, bundle, None)
+}
+
+fn select_release_asset_with_cef(
+    assets: &[GitHubAsset],
+    os: &str,
+    arch: &str,
+    bundle: Option<BundleKind>,
+    installed_cef_version: Option<&str>,
 ) -> Option<(ReleaseAsset, AssetFormat)> {
     let mut best: Option<(i32, usize, ReleaseAsset, AssetFormat)> = None;
 
@@ -2417,6 +3029,20 @@ fn select_release_asset(
         };
 
         let base_score = match (os, format, bundle) {
+            ("macos", AssetFormat::MacAppDeltaTarGz, Some(BundleKind::App)) => {
+                let Some(installed_cef) = installed_cef_version else {
+                    continue;
+                };
+                let Some(asset_cef) = extract_delta_cef_version(&lower) else {
+                    continue;
+                };
+                if asset_cef.eq_ignore_ascii_case(installed_cef) {
+                    120
+                } else {
+                    continue;
+                }
+            }
+            ("macos", AssetFormat::MacAppDeltaTarGz, _) => continue,
             ("macos", AssetFormat::MacAppTarGz, _) => {
                 if lower.ends_with(".app.tar.gz") {
                     100
@@ -2482,22 +3108,23 @@ fn select_release_asset(
     best.map(|(_, _, asset, format)| (asset, format))
 }
 
-fn install_platform_bytes<R: Runtime>(
+fn install_platform_file<R: Runtime>(
     handle: &AppHandle<R>,
     format: AssetFormat,
-    bytes: &[u8],
+    archive_path: &Path,
     tag_name: &str,
 ) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
         let _ = (handle, tag_name);
-        install_macos(format, bytes)?;
+        install_macos(format, archive_path)?;
         Ok(true)
     }
 
     #[cfg(windows)]
     {
-        install_windows(handle, format, bytes, tag_name)?;
+        let bytes = std::fs::read(archive_path)?;
+        install_windows(handle, format, &bytes, tag_name)?;
         Ok(false)
     }
 
@@ -2510,7 +3137,8 @@ fn install_platform_bytes<R: Runtime>(
     ))]
     {
         let _ = (handle, tag_name);
-        install_linux(format, bytes)?;
+        let bytes = std::fs::read(archive_path)?;
+        install_linux(format, &bytes)?;
         Ok(true)
     }
 
@@ -2524,13 +3152,13 @@ fn install_platform_bytes<R: Runtime>(
         target_os = "openbsd"
     )))]
     {
-        let _ = (handle, format, bytes, tag_name);
+        let _ = (handle, format, archive_path, tag_name);
         bail!("in-app installation is not supported on this operating system");
     }
 }
 
 #[cfg(target_os = "macos")]
-fn install_macos(format: AssetFormat, bytes: &[u8]) -> Result<()> {
+fn install_macos(format: AssetFormat, archive_path: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     let exe = std::env::current_exe()?;
@@ -2563,9 +3191,14 @@ fn install_macos(format: AssetFormat, bytes: &[u8]) -> Result<()> {
         .tempdir_in(&tmp_root)?;
 
     match format {
-        AssetFormat::MacAppTarGz => extract_macos_tar_gz(bytes, tmp_extract_dir.path())?,
-        AssetFormat::MacDmg => extract_macos_dmg(bytes, tmp_extract_dir.path())?,
-        AssetFormat::MacZip => extract_macos_zip(bytes, tmp_extract_dir.path())?,
+        AssetFormat::MacAppDeltaTarGz => {
+            install_macos_delta_tar_gz(archive_path, &app_bundle, tmp_extract_dir.path())?
+        }
+        AssetFormat::MacAppTarGz => {
+            extract_macos_tar_gz_from_path(archive_path, tmp_extract_dir.path(), false)?
+        }
+        AssetFormat::MacDmg => extract_macos_dmg_from_path(archive_path, tmp_extract_dir.path())?,
+        AssetFormat::MacZip => extract_macos_zip_from_path(archive_path, tmp_extract_dir.path())?,
         _ => bail!("unsupported macOS package format"),
     }
 
@@ -2635,6 +3268,10 @@ fn install_macos(format: AssetFormat, bytes: &[u8]) -> Result<()> {
         }
     }
 
+    let _ = std::process::Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&app_bundle)
+        .status();
     let _ = std::process::Command::new("touch")
         .arg(&app_bundle)
         .status();
@@ -2642,8 +3279,62 @@ fn install_macos(format: AssetFormat, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn extract_macos_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
-    let decoder = GzDecoder::new(std::io::Cursor::new(bytes));
+fn install_macos_delta_tar_gz(
+    archive_path: &Path,
+    running_app: &Path,
+    dest: &Path,
+) -> Result<()> {
+    // APFS copy-on-write clone of the installed app's Contents/ (~10ms, zero
+    // disk writes for the 325 MB Chromium Embedded Framework), falling back to
+    // `ditto` on non-APFS volumes.
+    let src_contents = running_app.join("Contents");
+    let dst_contents = dest.join("Contents");
+    let cloned = std::process::Command::new("cp")
+        .arg("-cR")
+        .arg(&src_contents)
+        .arg(&dst_contents)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !cloned {
+        let _ = std::fs::remove_dir_all(&dst_contents);
+        let ditto = std::process::Command::new("ditto")
+            .arg(running_app)
+            .arg(dest)
+            .status()
+            .context("failed to clone current app bundle for delta update")?;
+        ensure!(ditto.success(), "failed to stage current app bundle for delta update");
+    }
+
+    // Apply the delta overlay (Contents/MacOS/koharu, Contents/Info.plist, etc.),
+    // replacing existing files cleanly so APFS CoW blocks of the running app are
+    // untouched.
+    extract_macos_tar_gz_from_path(archive_path, dest, true)?;
+
+    // Refresh the outer bundle's ad-hoc signature without deep-signing CEF.
+    let binary = dest.join("Contents").join("MacOS").join("koharu");
+    if binary.is_file() {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&binary)
+            .status();
+    }
+    let _ = std::process::Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(dest)
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_tar_gz_from_path(
+    archive_path: &Path,
+    dest: &Path,
+    overlay_existing: bool,
+) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("failed to open {}", archive_path.display()))?;
+    let reader = BufReader::with_capacity(1024 * 1024, file);
+    let decoder = GzDecoder::new(reader);
     let mut archive = Archive::new(decoder);
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -2659,8 +3350,15 @@ fn extract_macos_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
             continue;
         }
         let out_path = dest.join(rel);
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+            continue;
+        }
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        if overlay_existing && out_path.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&out_path);
         }
         entry.unpack(&out_path)?;
     }
@@ -2668,7 +3366,7 @@ fn extract_macos_tar_gz(bytes: &[u8], dest: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn extract_macos_dmg(bytes: &[u8], dest: &Path) -> Result<()> {
+fn extract_macos_dmg_from_path(dmg_path: &Path, dest: &Path) -> Result<()> {
     struct MountGuard(PathBuf);
     impl Drop for MountGuard {
         fn drop(&mut self) {
@@ -2680,15 +3378,13 @@ fn extract_macos_dmg(bytes: &[u8], dest: &Path) -> Result<()> {
     }
 
     let tmp_dmg_dir = tempfile::tempdir()?;
-    let dmg_path = tmp_dmg_dir.path().join("update.dmg");
-    std::fs::write(&dmg_path, bytes)?;
     let mount_dir = tmp_dmg_dir.path().join("mount");
     std::fs::create_dir_all(&mount_dir)?;
 
     let status = std::process::Command::new("hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount_dir)
-        .arg(&dmg_path)
+        .arg(dmg_path)
         .status()
         .context("failed to run hdiutil")?;
     ensure!(status.success(), "failed to mount update disk image");
@@ -2719,10 +3415,12 @@ fn extract_macos_dmg(bytes: &[u8], dest: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn extract_macos_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+fn extract_macos_zip_from_path(zip_path: &Path, dest: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("failed to open {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)?;
     let mut app_prefix: Option<String> = None;
     for i in 0..archive.len() {
         let file = archive.by_index(i)?;
@@ -3668,5 +4366,179 @@ github.com:
             "Resource not accessible",
             false
         ));
+    }
+
+    #[test]
+    fn prefers_matching_cef_delta_asset_on_macos_app_bundle() {
+        let assets = vec![
+            asset("Better_Koharu_GCP_0.122.6_aarch64.app.tar.gz"),
+            asset("Better_Koharu_GCP_cef156.6.1_aarch64.app-delta.tar.gz"),
+        ];
+
+        // Matching installed CEF version selects the tiny delta asset.
+        assert_eq!(
+            select_release_asset_with_cef(
+                &assets,
+                "macos",
+                "aarch64",
+                Some(BundleKind::App),
+                Some("156.6.1"),
+            )
+            .map(|(a, f)| (a.name, f)),
+            Some((
+                "Better_Koharu_GCP_cef156.6.1_aarch64.app-delta.tar.gz".to_owned(),
+                AssetFormat::MacAppDeltaTarGz
+            ))
+        );
+
+        // Mismatched CEF version falls back cleanly to the full .app.tar.gz.
+        assert_eq!(
+            select_release_asset_with_cef(
+                &assets,
+                "macos",
+                "aarch64",
+                Some(BundleKind::App),
+                Some("157.0.0"),
+            )
+            .map(|(a, f)| (a.name, f)),
+            Some((
+                "Better_Koharu_GCP_0.122.6_aarch64.app.tar.gz".to_owned(),
+                AssetFormat::MacAppTarGz
+            ))
+        );
+
+        // Standalone / unpackaged downloads ignore deltas and pick the full archive.
+        assert_eq!(
+            select_release_asset_with_cef(
+                &assets,
+                "macos",
+                "aarch64",
+                Some(BundleKind::App),
+                None,
+            )
+            .map(|(a, f)| (a.name, f)),
+            Some((
+                "Better_Koharu_GCP_0.122.6_aarch64.app.tar.gz".to_owned(),
+                AssetFormat::MacAppTarGz
+            ))
+        );
+    }
+
+    #[test]
+    fn extracts_commit_sha_from_nightly_release_body_and_surfaces_fork_nightly() {
+        assert_eq!(
+            extract_commit_from_release_body(Some(
+                "Automated build\n\ncommit: abcdef1234567890abcdef1234567890abcdef12\n"
+            ))
+            .as_deref(),
+            Some("abcdef1234567890abcdef1234567890abcdef12")
+        );
+
+        let build = BuildInfo {
+            version: "0.122.5".to_owned(),
+            commit: Some("1111111111111111111111111111111111111111".to_owned()),
+            short_commit: Some("1111111".to_owned()),
+            branch: Some("better-koharu".to_owned()),
+            commit_date: Some("2026-12-15T10:00:00Z".to_owned()),
+            commit_message: None,
+            upstream_base_commit: None,
+            dirty: false,
+            target: None,
+            bundle_type: Some("app".to_owned()),
+            can_install_in_app: true,
+            is_dev: false,
+            workspace_dir: None,
+            has_local_git: false,
+            local_commit: None,
+            local_short_commit: None,
+            local_branch: None,
+            local_upstream_base_commit: None,
+            local_dirty: false,
+            local_ahead_of_build: false,
+        };
+        let check = CommitCheck {
+            latest: CommitInfo {
+                sha: "2222222222222222222222222222222222222222".to_owned(),
+                short_sha: "2222222".to_owned(),
+                message: "Fast updater".to_owned(),
+                body: None,
+                author: "LegendZ69".to_owned(),
+                date: "2026-12-15T12:00:00Z".to_owned(),
+                url: String::new(),
+            },
+            status: CommitComparisonStatus::Behind,
+            behind_by: Some(1),
+            ahead_by: Some(0),
+            compare_url: None,
+            recent_commits: vec![
+                CommitInfo {
+                    sha: "2222222222222222222222222222222222222222".to_owned(),
+                    short_sha: "2222222".to_owned(),
+                    message: "Fast updater".to_owned(),
+                    body: None,
+                    author: "LegendZ69".to_owned(),
+                    date: "2026-12-15T12:00:00Z".to_owned(),
+                    url: String::new(),
+                },
+                CommitInfo {
+                    sha: "1111111111111111111111111111111111111111".to_owned(),
+                    short_sha: "1111111".to_owned(),
+                    message: "Current".to_owned(),
+                    body: None,
+                    author: "LegendZ69".to_owned(),
+                    date: "2026-12-15T10:00:00Z".to_owned(),
+                    url: String::new(),
+                },
+            ],
+        };
+        let current = Version::parse("0.122.5").ok();
+        let stable = build_release_entry(
+            RepoKind::Fork,
+            GitHubRelease {
+                tag_name: "0.122.5".to_owned(),
+                name: Some("0.122.5".to_owned()),
+                target_commitish: Some("1111111111111111111111111111111111111111".to_owned()),
+                body: None,
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-15T10:05:00Z".to_owned()),
+                html_url: String::new(),
+                assets: vec![asset("Better_Koharu_GCP_0.122.5_aarch64.app.tar.gz")],
+            },
+            &build,
+            current.as_ref(),
+            Some(&check),
+            false,
+            "macos",
+            "aarch64",
+            Some(BundleKind::App),
+        );
+        let nightly = build_release_entry(
+            RepoKind::Fork,
+            GitHubRelease {
+                tag_name: "nightly".to_owned(),
+                name: Some("Nightly".to_owned()),
+                target_commitish: Some("better-koharu".to_owned()),
+                body: Some("commit: 2222222222222222222222222222222222222222".to_owned()),
+                draft: false,
+                prerelease: true,
+                published_at: Some("2026-12-15T12:05:00Z".to_owned()),
+                html_url: String::new(),
+                assets: vec![asset("Better_Koharu_GCP_0.122.5_aarch64.app.tar.gz")],
+            },
+            &build,
+            current.as_ref(),
+            Some(&check),
+            false,
+            "macos",
+            "aarch64",
+            Some(BundleKind::App),
+        );
+
+        assert!(stable.is_current);
+        assert!(!stable.is_update_candidate);
+        assert!(nightly.is_update_candidate);
+        let selected = select_latest_release(&[nightly, stable]).unwrap();
+        assert_eq!(selected.tag_name, "nightly");
     }
 }

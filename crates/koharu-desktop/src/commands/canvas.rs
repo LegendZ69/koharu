@@ -11,7 +11,10 @@ use specta::Type;
 use tauri::{State, Window, ipc::Response};
 use tauri_runtime_cef::CefRuntime;
 
-use crate::app::App;
+use crate::{
+    app::App,
+    screen::{GlassAppearance, GlassRegion, GlassStyle},
+};
 
 /// A canvas element's rectangle, in CSS pixels from the window's corner.
 #[derive(Clone, Copy, Debug, Deserialize, Type)]
@@ -170,6 +173,45 @@ pub fn nudge(app: State<'_, Arc<App>>, window: Window<CefRuntime>, dx: f64, dy: 
 #[specta::specta]
 pub fn deselect(app: State<'_, Arc<App>>, window: Window<CefRuntime>) {
     app.screen(window.label()).deselect();
+}
+
+/// Shows or hides native window controls (macOS traffic lights) for borderless reading.
+#[tauri::command]
+#[specta::specta]
+pub fn set_window_controls_visible(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    visible: bool,
+) {
+    app.screen(window.label())
+        .set_window_controls_visible(visible);
+}
+
+/// Configures native Liquid Glass backdrop, compositor canvas refraction, and
+/// OS window appearance.
+#[tauri::command]
+#[specta::specta]
+pub fn set_window_glass(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    style: GlassStyle,
+    appearance: GlassAppearance,
+    dark: bool,
+) {
+    app.screen(window.label())
+        .set_window_glass(style, appearance, dark);
+}
+
+/// Sets the floating glass rectangles over the window, in CSS pixels, for GPU
+/// canvas blur and refraction underneath semi-transparent overlays.
+#[tauri::command]
+#[specta::specta]
+pub fn set_glass_regions(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    regions: Vec<GlassRegion>,
+) {
+    app.screen(window.label()).set_glass_regions(regions);
 }
 
 /// The type bar's character settings for the text being typed.

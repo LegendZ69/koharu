@@ -131,6 +131,8 @@ pub(crate) async fn inpaint(
     })
     .await??;
     let Some(work) = work else {
+        member.metrics.set_elapsed_ms(0);
+        member.metrics.set_skipped(true);
         return Ok(());
     };
     let key = key(Stage::Inpaint, config).expect("an inpainter is Koharu's");

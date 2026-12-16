@@ -1,0 +1,138 @@
+name: Fork macOS Nightly
+
+# Builds prebuilt macOS arm64 release artifacts on every push to `better-koharu`
+# and updates a rolling `nightly` GitHub Release containing BOTH:
+#   1. Better_Koharu_GCP_cef<ver>_aarch64.app-delta.tar.gz (~20 MB binary-only overlay)
+#   2. Better_Koharu_GCP_aarch64.app.tar.gz (full standalone .app archive)
+# so installed macOS builds can download & atomic-swap updates in seconds.
+on:
+  push:
+    branches:
+      - better-koharu
+  workflow_dispatch:
+
+concurrency:
+  group: fork-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos-nightly:
+    name: Build macOS arm64 (Delta + Full)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: koharu-fork-macos-nightly
+
+      - name: Install macOS CEF helper targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install JavaScript dependencies
+        run: bun install
+
+      - name: Build Better Koharu GCP macOS bundle
+        env:
+          KOHARU_GIT_COMMIT: ${{ github.sha }}
+          KOHARU_GIT_BRANCH: ${{ github.ref_name }}
+          KOHARU_GIT_DIRTY: "false"
+        run: |
+          APP_NAME="Better Koharu GCP"
+          BUNDLE_ID="Koharu.Better.GCP"
+          VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_ws = 1; next }
+            /^\[/ { in_ws = 0 }
+            in_ws && /^version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"/, "")
+              gsub(/".*/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          CEF_VERSION="$(awk '
+            /^cef[[:space:]]*=/ {
+              sub(/.*version[[:space:]]*=[[:space:]]*"[=^~]?/, "")
+              sub(/".*/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "CEF_VERSION=${CEF_VERSION}" >> "$GITHUB_ENV"
+
+          TAURI_CONFIG="$(bun -e '
+            const [productName, identifier] = process.argv.slice(1);
+            console.log(JSON.stringify({
+              productName,
+              identifier,
+              bundle: { createUpdaterArtifacts: false },
+            }));
+          ' "$APP_NAME" "$BUNDLE_ID")"
+
+          cargo tauri build --bundles app --config "$TAURI_CONFIG" -- --profile local-release
+
+          BUILT_APP="target/local-release/bundle/macos/${APP_NAME}.app"
+          PLIST="${BUILT_APP}/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleName ${APP_NAME}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${BUNDLE_ID}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$PLIST"
+          codesign --force --deep --sign - "$BUILT_APP"
+
+          mkdir -p dist delta_stage/"${APP_NAME}.app/Contents/MacOS" delta_stage/"${APP_NAME}.app/Contents/Resources"
+          # Full standalone archive (for fresh installs or CEF version upgrades)
+          COPYFILE_DISABLE=1 tar -czf "dist/Better_Koharu_GCP_aarch64.app.tar.gz" \
+            -C "target/local-release/bundle/macos" "${APP_NAME}.app"
+
+          # Lightweight CEF-matched binary delta (~5-8x smaller; skips 325 MB CEF)
+          cp -f "${BUILT_APP}/Contents/MacOS/koharu" "delta_stage/${APP_NAME}.app/Contents/MacOS/koharu"
+          cp -f "${BUILT_APP}/Contents/Info.plist" "delta_stage/${APP_NAME}.app/Contents/Info.plist"
+          COPYFILE_DISABLE=1 tar -czf "dist/Better_Koharu_GCP_cef${CEF_VERSION}_aarch64.app-delta.tar.gz" \
+            -C delta_stage "${APP_NAME}.app"
+
+          ls -lh dist/
+
+      - name: Publish rolling nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BODY="$(cat <<EOF
+          Automated macOS arm64 build for \`${GITHUB_REF_NAME}\` (includes fast CEF-${CEF_VERSION} binary delta).
+
+          commit: ${GITHUB_SHA}
+          version: ${VERSION}
+          cef: ${CEF_VERSION}
+          EOF
+          )"
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release edit nightly \
+              --title "Nightly (${VERSION} · ${SHORT_SHA})" \
+              --notes "$BODY" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+            gh release upload nightly \
+              "dist/Better_Koharu_GCP_cef${CEF_VERSION}_aarch64.app-delta.tar.gz" \
+              "dist/Better_Koharu_GCP_aarch64.app.tar.gz" \
+              --clobber
+          else
+            gh release create nightly \
+              "dist/Better_Koharu_GCP_cef${CEF_VERSION}_aarch64.app-delta.tar.gz" \
+              "dist/Better_Koharu_GCP_aarch64.app.tar.gz" \
+              --title "Nightly (${VERSION} · ${SHORT_SHA})" \
+              --notes "$BODY" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi

@@ -540,7 +540,12 @@ export function PageRail() {
                       onSelect={(additive, range) => select(virtualRow.index, additive, range)}
                       actionCount={targetPagesFor(page.id).length}
                       onRun={(stage) =>
-                        send(commands.runPipeline, { pages: targetPagesFor(page.id) }, [stage])
+                        send(
+                          commands.runPipeline,
+                          { pages: targetPagesFor(page.id) },
+                          [stage],
+                          false,
+                        )
                       }
                       onDelete={() => deletion.mutate(targetPagesFor(page.id))}
                     />

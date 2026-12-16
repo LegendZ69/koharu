@@ -70,7 +70,28 @@ impl SafetyFilter {
 /// once more, and fails the run if that one doesn't either.
 #[must_use]
 pub fn answers(model: &DynModel<Completion>, schema: schemars::Schema) -> AgentBuilder {
-    answers_with(model, schema, &GenerationSettings::default(), SafetyFilter::Default, 1, None)
+    answers_with(
+        model,
+        schema,
+        &GenerationSettings::default(),
+        SafetyFilter::Default,
+        1,
+        None,
+    )
+}
+
+/// Maximum top-level object properties to send in Gemini's native
+/// `responseJsonSchema`. Large multi-page translation batches can carry
+/// hundreds of keys (`p001_01`..), which exceeds Gemini's constrained-decoding
+/// state limit (`INVALID_ARGUMENT: too many states for serving`).
+const GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES: usize = 64;
+
+fn schema_property_count(schema: &schemars::Schema) -> usize {
+    schema
+        .as_value()
+        .get("properties")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len)
 }
 
 /// Like [`answers`], applying user-configured sampling parameters, safety filter
@@ -88,9 +109,18 @@ pub fn answers_with(
     let spec = model.spec();
     let vendor = spec.map_or("", |spec| spec.provider.vendor());
     let model_id = spec.map_or("", |spec| spec.id.as_str());
+    let is_gemini_wire = vendor == gemini::PROVIDER_NAME
+        || (vendor == vertex::PROVIDER_NAME && model_id.starts_with("gemini-"));
+    let property_count = schema_property_count(&schema);
+    let mode = if is_gemini_wire && property_count > GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES {
+        OutputMode::Prompted
+    } else {
+        output_mode(vendor, model_id)
+    };
+    let gemini_json_mode = is_gemini_wire && matches!(mode, OutputMode::Prompted);
     let mut builder = AgentBuilder::new(model.clone())
         .output_schema_raw(schema)
-        .output_mode(output_mode(vendor, model_id))
+        .output_mode(mode)
         .default_max_turns(2)
         .add_hook(Whole);
 
@@ -111,11 +141,12 @@ pub fn answers_with(
         merged.extend(base);
     }
 
-    let is_gemini_wire = vendor == gemini::PROVIDER_NAME
-        || (vendor == vertex::PROVIDER_NAME && model_id.starts_with("gemini-"));
-
     if is_gemini_wire {
         let mut gen_cfg = Map::new();
+        if gemini_json_mode {
+            // Keep JSON-mode enforcement without sending an oversized schema FSM.
+            gen_cfg.insert("responseMimeType".to_owned(), json!("application/json"));
+        }
         if let Some(top_p) = generation.top_p {
             gen_cfg.insert("topP".to_owned(), json!(top_p));
         }
@@ -175,8 +206,10 @@ pub fn answers_with(
         if let Some(presence_penalty) = generation.presence_penalty {
             merged.insert("presence_penalty".to_owned(), json!(presence_penalty));
         }
-        if matches!(vendor, openrouter::PROVIDER_NAME | "ollama" | "lmstudio" | "openai-compatible")
-        {
+        if matches!(
+            vendor,
+            openrouter::PROVIDER_NAME | "ollama" | "lmstudio" | "openai-compatible"
+        ) {
             if let Some(top_k) = generation.top_k {
                 merged.insert("top_k".to_owned(), json!(top_k));
             }
@@ -264,5 +297,50 @@ fn params(vendor: &str) -> Option<Value> {
         // Only hosts that keep to the schema serve the request.
         openrouter::PROVIDER_NAME => Some(json!({"provider": {"require_parameters": true}})),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object_schema(property_count: usize) -> schemars::Schema {
+        let mut props = Map::new();
+        let mut required = Vec::with_capacity(property_count);
+        for i in 1..=property_count {
+            let key = format!("p001_{i:02}");
+            props.insert(key.clone(), json!({"type": "string"}));
+            required.push(Value::String(key));
+        }
+        schemars::Schema::try_from(json!({
+            "type": "object",
+            "properties": props,
+            "required": required,
+            "additionalProperties": false,
+        }))
+        .expect("valid schema")
+    }
+
+    #[test]
+    fn schema_property_count_detects_oversized_gemini_schemas() {
+        let small = object_schema(GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES);
+        let large = object_schema(GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES + 1);
+        assert_eq!(
+            schema_property_count(&small),
+            GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES
+        );
+        assert!(schema_property_count(&large) > GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES);
+        assert_eq!(
+            output_mode(gemini::PROVIDER_NAME, "gemini-2.5-flash"),
+            OutputMode::Native
+        );
+        assert_eq!(
+            output_mode(vertex::PROVIDER_NAME, "gemini-2.5-flash"),
+            OutputMode::Native
+        );
+        assert_eq!(
+            output_mode(vertex::PROVIDER_NAME, "claude-sonnet-4"),
+            OutputMode::Prompted
+        );
     }
 }

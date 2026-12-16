@@ -181,12 +181,15 @@ export function CanvasWorkspace() {
       send(commands.setColors, {
         workspace: workspace(),
         selection: themeColor('--canvas-selection'),
-        ruler: themeColor('--surface-toolbar'),
+        ruler: themeColor('--surface-ruler'),
         ruler_ink: themeColor('--muted-foreground'),
       })
     sendColors()
     const theme = new MutationObserver(sendColors)
-    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    theme.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-glass'],
+    })
     return () => theme.disconnect()
   }, [canvasColor, customCanvasColor])
 

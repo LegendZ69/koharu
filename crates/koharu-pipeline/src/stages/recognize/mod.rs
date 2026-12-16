@@ -24,19 +24,25 @@ pub struct RecognizerConfig {
 
 pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::Result<()> {
     let members = task.members.clone();
-    let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let (read, skipped) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut read = Vec::new();
+        let mut skipped = Vec::new();
         for member in members {
             let _span =
                 tracing::info_span!("read", stage = %Stage::Recognize, page = member.index + 1)
                     .entered();
-            if let Some(crops) = crops(&member)? {
-                read.push((member, crops));
+            match crops(&member)? {
+                Some(crops) => read.push((member, crops)),
+                None => skipped.push(member),
             }
         }
-        Ok(read)
+        Ok((read, skipped))
     })
     .await??;
+    for member in &skipped {
+        member.metrics.set_elapsed_ms(0);
+        member.metrics.set_skipped(true);
+    }
     if read.is_empty() {
         return Ok(());
     }
@@ -98,9 +104,11 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
             .await?;
     }
     let batch_elapsed_ms = members.first().map_or(0, |m| m.metrics.elapsed_ms());
-    let total_inf_ms = members
-        .first()
-        .map_or(0, |m| m.metrics.inference_ms.load(std::sync::atomic::Ordering::Relaxed));
+    let total_inf_ms = members.first().map_or(0, |m| {
+        m.metrics
+            .inference_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
     let count = members.len();
     for (pos, member) in members.iter().enumerate() {
         member
@@ -111,9 +119,11 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
             .set_inference_ms(amortize(total_inf_ms, count, pos));
     }
     if let Some(id) = batch_id {
-        let queue_wait_ms = members
-            .first()
-            .map_or(0, |m| m.metrics.queue_wait_ms.load(std::sync::atomic::Ordering::Relaxed));
+        let queue_wait_ms = members.first().map_or(0, |m| {
+            m.metrics
+                .queue_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
         task.emit_batch_finished(
             id,
             &member_refs,

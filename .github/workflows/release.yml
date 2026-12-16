@@ -83,13 +83,6 @@ jobs:
       - name: Install dependencies
         run: bun install
 
-      - name: Setup Sentry CLI
-        uses: matbour/setup-sentry-cli@v3
-        with:
-          token: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          organization: ${{ vars.SENTRY_ORG }}
-          project: rust
-
       # release-please creates the release and writes its notes. tauri-action rewrites
       # the body of a release it finds by tag, so it gets the id instead, and the notes
       # only for the updater's latest.json.
@@ -121,16 +114,11 @@ jobs:
           SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         with:
           tauriScript: cargo tauri
           releaseId: ${{ steps.release.outputs.id }}
           releaseBody: ${{ steps.release.outputs.body }}
           retryAttempts: 1
-          # An explicit --target would bypass the host dependencies cached by build.yml.
-          args: >-
-            --config '{"build":{"beforeBundleCommand":"bash .github/sentry.sh"}}'
 
   publish:
     needs: release

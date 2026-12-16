@@ -10,7 +10,8 @@ use super::Result;
 use crate::app::App;
 
 /// Runs `stages` on `target` in the calling window's project; each run's
-/// events go out as `pipeline` to that window.
+/// events go out as `pipeline` to that window. When `skip_completed` is true,
+/// stages already completed on a page are skipped instead of re-run.
 #[tauri::command]
 #[specta::specta]
 pub fn run_pipeline(
@@ -18,8 +19,15 @@ pub fn run_pipeline(
     window: Window<CefRuntime>,
     target: Target,
     stages: Vec<Stage>,
+    skip_completed: bool,
 ) -> Result<RunId> {
-    Ok(app.process(window.label(), target, stages.into_iter().collect(), None)?)
+    Ok(app.process(
+        window.label(),
+        target,
+        stages.into_iter().collect(),
+        None,
+        skip_completed,
+    )?)
 }
 
 /// Fills the area marked on the calling window's canvas with `model`.
@@ -48,6 +56,7 @@ pub async fn fill(
         target,
         BTreeSet::from([Stage::Inpaint]),
         Some(config),
+        false,
     )?))
 }
 

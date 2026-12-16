@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from 'next-themes'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { LiquidGlassBridge } from '@/components/app/LiquidGlassBridge'
 import { ResourceMonitor } from '@/components/editor/ResourceMonitor'
 import { SettingsPage } from '@/components/preferences/SettingsPage'
 import {
@@ -13,7 +14,7 @@ import {
   queryClient,
   vendorsKey,
 } from '@/lib/queries'
-import { DEFAULT_CANVAS_SETTINGS, useKoharuStore } from '@/lib/store'
+import { DEFAULT_CANVAS_SETTINGS, DEFAULT_LIQUID_GLASS, useKoharuStore } from '@/lib/store'
 import { commands, type Preferences } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
@@ -52,6 +53,8 @@ function renderSettings(
   })
   vi.spyOn(commands, 'listModels').mockResolvedValue([])
   vi.spyOn(commands, 'listVendors').mockResolvedValue(vendors)
+  vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
+  vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
   queryClient.setQueryData(preferencesKey, prefs)
   queryClient.setQueryData(defaultPreferencesKey, defaults)
   queryClient.setQueryData(modelsKey, [])
@@ -67,6 +70,7 @@ function renderSettings(
     >
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
+          <LiquidGlassBridge />
           <SettingsPage />
         </TooltipProvider>
       </QueryClientProvider>
@@ -94,6 +98,34 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await user.click(resetTheme)
 
     await waitFor(() => expect(document.documentElement.classList.contains('oled')).toBe(false))
+  })
+
+  it('defaults Liquid Glass to Regular, switches to Clear/Off, syncs native window glass, and resets', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    expect(useKoharuStore.getState().liquidGlass).toBe(DEFAULT_LIQUID_GLASS)
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('regular', 'system', false),
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Clear' }))
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('clear'))
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('clear', 'system', false),
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Off' }))
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('off'))
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('off', 'system', false),
+    )
+
+    const resetGlass = await screen.findByRole('button', { name: 'Reset Liquid Glass to default' })
+    await user.click(resetGlass)
+    await waitFor(() => expect(useKoharuStore.getState().liquidGlass).toBe('regular'))
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
   })
 
   it('keeps translator model, batching, and reasoning only under Translation and links from Pipeline', async () => {
@@ -131,7 +163,9 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     ])
 
     expect(await screen.findByText('MiniMax')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Reset MiniMax to default' })).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Reset MiniMax to default' }),
+    ).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Reset LM Studio to default' })).toBeInTheDocument()
   })
 

@@ -8,7 +8,8 @@ import { TitleBar } from '@/components/app/TitleBar'
 import { useUpdater } from '@/components/app/Updater'
 import { WindowControls } from '@/components/app/WindowChrome'
 import { InferenceControl } from '@/components/editor/InferenceControl'
-import { modelsKey, preferencesKey, queryClient } from '@/lib/queries'
+import { modelsKey, preferencesKey, projectKey, queryClient } from '@/lib/queries'
+import { useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
@@ -164,5 +165,38 @@ describe('window chrome', () => {
     await user.click(await screen.findByRole('button', { name: /Batching/i }))
     expect(await screen.findByRole('button', { name: 'Back' })).toBeInTheDocument()
     expect(screen.getByText('Single page')).toBeInTheDocument()
+  })
+
+  it('auto-hides TitleBar and native window controls during borderless reading and reveals at top edge', async () => {
+    const controlsSpy = vi.spyOn(commands, 'setWindowControlsVisible').mockResolvedValue(null)
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 0, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    useKoharuStore.setState({ reading: true, readerBorderless: true, settingsOpen: false })
+
+    const view = render(<TitleBar />)
+    const header = view.container.querySelector('header')!
+    expect(header).toHaveAttribute('data-borderless', 'true')
+    expect(header).toHaveAttribute('data-visible', 'false')
+    await waitFor(() => expect(controlsSpy).toHaveBeenLastCalledWith(false))
+
+    fireEvent.pointerMove(window, { clientY: 6 })
+    expect(header).toHaveAttribute('data-visible', 'true')
+    await waitFor(() => expect(controlsSpy).toHaveBeenLastCalledWith(true))
+
+    fireEvent.pointerMove(window, { clientY: 120 })
+    expect(header).toHaveAttribute('data-visible', 'false')
+    await waitFor(() => expect(controlsSpy).toHaveBeenLastCalledWith(false))
+
+    view.unmount()
+    await waitFor(() => expect(controlsSpy).toHaveBeenLastCalledWith(true))
+    useKoharuStore.setState({ reading: false, readerBorderless: false })
   })
 })

@@ -61,7 +61,7 @@ pub async fn run_agent(
         .clone()
         .context("no agent model is set in the preferences")?;
     let label = window.label().to_owned();
-    let span = tracing::info_span!("agent run", sentry.op = "agent.run", model, window = label);
+    let span = tracing::info_span!("agent run", model, window = label);
     let id = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
     let ws = app.workspace(&label);
     let mut project = ws.project.lock();

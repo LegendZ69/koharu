@@ -168,20 +168,59 @@ wrap_render_handler! {
             else {
                 return 0;
             };
-            let Ok(outer) = window.outer_position() else {
-                return 0;
-            };
-            let surface = window.surface_position();
-            let scale = window.scale_factor();
             let view = self.view.bounds().position.to_logical::<f64>(1.0);
-            let x = f64::from(outer.x + surface.x) + (view.x + f64::from(view_x)) * scale;
-            let y = f64::from(outer.y + surface.y) + (view.y + f64::from(view_y)) * scale;
-            // CEF takes device pixels, but DIPs on macOS.
             #[cfg(target_os = "macos")]
-            let (x, y) = (x / scale, y / scale);
-            *screen_x = x.round() as c_int;
-            *screen_y = y.round() as c_int;
-            1
+            {
+                // CEF passes the returned point straight to AppKit
+                // (`NSMenu popUpMenuPositioningItem:atLocation:inView:nil`),
+                // which expects global screen DIPs with a bottom-left origin.
+                use objc2_app_kit::NSView;
+                use wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
+
+                let Ok(handle) = window.window_handle() else {
+                    return 0;
+                };
+                let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+                    return 0;
+                };
+                // SAFETY: `RenderHandler::screen_point` runs on CEF's UI
+                // thread, which is the AppKit main thread while `window` is
+                // alive.
+                let screen_pt = unsafe {
+                    let ns_view = &*(appkit.ns_view.as_ptr() as *const NSView);
+                    let Some(ns_window) = ns_view.window() else {
+                        return 0;
+                    };
+                    let bounds = ns_view.bounds();
+                    let local_x = view.x + f64::from(view_x);
+                    let local_y = view.y + f64::from(view_y);
+                    let mut view_pt = bounds.origin;
+                    view_pt.x = local_x;
+                    view_pt.y = if ns_view.isFlipped() {
+                        local_y
+                    } else {
+                        bounds.size.height - local_y
+                    };
+                    let window_pt = ns_view.convertPoint_toView(view_pt, None);
+                    ns_window.convertPointToScreen(window_pt)
+                };
+                *screen_x = screen_pt.x.round() as c_int;
+                *screen_y = screen_pt.y.round() as c_int;
+                1
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let Ok(outer) = window.outer_position() else {
+                    return 0;
+                };
+                let surface = window.surface_position();
+                let scale = window.scale_factor();
+                let x = f64::from(outer.x + surface.x) + (view.x + f64::from(view_x)) * scale;
+                let y = f64::from(outer.y + surface.y) + (view.y + f64::from(view_y)) * scale;
+                *screen_x = x.round() as c_int;
+                *screen_y = y.round() as c_int;
+                1
+            }
         }
 
         fn screen_info(

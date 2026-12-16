@@ -210,14 +210,15 @@ impl App {
         self.let_go_of_clipboard();
         let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
         for ws in workspaces {
-            drop(ws.project.lock().take());
+            if let Some(project) = ws.project.lock().take() {
+                if let Some(page) = project.page {
+                    let path = project.session.lock().path().to_path_buf();
+                    self.library.save_last_page(&path, page);
+                }
+                drop(project);
+            }
         }
         self.pipeline.shutdown();
-    }
-
-    /// Captures a screenshot of the currently focused window for Sentry.
-    pub fn screenshot(&self) -> Option<Vec<u8>> {
-        self.screen(&self.active_label()).screenshot()
     }
 
     /// Current system resource snapshot (CPU, RAM, GPU/VRAM, loaded models).
@@ -458,6 +459,7 @@ impl App {
         if let Some(ref name) = project
             && let Some(owner) = self.find_project_window(name)
         {
+            self.library.touch(name);
             self.focus_window(&owner);
             return Ok(owner);
         }
@@ -533,8 +535,8 @@ impl App {
         });
     }
 
-    /// Opens dropped or system-opened `.khr` / legacy `.khrproj` projects and
-    /// imports any dropped images, archives, PDFs, or folders into window `label`.
+    /// Opens dropped or system-opened `.khr` projects and imports any dropped
+    /// images, archives, PDFs, or folders into window `label`.
     pub fn open_paths(self: &Arc<Self>, label: &str, paths: Vec<PathBuf>) -> Result<()> {
         let (projects, pages): (Vec<_>, Vec<_>) = paths
             .into_iter()
@@ -542,7 +544,6 @@ impl App {
             .partition(|file| {
                 file.extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
-                    || crate::legacy::is_legacy_project_dir(file)
             });
         let stem = |path: &Path| {
             path.file_stem()
@@ -553,10 +554,8 @@ impl App {
         };
         let mut target = label.to_owned();
         if let Some(path) = projects.last() {
-            if crate::legacy::is_legacy_project_dir(path) {
-                let (name, session) = self.library.import_legacy_dir(path)?;
-                self.open(&target, name, session)?;
-            } else if let Some(owner) = self.find_project_path_window(path) {
+            if let Some(owner) = self.find_project_path_window(path) {
+                Library::touch_path(path);
                 self.focus_window(&owner);
                 target = owner;
             } else {
@@ -583,6 +582,7 @@ impl App {
     /// other window already holds it.
     pub fn open_managed(self: &Arc<Self>, label: &str, name: String) -> Result<()> {
         if let Some(owner) = self.find_project_window(&name) {
+            self.library.touch(&name);
             self.focus_window(&owner);
             return Ok(());
         }
@@ -598,7 +598,11 @@ impl App {
         let project_id = session.id();
         let since_run = self.pipeline.next_run_id();
         let page_order: Vec<PageId> = session.project().pages().map(|page| page.id).collect();
-        let page = page_order.first().copied();
+        let page = self
+            .library
+            .last_page(session.path())
+            .filter(|saved| page_order.contains(saved))
+            .or_else(|| page_order.first().copied());
         let relay = self.relay(label.to_owned(), session.subscribe());
         let session = Arc::new(Mutex::new(session));
         ws.screen.set_canvas(Some(Canvas::new(
@@ -640,6 +644,10 @@ impl App {
         let project = ws.project.lock().take();
         ws.screen.set_canvas(None);
         if let Some(project) = project {
+            if let Some(page) = project.page {
+                let path = project.session.lock().path().to_path_buf();
+                self.library.save_last_page(&path, page);
+            }
             let project_id = project.id;
             self.pipeline.stop_project(project_id);
             self.pipeline.close(project_id);
@@ -675,6 +683,7 @@ impl App {
         target: Target,
         stages: BTreeSet<Stage>,
         config: Option<PipelineConfig>,
+        skip_completed: bool,
     ) -> Result<RunId> {
         let session = self.session(label)?;
         Ok(self.pipeline.run(
@@ -683,6 +692,7 @@ impl App {
                 target,
                 stages,
                 config,
+                skip_completed,
             },
         )?)
     }
@@ -821,10 +831,13 @@ impl App {
 
     fn settle(&self, label: &str) -> Option<Shown> {
         let ws = self.workspace(label);
-        let (session, page, facing, moved) = {
+        let (session, page, facing, moved, project_path) = {
             let mut project = ws.project.lock();
             let project = project.as_mut()?;
-            let pages = project.session.lock().project();
+            let session_guard = project.session.lock();
+            let pages = session_guard.project();
+            let path = session_guard.path().to_path_buf();
+            drop(session_guard);
             let order: Vec<PageId> = pages.pages().map(|page| page.id).collect();
             let previous = project.page;
             let missing = previous.is_none_or(|page| pages.page(page).is_err());
@@ -845,9 +858,13 @@ impl App {
                 project.page,
                 project.facing,
                 moved,
+                path,
             )
         };
         if moved {
+            if let Some(page) = page {
+                self.library.save_last_page(&project_path, page);
+            }
             self.emit_to(label, events::PAGE, page);
         }
         Some((session, page, facing))
@@ -936,6 +953,7 @@ impl App {
                         },
                         BTreeSet::from([Stage::Inpaint]),
                         None,
+                        false,
                     )
                     .map(drop),
                 Effect::Detect { page, rect } => self
@@ -944,6 +962,7 @@ impl App {
                         Target::Region { page, rect },
                         BTreeSet::from([Stage::Detect]),
                         None,
+                        false,
                     )
                     .map(drop),
             };

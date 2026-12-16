@@ -6,6 +6,7 @@ import { persist } from 'zustand/middleware'
 import type { Keys } from '@/lib/shortcuts'
 import type {
   Bounds,
+  GlassStyle,
   Grid,
   LayerId,
   Loading,
@@ -72,6 +73,8 @@ export type ReaderLayout = 'continuous' | 'single' | 'spread'
 export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
+export const DEFAULT_LIQUID_GLASS: GlassStyle = 'regular'
+
 export const DEFAULT_CANVAS_SETTINGS = {
   rulers: false,
   grid: { shown: false, snap: true, every: 100, subdivisions: 4 } as Grid,
@@ -81,6 +84,7 @@ export const DEFAULT_CANVAS_SETTINGS = {
   editScrollPages: false,
   readerLayout: 'continuous' as ReaderLayout,
   readerFit: 'width' as ReaderFit,
+  readerBorderless: false,
 } as const
 
 /** Pages still needing work for `stages`: includes undetected (`texts === 0`)
@@ -99,8 +103,107 @@ export function untranslatedPageIds(
     .map((page) => page.id)
 }
 
+const downstreamStages: Record<Stage, readonly Stage[]> = {
+  detect: ['recognize', 'inpaint', 'translate'],
+  recognize: ['translate'],
+  inpaint: [],
+  translate: [],
+}
+
+export interface RetryPlan {
+  jobIds: string[]
+  pages: PageId[]
+  stages: Stage[]
+  skipCompleted: boolean
+}
+
+/** Computes the pages and stages to retry and resume across failed runs:
+ * includes every failed page/stage, any downstream stages in the original run
+ * that depend on a failed stage, and any remaining incomplete pages/stages from
+ * runs that aborted mid-way so Retry resumes the whole run instead of stopping
+ * after a single stage. */
+export function retryPlanForJobs(
+  jobs: readonly Job[],
+  validPageIds: ReadonlySet<PageId>,
+): RetryPlan {
+  const failedJobs = jobs.filter(
+    (job) =>
+      job.state === 'failed' &&
+      (job.failed.some((id) => validPageIds.has(id)) ||
+        job.pages.some((id) => validPageIds.has(id))),
+  )
+  if (failedJobs.length === 0) {
+    return { jobIds: [], pages: [], stages: [], skipCompleted: true }
+  }
+
+  const pageSet = new Set<PageId>()
+  const stageSet = new Set<Stage>()
+  let allPairsExplicitlyFailed = true
+
+  for (const job of failedJobs) {
+    const runStages =
+      job.stages.length > 0
+        ? pipelineStages.filter((stage) => job.stages.includes(stage))
+        : job.failedStages.length > 0
+          ? job.failedStages
+          : [...pipelineStages]
+    const candidatePages = [...new Set([...job.pages, ...job.failed])].filter((id) =>
+      validPageIds.has(id),
+    )
+
+    for (const pageId of candidatePages) {
+      const pageStat = job.pageStats[pageId]
+      const pageFailedStages = runStages.filter(
+        (stage) =>
+          pageStat?.stages[stage]?.state === 'failed' ||
+          (pageStat?.stages[stage] === undefined &&
+            job.failed.includes(pageId) &&
+            job.failedStages.includes(stage)),
+      )
+      const pageIncompleteStages = runStages.filter((stage) => {
+        const step = pageStat?.stages[stage]
+        return !step || (step.state !== 'done' && step.state !== 'skipped')
+      })
+
+      if (pageFailedStages.length === 0 && pageIncompleteStages.length === 0) {
+        continue
+      }
+
+      pageSet.add(pageId)
+      for (const stage of pageIncompleteStages) {
+        stageSet.add(stage)
+        if (!pageFailedStages.includes(stage)) {
+          allPairsExplicitlyFailed = false
+        }
+      }
+      for (const failedStage of pageFailedStages) {
+        stageSet.add(failedStage)
+        for (const next of downstreamStages[failedStage]) {
+          if (runStages.includes(next)) {
+            stageSet.add(next)
+            if (!pageFailedStages.includes(next)) {
+              allPairsExplicitlyFailed = false
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const pages = [...validPageIds].filter((id) => pageSet.has(id))
+  const stages = pipelineStages.filter((stage) => stageSet.has(stage))
+  const skipCompleted = !(stages.length === 1 && allPairsExplicitlyFailed)
+
+  return {
+    jobIds: failedJobs.map((job) => String(job.id)),
+    pages,
+    stages,
+    skipCompleted,
+  }
+}
+
 export interface StepTelemetry {
-  state: 'running' | 'done' | 'failed'
+  state: 'running' | 'done' | 'skipped' | 'failed'
   startedAt: number
   endedAt: number | null
   elapsedMs: number
@@ -117,7 +220,7 @@ export interface BatchTelemetry {
   stage: Stage
   pages: PageId[]
   model: string
-  state: 'running' | 'done' | 'split'
+  state: 'running' | 'done' | 'split' | 'failed' | 'stopped'
   startedAt: number
   endedAt: number | null
   elapsedMs: number
@@ -129,6 +232,7 @@ export interface BatchTelemetry {
 export interface StageTelemetry {
   total: number
   completed: number
+  skipped: number
   failed: number
   active: number
   elapsedMs: number
@@ -236,10 +340,16 @@ interface KoharuStore {
   galleryOpen: boolean
   /** Whether the main window reads the open project, not edits it. */
   reading: boolean
+  /** Liquid Glass material style across window chrome and floating overlays. */
+  liquidGlass: GlassStyle
+  /** Last remembered Read/Edit mode per project name. */
+  projectReadingModes: Record<string, boolean>
   /** How pages are laid out in Read mode (continuous vertical scroll by default). */
   readerLayout: ReaderLayout
   /** How pages fit the viewport in Read mode (fit width by default). */
   readerFit: ReaderFit
+  /** Whether Read mode hides the top title bar and window chrome edge-to-edge until hovered. */
+  readerBorderless: boolean
   /** Whether Edit mode opens and switches pages fitted to canvas width by default. */
   editFitWidth: boolean
   /** Whether scrolling past a page's top or bottom edge advances pages in Edit mode. */
@@ -266,8 +376,13 @@ interface KoharuStore {
   setHistoryOpen: (open: boolean) => void
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
+  setLiquidGlass: (style: GlassStyle) => void
+  setProjectReadingMode: (projectName: string, reading: boolean) => void
+  forgetProjectReadingMode: (projectName: string) => void
+  renameProjectReadingMode: (from: string, to: string) => void
   setReaderLayout: (layout: ReaderLayout) => void
   setReaderFit: (fit: ReaderFit) => void
+  setReaderBorderless: (borderless: boolean) => void
   setEditFitWidth: (fitWidth: boolean) => void
   setEditScrollPages: (scrollPages: boolean) => void
   setExportCbzFormat: (format: ExportImageChoice) => void
@@ -319,8 +434,11 @@ export const useKoharuStore = create<KoharuStore>()(
       historyOpen: false,
       galleryOpen: false,
       reading: false,
+      liquidGlass: DEFAULT_LIQUID_GLASS,
+      projectReadingModes: {},
       readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
       readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+      readerBorderless: DEFAULT_CANVAS_SETTINGS.readerBorderless,
       editFitWidth: DEFAULT_CANVAS_SETTINGS.editFitWidth,
       editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
       exportCbzFormat: 'png',
@@ -346,8 +464,30 @@ export const useKoharuStore = create<KoharuStore>()(
       setHistoryOpen: (historyOpen) => set({ historyOpen }),
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
+      setLiquidGlass: (liquidGlass) => set({ liquidGlass }),
+      setProjectReadingMode: (projectName, reading) =>
+        set((state) => ({
+          reading,
+          projectReadingModes: { ...state.projectReadingModes, [projectName]: reading },
+        })),
+      forgetProjectReadingMode: (projectName) =>
+        set((state) => {
+          if (!(projectName in state.projectReadingModes)) return state
+          const next = { ...state.projectReadingModes }
+          delete next[projectName]
+          return { projectReadingModes: next }
+        }),
+      renameProjectReadingMode: (from, to) =>
+        set((state) => {
+          if (!(from in state.projectReadingModes)) return state
+          const next = { ...state.projectReadingModes }
+          next[to] = next[from]
+          delete next[from]
+          return { projectReadingModes: next }
+        }),
       setReaderLayout: (readerLayout) => set({ readerLayout }),
       setReaderFit: (readerFit) => set({ readerFit }),
+      setReaderBorderless: (readerBorderless) => set({ readerBorderless }),
       setEditFitWidth: (editFitWidth) => set({ editFitWidth }),
       setEditScrollPages: (editScrollPages) => set({ editScrollPages }),
       setExportCbzFormat: (exportCbzFormat) => set({ exportCbzFormat }),
@@ -370,6 +510,7 @@ export const useKoharuStore = create<KoharuStore>()(
           editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
           readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
           readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+          readerBorderless: DEFAULT_CANVAS_SETTINGS.readerBorderless,
         })),
       resetAllWorkspaceSettings: () =>
         set({
@@ -381,11 +522,13 @@ export const useKoharuStore = create<KoharuStore>()(
           grid: { ...DEFAULT_CANVAS_SETTINGS.grid },
           canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
           customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
+          liquidGlass: DEFAULT_LIQUID_GLASS,
           shortcuts: {},
           processingScope: 'project',
           processingStages: [...pipelineStages],
           readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
           readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
+          readerBorderless: DEFAULT_CANVAS_SETTINGS.readerBorderless,
           editFitWidth: DEFAULT_CANVAS_SETTINGS.editFitWidth,
           editScrollPages: DEFAULT_CANVAS_SETTINGS.editScrollPages,
           exportCbzFormat: 'png',
@@ -418,16 +561,19 @@ export const useKoharuStore = create<KoharuStore>()(
         grid,
         canvasColor,
         customCanvasColor,
+        liquidGlass,
         shortcuts,
         processingScope,
         processingStages,
         galleryOpen,
         readerLayout,
         readerFit,
+        readerBorderless,
         editFitWidth,
         editScrollPages,
         exportCbzFormat,
         exportQuality,
+        projectReadingModes,
       }) => ({
         tool,
         brush,
@@ -437,16 +583,19 @@ export const useKoharuStore = create<KoharuStore>()(
         grid,
         canvasColor,
         customCanvasColor,
+        liquidGlass,
         shortcuts,
         processingScope,
         processingStages,
         galleryOpen,
         readerLayout,
         readerFit,
+        readerBorderless,
         editFitWidth,
         editScrollPages,
         exportCbzFormat,
         exportQuality,
+        projectReadingModes,
       }),
     },
   ),
@@ -501,6 +650,7 @@ function emptyStageTelemetry(total: number): StageTelemetry {
   return {
     total,
     completed: 0,
+    skipped: 0,
     failed: 0,
     active: 0,
     elapsedMs: 0,
@@ -557,9 +707,11 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     case 'queued': {
       const pages = event.pages ?? []
       const stages = event.stages ?? []
+      const stageSteps = event.stage_steps ?? {}
       const stageStats: Partial<Record<Stage, StageTelemetry>> = {}
       for (const stage of stages) {
-        stageStats[stage] = emptyStageTelemetry(pages.length)
+        const stageTotal = stageSteps[stage] ?? pages.length
+        stageStats[stage] = emptyStageTelemetry(stageTotal)
       }
       const pageStats: Record<string, PageTelemetry> = {}
       for (const page of pages) {
@@ -697,15 +849,16 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       const activeEntry = current.active[key]
       const active = { ...current.active }
       delete active[key]
+      const skipped = Boolean(event.skipped)
       const elapsedMs = event.elapsed_ms ?? 0
       const queueWaitMs = event.queue_wait_ms ?? 0
       const inferenceMs = event.inference_ms ?? 0
       const resources = event.resources ?? null
       const tokens = event.tokens ?? null
       const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
-      // Smooth EWMA for stable ETA estimates; ignore 0ms skipped pages when another estimate exists.
+      // Smooth EWMA for stable ETA estimates; ignore skipped/0ms pages when another estimate exists.
       const ewmaMs =
-        elapsedMs > 0
+        !skipped && elapsedMs > 0
           ? prevStage.ewmaMs == null
             ? elapsedMs
             : prevStage.ewmaMs * 0.7 + elapsedMs * 0.3
@@ -716,7 +869,8 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         resources?.cpu_percent != null ? prevStage.cpuSamples + 1 : prevStage.cpuSamples
       const nextStage: StageTelemetry = {
         ...prevStage,
-        completed: prevStage.completed + 1,
+        completed: prevStage.completed + (skipped ? 0 : 1),
+        skipped: prevStage.skipped + (skipped ? 1 : 0),
         active: Math.max(0, prevStage.active - (activeEntry ? 1 : 0)),
         elapsedMs: prevStage.elapsedMs + elapsedMs,
         queueWaitMs: prevStage.queueWaitMs + queueWaitMs,
@@ -739,7 +893,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         stages: {
           ...prevPage.stages,
           [event.stage]: {
-            state: 'done',
+            state: skipped ? 'skipped' : 'done',
             startedAt: activeEntry?.startedAt ?? Math.max(0, now - elapsedMs),
             endedAt: now,
             elapsedMs,
@@ -808,12 +962,62 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       const { outcome } = event
       const ended = outcome.kind === 'failed' ? failed(current, outcome) : current
       const elapsedMs = event.elapsed_ms ?? Math.max(0, now - current.startedAt)
+      // Clear any in-flight stage, batch, and page markers so terminated runs
+      // never show stuck pulsing dots or spinning loaders.
+      const stageStats: Partial<Record<Stage, StageTelemetry>> = {}
+      for (const [stage, stat] of Object.entries(ended.stageStats) as [Stage, StageTelemetry][]) {
+        stageStats[stage] = stat.active > 0 ? { ...stat, active: 0 } : stat
+      }
+      const batches = ended.batches.map((batch): BatchTelemetry => {
+        if (batch.state !== 'running') return batch
+        return {
+          ...batch,
+          state:
+            outcome.kind === 'failed' ? 'failed' : outcome.kind === 'stopped' ? 'stopped' : 'done',
+          endedAt: now,
+          elapsedMs: Math.max(0, now - batch.startedAt),
+        }
+      })
+      const pageStats: Record<string, PageTelemetry> = {}
+      for (const [pageId, stat] of Object.entries(ended.pageStats)) {
+        let changed = false
+        const stages: Partial<Record<Stage, StepTelemetry>> = {}
+        for (const [stage, step] of Object.entries(stat.stages) as [Stage, StepTelemetry][]) {
+          if (step.state !== 'running') {
+            stages[stage] = step
+            continue
+          }
+          changed = true
+          if (outcome.kind === 'failed' && outcome.stage === stage) {
+            stages[stage] = {
+              ...step,
+              state: 'failed',
+              endedAt: now,
+              elapsedMs: Math.max(0, now - step.startedAt),
+              error: step.error ?? outcome.reason,
+            }
+          } else if (outcome.kind === 'done') {
+            stages[stage] = {
+              ...step,
+              state: 'done',
+              endedAt: now,
+              elapsedMs: Math.max(0, now - step.startedAt),
+            }
+          }
+          // Interrupted stages on a stopped/aborted run drop back to unrun so
+          // retry/resume knows they still need to execute.
+        }
+        pageStats[pageId] = changed ? { ...stat, stages } : stat
+      }
       return {
         ...ended,
         state: ended.failed.length > 0 ? 'failed' : outcome.kind,
         endedAt: now,
         elapsedMs,
         active: {},
+        stageStats,
+        batches,
+        pageStats,
         peakRamBytes: event.peak_ram_bytes ?? current.peakRamBytes,
         peakVramBytes: event.peak_vram_bytes ?? current.peakVramBytes,
         avgCpuPercent: event.avg_cpu_percent ?? current.avgCpuPercent,
@@ -840,7 +1044,7 @@ export function estimateJobEtaMs(
   for (const stage of job.stages) {
     const stat = job.stageStats[stage]
     if (!stat) continue
-    const done = stat.completed + stat.failed
+    const done = stat.completed + stat.skipped + stat.failed
     const remaining = Math.max(0, stat.total - done)
     if (remaining === 0) {
       perStageMs[stage] = 0

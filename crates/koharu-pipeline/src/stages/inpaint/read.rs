@@ -79,11 +79,7 @@ fn cleanups(
     let cleaned: Vec<LayerId> = member
         .blocks(&project)
         .into_iter()
-        .filter(|(_, block)| {
-            !block.cleanup.locked
-                && (!member.translated_only
-                    || (block.cleanup.visible && block.translation.is_some()))
-        })
+        .filter(|(_, block)| !block.cleanup.locked)
         .map(|(id, _)| id)
         .collect();
     let mut cleanups = Vec::new();
@@ -305,7 +301,6 @@ mod tests {
             page,
             index: 0,
             blocks: None,
-            translated_only: false,
             session: Arc::new(Mutex::new(session)),
             cancel: CancellationToken::new(),
             started: Default::default(),

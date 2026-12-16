@@ -54,12 +54,9 @@ impl IpcResponse for Bytes {
     }
 }
 
-/// Every command, each run inside a span continuing the trace its
-/// `sentry-trace` header carries: the interface's span of that call. Tauri
-/// runs an async command's future inside a span of its own, made under
-/// this one.
+/// Every command the interface invokes.
 pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static {
-    let commands: fn(Invoke<CefRuntime>) -> bool = tauri::generate_handler![
+    tauri::generate_handler![
         project::list_projects,
         project::create,
         project::create_from_import,
@@ -70,6 +67,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         project::duplicate_project,
         project::reveal_project,
         project::open_in_mangayomi,
+        project::open_in_anymex,
         project::open_paths,
         project::close,
         project::get_open_project,
@@ -137,6 +135,9 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         canvas::nudge,
         processing::fill,
         canvas::deselect,
+        canvas::set_window_controls_visible,
+        canvas::set_window_glass,
+        canvas::set_glass_regions,
         canvas::capture,
         updates::get_build_info,
         updates::check_updates,
@@ -151,23 +152,7 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         resources::get_system_resources,
         #[cfg(debug_assertions)]
         debug::debug_pointer,
-    ];
-    move |invoke: Invoke<CefRuntime>| {
-        let message = &invoke.message;
-        let trace = message
-            .headers()
-            .get("sentry-trace")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let _span = tracing::info_span!(
-            "command",
-            sentry.name = message.command(),
-            sentry.op = "command",
-            sentry.trace = trace,
-        )
-        .entered();
-        commands(invoke)
-    }
+    ]
 }
 
 /// Every command's signature, for the bindings; the same commands as
@@ -184,6 +169,7 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         project::duplicate_project,
         project::reveal_project,
         project::open_in_mangayomi,
+        project::open_in_anymex,
         project::open_paths,
         project::close,
         project::get_open_project,
@@ -251,6 +237,9 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         canvas::nudge,
         processing::fill,
         canvas::deselect,
+        canvas::set_window_controls_visible,
+        canvas::set_window_glass,
+        canvas::set_glass_regions,
         updates::get_build_info,
         updates::check_updates,
         updates::install_update,

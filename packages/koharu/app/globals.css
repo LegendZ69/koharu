@@ -32,6 +32,8 @@
   --surface-floating: #ffffff;
   --surface-well: #f2f2f2;
   --surface-canvas: #ffffff;
+  --surface-sheet: var(--surface-canvas);
+  --surface-ruler: var(--surface-toolbar);
   --workspace-background-rgb: 255 255 255;
   --shadow-titlebar: 0 1px 0 rgb(125 45 59 / 0.08), 0 4px 16px rgb(125 45 59 / 0.05);
   --shadow-panel: 0 1px 2px rgb(17 17 17 / 0.06), 0 10px 28px rgb(17 17 17 / 0.06);
@@ -125,6 +127,223 @@ html:lang(wuu) {
   --shadow-content: -1px -1px 0 rgb(255 255 255 / 0.08);
   --shadow-toolrail: 0 0 0 1px rgb(255 255 255 / 0.12);
   --shadow-floating: 0 0 0 1px rgb(255 255 255 / 0.12), 0 12px 32px rgb(0 0 0 / 0.85);
+}
+
+/* Liquid Glass material tokens: layered over macOS NSGlassEffectView for window chrome
+   and over the wgpu canvas refraction pass for floating surfaces. Canvas artwork stays
+   100% opaque via `--surface-canvas`. */
+html[data-glass='regular'] {
+  --card: rgb(255 255 255 / 62%);
+  --popover: rgb(255 255 255 / 68%);
+  --secondary: rgb(255 255 255 / 50%);
+  --muted: rgb(255 255 255 / 46%);
+  --accent: rgb(216 91 106 / 16%);
+  --border: rgb(17 17 17 / 12%);
+  --input: rgb(17 17 17 / 16%);
+  --surface-titlebar: rgb(255 246 248 / 44%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(255 255 255 / 58%);
+  --surface-panel: rgb(255 255 255 / 56%);
+  --surface-floating: rgb(255 255 255 / 64%);
+  --surface-well: rgb(255 255 255 / 48%);
+  --surface-sheet: rgb(255 255 255 / 44%);
+  --surface-ruler: rgb(255 255 255 / 82%);
+  --glass-border: rgb(255 255 255 / 68%);
+  --glass-divider: rgb(17 17 17 / 10%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 88%), inset 0 0 0 0.5px rgb(255 255 255 / 55%),
+    inset 0 -1px 0 0 rgb(17 17 17 / 6%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 46%) 0%,
+    rgb(255 255 255 / 10%) 44%,
+    rgb(255 255 255 / 22%) 100%
+  );
+  --glass-backdrop: blur(24px) saturate(185%) brightness(1.03);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 55%), 0 4px 16px rgb(125 45 59 / 0.06);
+  --shadow-panel: var(--glass-rim), 0 8px 28px rgb(17 17 17 / 0.09), 0 1px 3px rgb(17 17 17 / 0.06);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 65%), -1px -1px 12px rgb(17 17 17 / 0.06);
+  --shadow-toolrail:
+    var(--glass-rim), 0 10px 28px rgb(17 17 17 / 0.14), 0 2px 6px rgb(17 17 17 / 0.08);
+  --shadow-floating:
+    var(--glass-rim), 0 16px 40px rgb(17 17 17 / 0.18), 0 3px 10px rgb(17 17 17 / 0.09);
+}
+
+html[data-glass='clear'] {
+  --card: rgb(255 255 255 / 38%);
+  --popover: rgb(255 255 255 / 46%);
+  --secondary: rgb(255 255 255 / 30%);
+  --muted: rgb(255 255 255 / 28%);
+  --accent: rgb(216 91 106 / 18%);
+  --border: rgb(17 17 17 / 13%);
+  --input: rgb(17 17 17 / 18%);
+  --surface-titlebar: rgb(255 248 250 / 22%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(255 255 255 / 36%);
+  --surface-panel: rgb(255 255 255 / 34%);
+  --surface-floating: rgb(255 255 255 / 40%);
+  --surface-well: rgb(255 255 255 / 30%);
+  --surface-sheet: rgb(255 255 255 / 22%);
+  --surface-ruler: rgb(255 255 255 / 72%);
+  --glass-border: rgb(255 255 255 / 78%);
+  --glass-divider: rgb(17 17 17 / 11%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 95%), inset 0 0 0 0.5px rgb(255 255 255 / 68%),
+    inset 0 -1px 0 0 rgb(17 17 17 / 8%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 54%) 0%,
+    rgb(255 255 255 / 6%) 40%,
+    rgb(255 255 255 / 24%) 100%
+  );
+  --glass-backdrop: blur(12px) saturate(160%) brightness(1.02);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 60%), 0 4px 14px rgb(125 45 59 / 0.05);
+  --shadow-panel: var(--glass-rim), 0 8px 26px rgb(17 17 17 / 0.08), 0 1px 3px rgb(17 17 17 / 0.05);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 72%), -1px -1px 12px rgb(17 17 17 / 0.05);
+  --shadow-toolrail:
+    var(--glass-rim), 0 10px 28px rgb(17 17 17 / 0.14), 0 2px 6px rgb(17 17 17 / 0.08);
+  --shadow-floating:
+    var(--glass-rim), 0 16px 40px rgb(17 17 17 / 0.18), 0 3px 10px rgb(17 17 17 / 0.09);
+}
+
+html.dark[data-glass='regular'] {
+  --card: rgb(18 18 22 / 60%);
+  --popover: rgb(22 22 26 / 68%);
+  --secondary: rgb(255 255 255 / 9%);
+  --muted: rgb(255 255 255 / 8%);
+  --accent: rgb(240 123 137 / 22%);
+  --border: rgb(255 255 255 / 14%);
+  --input: rgb(255 255 255 / 18%);
+  --surface-titlebar: rgb(18 13 16 / 46%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(14 14 17 / 60%);
+  --surface-panel: rgb(16 16 20 / 56%);
+  --surface-floating: rgb(22 22 27 / 64%);
+  --surface-well: rgb(255 255 255 / 8%);
+  --surface-sheet: rgb(12 12 15 / 44%);
+  --surface-ruler: rgb(14 14 17 / 82%);
+  --glass-border: rgb(255 255 255 / 20%);
+  --glass-divider: rgb(255 255 255 / 10%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 24%), inset 0 0 0 0.5px rgb(255 255 255 / 11%),
+    inset 0 -1px 0 0 rgb(0 0 0 / 32%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 12%) 0%,
+    rgb(255 255 255 / 2%) 42%,
+    rgb(255 255 255 / 6%) 100%
+  );
+  --glass-backdrop: blur(24px) saturate(185%) brightness(1.06);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 10%), 0 4px 16px rgb(0 0 0 / 0.28);
+  --shadow-panel: var(--glass-rim), 0 10px 30px rgb(0 0 0 / 0.44), 0 1px 3px rgb(0 0 0 / 0.32);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 14%), -1px -1px 14px rgb(0 0 0 / 0.34);
+  --shadow-toolrail: var(--glass-rim), 0 12px 30px rgb(0 0 0 / 0.48), 0 2px 8px rgb(0 0 0 / 0.32);
+  --shadow-floating: var(--glass-rim), 0 18px 44px rgb(0 0 0 / 0.58), 0 3px 10px rgb(0 0 0 / 0.38);
+}
+
+html.dark[data-glass='clear'] {
+  --card: rgb(18 18 22 / 40%);
+  --popover: rgb(18 18 24 / 54%);
+  --secondary: rgb(255 255 255 / 8%);
+  --muted: rgb(255 255 255 / 7%);
+  --accent: rgb(240 123 137 / 24%);
+  --border: rgb(255 255 255 / 16%);
+  --input: rgb(255 255 255 / 20%);
+  --surface-titlebar: rgb(18 13 16 / 24%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(14 14 17 / 38%);
+  --surface-panel: rgb(16 16 20 / 36%);
+  --surface-floating: rgb(18 18 24 / 50%);
+  --surface-well: rgb(255 255 255 / 7%);
+  --surface-sheet: rgb(12 12 15 / 22%);
+  --surface-ruler: rgb(14 14 17 / 72%);
+  --glass-border: rgb(255 255 255 / 26%);
+  --glass-divider: rgb(255 255 255 / 12%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 32%), inset 0 0 0 0.5px rgb(255 255 255 / 15%),
+    inset 0 -1px 0 0 rgb(0 0 0 / 34%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 16%) 0%,
+    rgb(255 255 255 / 2%) 40%,
+    rgb(255 255 255 / 8%) 100%
+  );
+  --glass-backdrop: blur(12px) saturate(160%) brightness(1.04);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 12%), 0 4px 16px rgb(0 0 0 / 0.24);
+  --shadow-panel: var(--glass-rim), 0 10px 28px rgb(0 0 0 / 0.4), 0 1px 3px rgb(0 0 0 / 0.28);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 18%), -1px -1px 14px rgb(0 0 0 / 0.3);
+  --shadow-toolrail: var(--glass-rim), 0 12px 30px rgb(0 0 0 / 0.46), 0 2px 8px rgb(0 0 0 / 0.3);
+  --shadow-floating: var(--glass-rim), 0 18px 44px rgb(0 0 0 / 0.54), 0 3px 10px rgb(0 0 0 / 0.34);
+}
+
+html.oled[data-glass='regular'] {
+  --card: rgb(0 0 0 / 66%);
+  --popover: rgb(6 6 8 / 72%);
+  --secondary: rgb(255 255 255 / 7%);
+  --muted: rgb(255 255 255 / 6%);
+  --accent: rgb(240 123 137 / 22%);
+  --border: rgb(255 255 255 / 14%);
+  --input: rgb(255 255 255 / 18%);
+  --surface-titlebar: rgb(0 0 0 / 54%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(0 0 0 / 66%);
+  --surface-panel: rgb(0 0 0 / 62%);
+  --surface-floating: rgb(6 6 8 / 70%);
+  --surface-well: rgb(255 255 255 / 6%);
+  --surface-sheet: rgb(0 0 0 / 50%);
+  --surface-ruler: rgb(0 0 0 / 84%);
+  --glass-border: rgb(255 255 255 / 22%);
+  --glass-divider: rgb(255 255 255 / 10%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 26%), inset 0 0 0 0.5px rgb(255 255 255 / 12%),
+    inset 0 -1px 0 0 rgb(0 0 0 / 50%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 11%) 0%,
+    rgb(255 255 255 / 1%) 42%,
+    rgb(255 255 255 / 5%) 100%
+  );
+  --glass-backdrop: blur(24px) saturate(185%) brightness(1.04);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 10%);
+  --shadow-panel: var(--glass-rim), 0 10px 30px rgb(0 0 0 / 0.62);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 15%), -1px -1px 12px rgb(0 0 0 / 0.5);
+  --shadow-toolrail: var(--glass-rim), 0 12px 32px rgb(0 0 0 / 0.68);
+  --shadow-floating: var(--glass-rim), 0 18px 46px rgb(0 0 0 / 0.78);
+}
+
+html.oled[data-glass='clear'] {
+  --card: rgb(0 0 0 / 44%);
+  --popover: rgb(6 6 8 / 58%);
+  --secondary: rgb(255 255 255 / 6%);
+  --muted: rgb(255 255 255 / 5%);
+  --accent: rgb(240 123 137 / 24%);
+  --border: rgb(255 255 255 / 16%);
+  --input: rgb(255 255 255 / 20%);
+  --surface-titlebar: rgb(0 0 0 / 28%);
+  --surface-sidebar: var(--surface-titlebar);
+  --surface-toolbar: rgb(0 0 0 / 42%);
+  --surface-panel: rgb(0 0 0 / 40%);
+  --surface-floating: rgb(6 6 8 / 54%);
+  --surface-well: rgb(255 255 255 / 5%);
+  --surface-sheet: rgb(0 0 0 / 26%);
+  --surface-ruler: rgb(0 0 0 / 74%);
+  --glass-border: rgb(255 255 255 / 28%);
+  --glass-divider: rgb(255 255 255 / 12%);
+  --glass-rim:
+    inset 0 1px 0 0 rgb(255 255 255 / 34%), inset 0 0 0 0.5px rgb(255 255 255 / 16%),
+    inset 0 -1px 0 0 rgb(0 0 0 / 50%);
+  --glass-sheen: linear-gradient(
+    165deg,
+    rgb(255 255 255 / 15%) 0%,
+    rgb(255 255 255 / 1%) 40%,
+    rgb(255 255 255 / 7%) 100%
+  );
+  --glass-backdrop: blur(12px) saturate(160%) brightness(1.02);
+  --shadow-titlebar: 0 1px 0 rgb(255 255 255 / 12%);
+  --shadow-panel: var(--glass-rim), 0 10px 28px rgb(0 0 0 / 0.56);
+  --shadow-content: inset 1px 1px 0 rgb(255 255 255 / 18%), -1px -1px 12px rgb(0 0 0 / 0.44);
+  --shadow-toolrail: var(--glass-rim), 0 12px 32px rgb(0 0 0 / 0.62);
+  --shadow-floating: var(--glass-rim), 0 18px 46px rgb(0 0 0 / 0.72);
 }
 
 @layer base {
@@ -255,6 +474,11 @@ html:lang(wuu) {
 
   [data-slot='popover-content'],
   [data-slot='dropdown-menu-content'],
+  [data-slot='dropdown-menu-sub-content'],
+  [data-slot='menubar-content'],
+  [data-slot='menubar-sub-content'],
+  [data-slot='context-menu-content'],
+  [data-slot='context-menu-sub-content'],
   [data-slot='select-content'],
   [data-slot='dialog-content'],
   [data-slot='alert-dialog-content'],
@@ -273,6 +497,168 @@ html:lang(wuu) {
   .react-colorful__last-control {
     border-radius: var(--radius-md);
   }
+}
+
+/* Unlayered so Liquid Glass surfaces cleanly override Tailwind v4 utility defaults
+   (bg-popover, shadow-sm, border-border/50) only when data-glass is active. */
+html[data-glass='regular'] .liquid-glass-surface,
+html[data-glass='clear'] .liquid-glass-surface,
+html[data-glass='regular'] [data-slot='popover-content'],
+html[data-glass='clear'] [data-slot='popover-content'],
+html[data-glass='regular'] [data-slot='dropdown-menu-content'],
+html[data-glass='clear'] [data-slot='dropdown-menu-content'],
+html[data-glass='regular'] [data-slot='dropdown-menu-sub-content'],
+html[data-glass='clear'] [data-slot='dropdown-menu-sub-content'],
+html[data-glass='regular'] [data-slot='menubar-content'],
+html[data-glass='clear'] [data-slot='menubar-content'],
+html[data-glass='regular'] [data-slot='menubar-sub-content'],
+html[data-glass='clear'] [data-slot='menubar-sub-content'],
+html[data-glass='regular'] [data-slot='context-menu-content'],
+html[data-glass='clear'] [data-slot='context-menu-content'],
+html[data-glass='regular'] [data-slot='context-menu-sub-content'],
+html[data-glass='clear'] [data-slot='context-menu-sub-content'],
+html[data-glass='regular'] [data-slot='select-content'],
+html[data-glass='clear'] [data-slot='select-content'],
+html[data-glass='regular'] [data-slot='dialog-content'],
+html[data-glass='clear'] [data-slot='dialog-content'],
+html[data-glass='regular'] [data-slot='alert-dialog-content'],
+html[data-glass='clear'] [data-slot='alert-dialog-content'],
+html[data-glass='regular'] [data-slot='toast'],
+html[data-glass='clear'] [data-slot='toast'] {
+  background-color: var(--surface-floating);
+  background-image: var(--glass-sheen);
+  border-color: var(--glass-border);
+  box-shadow: var(--shadow-floating);
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+}
+
+html[data-glass='regular'] .liquid-glass-card,
+html[data-glass='clear'] .liquid-glass-card {
+  background-color: var(--surface-panel);
+  background-image: var(--glass-sheen);
+  border-color: var(--glass-border);
+  box-shadow: var(--shadow-panel);
+  backdrop-filter: var(--glass-backdrop);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+}
+
+html.dark[data-glass='clear'] .liquid-glass-surface,
+html.oled[data-glass='clear'] .liquid-glass-surface {
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.42);
+}
+
+html[data-glass='regular'] [data-slot='tooltip-content'],
+html[data-glass='clear'] [data-slot='tooltip-content'] {
+  background-color: rgb(22 22 26 / 84%);
+  color: #fafafa;
+  border: 1px solid rgb(255 255 255 / 18%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 22%),
+    0 8px 22px rgb(0 0 0 / 0.28);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+}
+
+html[data-glass='regular'] [data-slot='tooltip-arrow'],
+html[data-glass='clear'] [data-slot='tooltip-arrow'] {
+  background-color: rgb(22 22 26 / 84%);
+  fill: rgb(22 22 26 / 84%);
+}
+
+html[data-glass='regular'] [data-slot='dialog-footer'],
+html[data-glass='clear'] [data-slot='dialog-footer'],
+html[data-glass='regular'] [data-slot='alert-dialog-footer'],
+html[data-glass='clear'] [data-slot='alert-dialog-footer'] {
+  background-color: var(--surface-well);
+  border-top-color: var(--glass-divider);
+}
+
+html[data-glass='regular'] [data-slot='dialog-overlay'],
+html[data-glass='clear'] [data-slot='dialog-overlay'],
+html[data-glass='regular'] [data-slot='alert-dialog-overlay'],
+html[data-glass='clear'] [data-slot='alert-dialog-overlay'] {
+  background-color: rgb(0 0 0 / 18%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+html[data-glass='regular'] [data-slot='toggle-group'],
+html[data-glass='clear'] [data-slot='toggle-group'] {
+  background-color: var(--surface-well);
+  border-color: var(--glass-border);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 24%);
+}
+
+html.dark[data-glass='regular'] [data-slot='toggle-group'],
+html.dark[data-glass='clear'] [data-slot='toggle-group'],
+html.oled[data-glass='regular'] [data-slot='toggle-group'],
+html.oled[data-glass='clear'] [data-slot='toggle-group'] {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+}
+
+html[data-glass='regular'] [data-slot='input'],
+html[data-glass='clear'] [data-slot='input'],
+html[data-glass='regular'] [data-slot='textarea'],
+html[data-glass='clear'] [data-slot='textarea'],
+html[data-glass='regular'] [data-slot='select-trigger'],
+html[data-glass='clear'] [data-slot='select-trigger'] {
+  background-color: var(--surface-well);
+  border-color: var(--glass-border);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 20%);
+}
+
+html.dark[data-glass='regular'] [data-slot='input'],
+html.dark[data-glass='clear'] [data-slot='input'],
+html.dark[data-glass='regular'] [data-slot='textarea'],
+html.dark[data-glass='clear'] [data-slot='textarea'],
+html.dark[data-glass='regular'] [data-slot='select-trigger'],
+html.dark[data-glass='clear'] [data-slot='select-trigger'],
+html.oled[data-glass='regular'] [data-slot='input'],
+html.oled[data-glass='clear'] [data-slot='input'],
+html.oled[data-glass='regular'] [data-slot='textarea'],
+html.oled[data-glass='clear'] [data-slot='textarea'],
+html.oled[data-glass='regular'] [data-slot='select-trigger'],
+html.oled[data-glass='clear'] [data-slot='select-trigger'] {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%);
+}
+
+html[data-glass='regular'] [data-slot='button'][data-variant='default'],
+html[data-glass='clear'] [data-slot='button'][data-variant='default'],
+html[data-glass='regular'] [data-slot='toggle-group-item'][aria-pressed='true'],
+html[data-glass='clear'] [data-slot='toggle-group-item'][aria-pressed='true'] {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 38%),
+    0 1px 4px rgb(17 17 17 / 0.14);
+}
+
+html[data-glass='regular'] [data-slot='button'][data-variant='outline'],
+html[data-glass='clear'] [data-slot='button'][data-variant='outline'] {
+  background-color: var(--surface-well);
+  border-color: var(--glass-border);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 28%);
+}
+
+html.dark[data-glass='regular'] [data-slot='button'][data-variant='outline'],
+html.dark[data-glass='clear'] [data-slot='button'][data-variant='outline'],
+html.oled[data-glass='regular'] [data-slot='button'][data-variant='outline'],
+html.oled[data-glass='clear'] [data-slot='button'][data-variant='outline'] {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 12%);
+}
+
+html[data-glass='regular'] [data-slot='menubar-trigger']:hover,
+html[data-glass='clear'] [data-slot='menubar-trigger']:hover,
+html[data-glass='regular'] [data-slot='menubar-trigger'][aria-expanded='true'],
+html[data-glass='clear'] [data-slot='menubar-trigger'][aria-expanded='true'] {
+  background-color: var(--surface-well);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%);
+}
+
+html[data-glass='regular'] [data-slot='select-scroll-up-button'],
+html[data-glass='clear'] [data-slot='select-scroll-up-button'],
+html[data-glass='regular'] [data-slot='select-scroll-down-button'],
+html[data-glass='clear'] [data-slot='select-scroll-down-button'] {
+  background-color: transparent;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -652,4 +652,94 @@ mod tests {
         assert_eq!(copy_stats.pages, 2);
         assert!(copy_stats.exported_at_ms.is_none());
     }
+
+    #[test]
+    fn inspect_and_stats_exclude_textless_pages_from_completed_until_texts_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("textless.khr");
+        let block_id;
+        {
+            let mut session = Session::create(&path, Meta::default()).expect("create");
+            let change = session
+                .apply(Edit {
+                    label: "setup".to_owned(),
+                    ops: vec![
+                        serde_json::from_value(json!({
+                            "op": "add_page",
+                            "id": "$p1",
+                            "index": 0,
+                            "size": { "width": 100, "height": 100 }
+                        }))
+                        .unwrap(),
+                        serde_json::from_value(json!({
+                            "op": "add_page",
+                            "id": "$p2",
+                            "index": 1,
+                            "size": { "width": 100, "height": 100 }
+                        }))
+                        .unwrap(),
+                        // Textless page has a detected panel layer but zero text blocks.
+                        serde_json::from_value(json!({
+                            "op": "add_layer",
+                            "page": "$p1",
+                            "index": 0,
+                            "layer": {
+                                "kind": "panel",
+                                "outline": "M0 0 L10 0 L10 10 L0 10 Z"
+                            }
+                        }))
+                        .unwrap(),
+                        // Second page has an untranslated text block.
+                        serde_json::from_value(json!({
+                            "op": "add_layer",
+                            "page": "$p2",
+                            "index": 0,
+                            "layer": {
+                                "kind": "block",
+                                "source": { "content": "テスト" }
+                            }
+                        }))
+                        .unwrap(),
+                    ],
+                })
+                .expect("apply");
+            block_id = match change.created[3] {
+                Created::Layer { id, .. } => id,
+                _ => panic!("expected block layer"),
+            };
+
+            let stats = session.stats().expect("stats");
+            assert_eq!(stats.pages, 2);
+            assert_eq!(stats.total_texts, 1);
+            assert_eq!(stats.translated_texts, 0);
+            assert_eq!(
+                stats.completed_pages, 0,
+                "textless pages must not report translated pages while texts remain untranslated"
+            );
+        }
+
+        let inspected = Session::inspect(&path).expect("inspect");
+        assert_eq!(inspected.total_texts, 1);
+        assert_eq!(inspected.translated_texts, 0);
+        assert_eq!(inspected.completed_pages, 0);
+
+        // Once the single text block is translated, both pages count as complete.
+        {
+            let mut session = Session::open(&path, Meta::default()).expect("reopen");
+            session
+                .apply(Edit {
+                    label: "translate".to_owned(),
+                    ops: vec![Op::SetText {
+                        layer: block_id.into(),
+                        text: "Test".to_owned(),
+                    }],
+                })
+                .expect("translate");
+            let stats = session.stats().expect("stats after translate");
+            assert_eq!(stats.translated_texts, 1);
+            assert_eq!(stats.completed_pages, 2);
+        }
+        let inspected_done = Session::inspect(&path).expect("inspect done");
+        assert_eq!(inspected_done.completed_pages, 2);
+    }
 }

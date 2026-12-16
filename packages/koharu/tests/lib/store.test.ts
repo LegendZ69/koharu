@@ -4,6 +4,7 @@ import {
   estimateJobEtaMs,
   receiveDownload,
   receivePipeline,
+  retryPlanForJobs,
   untranslatedPageIds,
   useKoharuStore,
 } from '@/lib/store'
@@ -53,6 +54,7 @@ describe('editor state', () => {
       run: 4,
       pages: ['p2'],
       stages: ['recognize', 'translate'],
+      stage_steps: { recognize: 1, translate: 1 },
       steps: 3,
       started_at_ms: 0,
     })
@@ -98,6 +100,7 @@ describe('editor state', () => {
       run: 9,
       pages: ['p1', 'p2', 'p3'],
       stages: ['detect', 'translate'],
+      stage_steps: { detect: 3, translate: 3 },
       steps: 6,
       started_at_ms: 1000,
     })
@@ -120,6 +123,7 @@ describe('editor state', () => {
       inference_ms: 480,
       tokens: null,
       resources: { cpu_percent: 45, ram_bytes: 500_000_000, vram_bytes: 1_000_000_000 },
+      skipped: false,
     })
     receivePipeline({
       kind: 'batch_started',
@@ -161,6 +165,7 @@ describe('editor state', () => {
       inference_ms: 1200,
       tokens: { input: 1000, output: 300, cached: 200 },
       resources: { cpu_percent: 15, ram_bytes: 520_000_000, vram_bytes: 1_000_000_000 },
+      skipped: false,
     })
 
     const job = useKoharuStore.getState().jobs['9']!
@@ -190,6 +195,7 @@ describe('editor state', () => {
       run: 11,
       pages,
       stages: ['translate'],
+      stage_steps: { translate: 6 },
       steps: 6,
       started_at_ms: 0,
     })
@@ -206,6 +212,7 @@ describe('editor state', () => {
         inference_ms: 4000,
         tokens: null,
         resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: false,
       })
     }
     // Next 4-page batch started at t=8000; 5000ms have elapsed (t=13000).
@@ -233,5 +240,157 @@ describe('editor state', () => {
     const eta = estimateJobEtaMs(job, 13000)
     expect(eta.perStageMs.translate).toBe(11000)
     expect(eta.overallMs).toBe(11000)
+  })
+
+  it('tracks skipped pages separately and clears stuck active/batch/page state on run end', () => {
+    useKoharuStore.setState({ jobs: {} })
+    receivePipeline({
+      kind: 'queued',
+      run: 15,
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['inpaint', 'translate'],
+      stage_steps: { inpaint: 3, translate: 3 },
+      steps: 6,
+      started_at_ms: 0,
+    })
+    receivePipeline({
+      kind: 'finished',
+      run: 15,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: null,
+      elapsed_ms: 0,
+      queue_wait_ms: 0,
+      inference_ms: 0,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      skipped: true,
+    })
+    receivePipeline({
+      kind: 'batch_started',
+      run: 15,
+      batch_id: 1,
+      stage: 'translate',
+      pages: ['p2', 'p3'],
+      model: 'google/gemini-2.5-flash',
+      started_at_ms: 10,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 15,
+      page: 'p2',
+      stage: 'translate',
+      batch_id: 1,
+      started_at_ms: 10,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 15,
+      page: 'p3',
+      stage: 'inpaint',
+      batch_id: null,
+      started_at_ms: 10,
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 15,
+      outcome: { kind: 'failed', page: 'p2', stage: 'translate', reason: '400 schema too large' },
+      elapsed_ms: 50,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    const job = useKoharuStore.getState().jobs['15']!
+    expect(job.stageStats.translate).toMatchObject({
+      completed: 0,
+      skipped: 1,
+      active: 0,
+      total: 3,
+    })
+    expect(job.stageStats.inpaint).toMatchObject({ active: 0 })
+    expect(job.batches[0]?.state).toBe('failed')
+    expect(job.pageStats['p1']?.stages.translate?.state).toBe('skipped')
+    expect(job.pageStats['p2']?.stages.translate?.state).toBe('failed')
+    expect(job.pageStats['p3']?.stages.inpaint).toBeUndefined()
+  })
+
+  it('builds a retry plan that resumes all unfinished pages and downstream stages', () => {
+    useKoharuStore.setState({ jobs: {} })
+    receivePipeline({
+      kind: 'queued',
+      run: 21,
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['detect', 'recognize', 'inpaint', 'translate'],
+      stage_steps: { detect: 3, recognize: 3, inpaint: 3, translate: 3 },
+      steps: 12,
+      started_at_ms: 0,
+    })
+    // Page 1 completed all 4 stages.
+    for (const stage of ['detect', 'recognize', 'inpaint', 'translate'] as const) {
+      receivePipeline({
+        kind: 'finished',
+        run: 21,
+        page: 'p1',
+        stage,
+        batch_id: null,
+        elapsed_ms: 10,
+        queue_wait_ms: 0,
+        inference_ms: 10,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: false,
+      })
+    }
+    // Page 2 finished detect+recognize, failed translate, never finished inpaint.
+    for (const stage of ['detect', 'recognize'] as const) {
+      receivePipeline({
+        kind: 'finished',
+        run: 21,
+        page: 'p2',
+        stage,
+        batch_id: null,
+        elapsed_ms: 10,
+        queue_wait_ms: 0,
+        inference_ms: 10,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: false,
+      })
+    }
+    // Page 3 only finished detect; recognize, inpaint, translate did not finish.
+    receivePipeline({
+      kind: 'finished',
+      run: 21,
+      page: 'p3',
+      stage: 'detect',
+      batch_id: null,
+      elapsed_ms: 10,
+      queue_wait_ms: 0,
+      inference_ms: 10,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      skipped: false,
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 21,
+      outcome: { kind: 'failed', page: 'p2', stage: 'translate', reason: 'network' },
+      elapsed_ms: 100,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    const job = useKoharuStore.getState().jobs['21']!
+    const plan = retryPlanForJobs([job], new Set(['p1', 'p2', 'p3']))
+    expect(plan).toEqual({
+      pages: ['p2', 'p3'],
+      stages: ['recognize', 'inpaint', 'translate'],
+      jobIds: ['21'],
+      skipCompleted: true,
+    })
   })
 })

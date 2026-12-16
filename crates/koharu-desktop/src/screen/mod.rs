@@ -10,6 +10,7 @@
 //! call into it, so nothing borrows the window across a call into CEF.
 
 mod compose;
+mod glass;
 mod input;
 mod keys;
 mod lockstep;
@@ -21,14 +22,13 @@ mod shared;
 use std::{
     cell::RefCell,
     collections::HashMap,
-    io::Cursor,
     sync::{Arc, Once, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use image::{DynamicImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::RgbaImage;
 use indoc::indoc;
 use koharu_canvas::{
     Brush, Camera, Canvas, Colors, Effect, Facing, Grid, Rect, RubyEdit, Snapshot, Stamp, Story,
@@ -47,7 +47,7 @@ use tauri_runtime_cef::{
         ImplBrowserHost as _, ImplFrame as _, PaintElementType, sys::cef_cursor_type_t,
     },
 };
-use tokio::sync::oneshot::{self, error::TryRecvError};
+use tokio::sync::oneshot;
 use winit::{
     cursor::CursorIcon,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
@@ -57,10 +57,11 @@ use winit::{
 };
 
 use self::{
-    compose::Compositor, input::Input, lockstep::Lockstep, pace::Pacer, paint::Painted,
-    shared::Importer,
+    compose::Compositor, glass::WindowBackdrop, input::Input, lockstep::Lockstep, pace::Pacer,
+    paint::Painted, shared::Importer,
 };
 pub use self::{
+    glass::{GlassAppearance, GlassRegion, GlassStyle},
     input::Pointer,
     keys::{Place, places},
     shared::sharing,
@@ -445,43 +446,77 @@ impl Screen {
         });
     }
 
+    /// Shows or hides native window control buttons (macOS overlay traffic
+    /// lights) so borderless reading leaves no chrome over the page.
+    pub fn set_window_controls_visible(&self, visible: bool) {
+        self.change(move |main| {
+            main.controls_visible = visible;
+            main.apply_window_controls_visible();
+        });
+    }
+
+    /// Configures native Liquid Glass backdrop, wgpu canvas refraction, and
+    /// OS window appearance for this window.
+    pub fn set_window_glass(&self, style: GlassStyle, appearance: GlassAppearance, dark: bool) {
+        let Some(handle) = self.handle.get().cloned() else {
+            return;
+        };
+        let label = self.label.clone();
+        if let Err(error) = handle.clone().run_on_main_thread(move || {
+            let appearance_change = with(&label, |main| {
+                main.glass_style = style;
+                main.glass_dark = dark;
+                if let Some(window) = main.window() {
+                    main.backdrop.apply(window.as_ref(), style);
+                }
+                let changed = main.glass_appearance != appearance;
+                main.glass_appearance = appearance;
+                main.request_redraw();
+                changed.then_some((appearance, main.controls_visible))
+            })
+            .flatten();
+            // Run `set_theme` outside the `WINDOWS` borrow: it calls into CEF
+            // and AppKit, which can re-enter window callbacks.
+            if let Some((next_appearance, controls_visible)) = appearance_change
+                && let Some(tauri_window) = handle.get_window(&label)
+            {
+                let theme = match next_appearance {
+                    GlassAppearance::System => None,
+                    GlassAppearance::Light => Some(tauri::Theme::Light),
+                    GlassAppearance::Dark => Some(tauri::Theme::Dark),
+                };
+                let _ = tauri_window.set_theme(theme);
+                if !controls_visible {
+                    let reapply = label.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        with(&reapply, |main| main.apply_window_controls_visible());
+                    });
+                }
+            }
+        }) {
+            tracing::warn!(
+                "failed to configure window glass for {}: {error}",
+                self.label
+            );
+        }
+    }
+
+    /// Sets the floating glass rectangles over the window, in CSS pixels, so
+    /// the compositor refracts and blurs the GPU canvas underneath them.
+    pub fn set_glass_regions(&self, regions: Vec<GlassRegion>) {
+        self.change(move |main| {
+            if main.glass_regions != regions {
+                main.glass_regions = regions;
+            }
+        });
+    }
+
     /// The window as its next composited frame shows it: the canvas and
     /// CEF's paint together.
     pub fn capture(&self) -> oneshot::Receiver<RgbaImage> {
         let (sender, receiver) = oneshot::channel();
         self.change(move |main| main.captures.push(sender));
         receiver
-    }
-
-    /// The window as its next frame shows it, its longer side at most 1600
-    /// pixels and as JPEG at quality 80, for an error event. The main
-    /// thread draws that frame, so there it's `None`, as when no frame
-    /// comes within a second.
-    pub fn screenshot(&self) -> Option<Vec<u8>> {
-        if thread::current().name() == Some("main") {
-            return None;
-        }
-        let mut receiver = self.capture();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let image = loop {
-            match receiver.try_recv() {
-                Ok(image) => break DynamicImage::ImageRgba8(image),
-                Err(TryRecvError::Empty) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return None,
-            }
-        };
-        let image = if image.width().max(image.height()) > 1600 {
-            image.resize(1600, 1600, FilterType::Triangle)
-        } else {
-            image
-        };
-        let mut jpeg = Cursor::new(Vec::new());
-        JpegEncoder::new_with_quality(&mut jpeg, 80)
-            .encode_image(&image.to_rgb8())
-            .ok()?;
-        Some(jpeg.into_inner())
     }
 }
 
@@ -545,6 +580,18 @@ struct Main {
     /// The frames a second CEF renders the page at, and the pacer paces
     /// by: that monitor's refresh rate.
     frame_rate: i32,
+    /// Liquid Glass mode for window chrome and floating overlays.
+    glass_style: GlassStyle,
+    /// Last synced OS window appearance for traffic lights and native glass.
+    glass_appearance: GlassAppearance,
+    /// Whether the active UI theme is dark or OLED.
+    glass_dark: bool,
+    /// Floating glass rectangles over the window, in CSS pixels.
+    glass_regions: Vec<GlassRegion>,
+    /// Native behind-window Liquid Glass view on macOS.
+    backdrop: WindowBackdrop,
+    /// Whether native traffic lights should remain visible.
+    controls_visible: bool,
 }
 
 struct Shared {
@@ -786,6 +833,36 @@ impl Main {
         }
     }
 
+    fn apply_window_controls_visible(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::{NSView, NSWindowButton};
+            use wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
+
+            let visible = self.controls_visible;
+            if let Some(window) = self.window()
+                && let Ok(handle) = window.window_handle()
+                && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+            {
+                // SAFETY: runs on the main thread while `window` is alive.
+                unsafe {
+                    let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+                    if let Some(ns_window) = view.window() {
+                        for kind in [
+                            NSWindowButton::CloseButton,
+                            NSWindowButton::MiniaturizeButton,
+                            NSWindowButton::ZoomButton,
+                        ] {
+                            if let Some(button) = ns_window.standardWindowButton(kind) {
+                                button.setHidden(!visible);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Composites the canvas and CEF's paint on the window, and answers the
     /// waiting captures with the same frame.
     fn present(&mut self, window: &Arc<dyn Window>) {
@@ -795,6 +872,7 @@ impl Main {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        self.backdrop.apply(window.as_ref(), self.glass_style);
         // What the window made on a lost GPU goes with it, to be made again
         // on the process's new one: the surface below, and CEF's frames,
         // which CEF paints again after this call returns.
@@ -834,6 +912,7 @@ impl Main {
                 }
             }
         }
+        let scale = window.scale_factor();
         let viewport = self.physical_viewport();
         let Some(compositor) = self.compositor.as_mut() else {
             return;
@@ -842,6 +921,10 @@ impl Main {
         if let Err(error) = compositor.present(
             &self.gpu,
             (size.width, size.height),
+            scale,
+            self.glass_style,
+            self.glass_dark,
+            &self.glass_regions,
             &mut self.painted,
             canvas,
             std::mem::take(&mut self.captures),
@@ -1054,6 +1137,12 @@ pub fn open(
                 shared: frames,
                 monitor: None,
                 frame_rate: refresh::FALLBACK,
+                glass_style: GlassStyle::Off,
+                glass_appearance: GlassAppearance::System,
+                glass_dark: false,
+                glass_regions: Vec::new(),
+                backdrop: WindowBackdrop::default(),
+                controls_visible: true,
             },
         );
     });
@@ -1235,7 +1324,10 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
     }
     match event {
         WindowEvent::Destroyed => {
-            with(label, |main| main.set_canvas(None));
+            with(label, |main| {
+                main.backdrop.clear();
+                main.set_canvas(None);
+            });
             WINDOWS.with_borrow_mut(|windows| windows.remove(label));
             app.window_closed(label);
         }
