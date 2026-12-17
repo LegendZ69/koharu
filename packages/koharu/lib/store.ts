@@ -112,35 +112,37 @@ const downstreamStages: Record<Stage, readonly Stage[]> = {
 
 export interface RetryPlan {
   jobIds: string[]
+  runIds: RunId[]
   pages: PageId[]
   stages: Stage[]
-  skipCompleted: boolean
 }
 
-/** Computes the pages and stages to retry and resume across failed runs:
- * includes every failed page/stage, any downstream stages in the original run
- * that depend on a failed stage, and any remaining incomplete pages/stages from
- * runs that aborted mid-way so Retry resumes the whole run instead of stopping
- * after a single stage. */
+export function jobHasHaltedStage(job: Job): boolean {
+  return Object.values(job.stageStats).some((stat) => Boolean(stat?.halted))
+}
+
+/** Summarizes retryable jobs, pages, and stages across failed runs and live
+ * runs with a halted stage: uses each page's planned stages so pre-skipped
+ * stages are never miscounted as incomplete. */
 export function retryPlanForJobs(
   jobs: readonly Job[],
   validPageIds: ReadonlySet<PageId>,
 ): RetryPlan {
-  const failedJobs = jobs.filter(
+  const retryableJobs = jobs.filter(
     (job) =>
-      job.state === 'failed' &&
+      (job.state === 'failed' || (job.state === 'running' && jobHasHaltedStage(job))) &&
       (job.failed.some((id) => validPageIds.has(id)) ||
         job.pages.some((id) => validPageIds.has(id))),
   )
-  if (failedJobs.length === 0) {
-    return { jobIds: [], pages: [], stages: [], skipCompleted: true }
+  if (retryableJobs.length === 0) {
+    return { jobIds: [], runIds: [], pages: [], stages: [] }
   }
 
   const pageSet = new Set<PageId>()
   const stageSet = new Set<Stage>()
-  let allPairsExplicitlyFailed = true
+  const includedJobs: Job[] = []
 
-  for (const job of failedJobs) {
+  for (const job of retryableJobs) {
     const runStages =
       job.stages.length > 0
         ? pipelineStages.filter((stage) => job.stages.includes(stage))
@@ -150,17 +152,31 @@ export function retryPlanForJobs(
     const candidatePages = [...new Set([...job.pages, ...job.failed])].filter((id) =>
       validPageIds.has(id),
     )
+    const isRunningHalted = job.state === 'running'
+    const haltedStages = isRunningHalted
+      ? pipelineStages.filter((stage) => Boolean(job.stageStats[stage]?.halted))
+      : []
+    let contributed = false
 
     for (const pageId of candidatePages) {
       const pageStat = job.pageStats[pageId]
-      const pageFailedStages = runStages.filter(
+      const plannedForPage =
+        job.pageStages[pageId] && job.pageStages[pageId].length > 0
+          ? pipelineStages.filter((stage) => job.pageStages[pageId].includes(stage))
+          : runStages
+      const scopeStages = isRunningHalted
+        ? plannedForPage.filter((stage) => haltedStages.includes(stage))
+        : plannedForPage
+      if (scopeStages.length === 0) continue
+
+      const pageFailedStages = scopeStages.filter(
         (stage) =>
           pageStat?.stages[stage]?.state === 'failed' ||
           (pageStat?.stages[stage] === undefined &&
             job.failed.includes(pageId) &&
             job.failedStages.includes(stage)),
       )
-      const pageIncompleteStages = runStages.filter((stage) => {
+      const pageIncompleteStages = scopeStages.filter((stage) => {
         const step = pageStat?.stages[stage]
         return !step || (step.state !== 'done' && step.state !== 'skipped')
       })
@@ -169,36 +185,36 @@ export function retryPlanForJobs(
         continue
       }
 
+      contributed = true
       pageSet.add(pageId)
       for (const stage of pageIncompleteStages) {
         stageSet.add(stage)
-        if (!pageFailedStages.includes(stage)) {
-          allPairsExplicitlyFailed = false
-        }
       }
       for (const failedStage of pageFailedStages) {
         stageSet.add(failedStage)
-        for (const next of downstreamStages[failedStage]) {
-          if (runStages.includes(next)) {
-            stageSet.add(next)
-            if (!pageFailedStages.includes(next)) {
-              allPairsExplicitlyFailed = false
+        if (!isRunningHalted) {
+          for (const next of downstreamStages[failedStage]) {
+            if (plannedForPage.includes(next)) {
+              stageSet.add(next)
             }
           }
         }
       }
     }
+
+    if (contributed) {
+      includedJobs.push(job)
+    }
   }
 
   const pages = [...validPageIds].filter((id) => pageSet.has(id))
   const stages = pipelineStages.filter((stage) => stageSet.has(stage))
-  const skipCompleted = !(stages.length === 1 && allPairsExplicitlyFailed)
 
   return {
-    jobIds: failedJobs.map((job) => String(job.id)),
+    jobIds: includedJobs.map((job) => String(job.id)),
+    runIds: includedJobs.map((job) => job.id),
     pages,
     stages,
-    skipCompleted,
   }
 }
 
@@ -280,6 +296,8 @@ export interface Job {
   elapsedMs: number | null
   pages: PageId[]
   stages: Stage[]
+  /** Exact stages planned per page in this run. */
+  pageStages: Record<string, Stage[]>
   /** Currently executing page-stage pairs, keyed by `${page}:${stage}`. */
   active: Record<string, { page: PageId; stage: Stage; batchId: number | null; startedAt: number }>
   stageStats: Partial<Record<Stage, StageTelemetry>>
@@ -701,6 +719,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     elapsedMs: null,
     pages: [],
     stages: [],
+    pageStages: {},
     active: {},
     stageStats: {},
     batches: [],
@@ -715,6 +734,12 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       const pages = event.pages ?? []
       const stages = event.stages ?? []
       const stageSteps = event.stage_steps ?? {}
+      const pageStages: Record<string, Stage[]> = {}
+      if (event.page_stages) {
+        for (const [pageId, planned] of Object.entries(event.page_stages)) {
+          if (planned) pageStages[pageId] = planned
+        }
+      }
       const stageStats: Partial<Record<Stage, StageTelemetry>> = {}
       for (const stage of stages) {
         const stageTotal = stageSteps[stage] ?? pages.length
@@ -729,6 +754,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         total: event.steps,
         pages,
         stages,
+        pageStages,
         startedAt: event.started_at_ms || now,
         stageStats,
         pageStats,
@@ -991,6 +1017,58 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         active,
         haltedSteps: current.haltedSteps + event.dropped_steps,
         stageStats: { ...current.stageStats, [event.stage]: nextStage },
+      }
+    }
+    case 'stage_retried': {
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        failed: Math.max(0, prevStage.failed - event.retried_failed),
+        halted: false,
+        error: null,
+      }
+      const stageStats: Partial<Record<Stage, StageTelemetry>> = {
+        ...current.stageStats,
+        [event.stage]: nextStage,
+      }
+      const pageStats: Record<string, PageTelemetry> = { ...current.pageStats }
+      for (const pageId of event.pages) {
+        const stat = pageStats[pageId]
+        if (!stat) continue
+        if (stat.stages[event.stage]?.state === 'failed') {
+          const stages = { ...stat.stages }
+          delete stages[event.stage]
+          pageStats[pageId] = { ...stat, stages }
+        }
+      }
+      const remainingFailedSet = new Set<PageId>()
+      const remainingFailedStages = new Set<Stage>()
+      let fallbackError: string | null = null
+      for (const [pageId, stat] of Object.entries(pageStats)) {
+        for (const stage of pipelineStages) {
+          const step = stat.stages[stage]
+          if (step?.state === 'failed') {
+            remainingFailedSet.add(pageId)
+            remainingFailedStages.add(stage)
+            if (step.error) fallbackError = step.error
+          }
+        }
+      }
+      const failedPages = current.failed.filter((id) => remainingFailedSet.has(id))
+      for (const id of remainingFailedSet) {
+        if (!failedPages.includes(id)) failedPages.push(id)
+      }
+      const haltedError =
+        Object.values(stageStats).find((stat) => stat?.halted && stat.error)?.error ?? null
+      return {
+        ...current,
+        completed: Math.max(0, current.completed - event.retried_failed),
+        haltedSteps: Math.max(0, current.haltedSteps - event.restored_steps),
+        failed: failedPages,
+        failedStages: pipelineStages.filter((stage) => remainingFailedStages.has(stage)),
+        error: haltedError ?? fallbackError,
+        stageStats,
+        pageStats,
       }
     }
     case 'ended': {

@@ -4,7 +4,7 @@
 //! module that speaks SQL.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -19,7 +19,7 @@ use serde_rusqlite::from_rows;
 use serde_with::{json::JsonString, serde_as};
 
 use crate::{
-    Content, Error, Hash, LayerId, Meta, Page, PageId, Project, ProjectId, Result, Uuid,
+    Content, Error, Hash, LayerId, Meta, Page, PageId, Project, ProjectId, Rect, Result, Uuid,
     history::{ProjectDigest, StepDiff},
     migrations,
     project::{TileMap, depth_first, ids},
@@ -83,6 +83,17 @@ const STATUS_SCHEMA: &str = indoc! {"
     ) STRICT;
 "};
 
+/// Auxiliary table recording full-page detections that legitimately found no
+/// layout layers on a scan, so resumed or project-wide runs skip them even
+/// after reopening the project. Ignored by upstream builds.
+const DETECTED_SCHEMA: &str = indoc! {"
+    CREATE TABLE IF NOT EXISTS detected_pages(
+      page TEXT PRIMARY KEY,
+      background TEXT NOT NULL,
+      region TEXT NOT NULL DEFAULT ''
+    ) STRICT;
+"};
+
 /// Lightweight project progress & export summary for the start screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProjectFileStats {
@@ -101,12 +112,14 @@ pub(crate) struct LoadedStep {
     pub project: Project,
 }
 
-/// The project, its incremental digest, and its restored undo/redo stacks.
+/// The project, its incremental digest, restored undo/redo stacks, and pages
+/// whose scan was already detected with no layout layers.
 pub(crate) struct Opened {
     pub project: Project,
     pub digest: ProjectDigest,
     pub undo: Vec<LoadedStep>,
     pub redo: Vec<LoadedStep>,
+    pub detected_empty: HashMap<PageId, (Hash, Option<Rect>)>,
 }
 /// The project row, as any version this build reads holds it: a column a
 /// version before it added is missing.
@@ -301,6 +314,7 @@ impl Store {
         let stored = stored_blobs(&conn)?;
         let (undo, redo, history_action) = load_history(&conn, &project, &digest, &stored)?;
         sweep(&conn, &project, &undo, &redo, &stored, history_action)?;
+        let detected_empty = read_detected_empty(&conn)?;
         Ok((
             Self {
                 conn: Mutex::new(conn),
@@ -310,6 +324,7 @@ impl Store {
                 digest,
                 undo,
                 redo,
+                detected_empty,
             },
         ))
     }
@@ -383,6 +398,34 @@ impl Store {
     /// Returns the last export timestamp recorded in this project, if any.
     pub(crate) fn exported_at_ms(&self) -> Result<Option<i64>> {
         read_exported_at_ms(&self.conn())
+    }
+
+    /// Persists or clears the scan signature `(background, region)` for a page
+    /// whose full-page detection completed with zero layout layers.
+    pub(crate) fn set_detected_empty(
+        &mut self,
+        page: PageId,
+        background: Option<(Hash, Option<Rect>)>,
+    ) -> Result<()> {
+        let conn = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
+        match background {
+            Some((hash, region)) => {
+                conn.execute_batch(DETECTED_SCHEMA)?;
+                let region = region.map_or_else(String::new, |r| json(&r));
+                conn.execute(
+                    "INSERT OR REPLACE INTO detected_pages(page, background, region) VALUES (?1, ?2, ?3)",
+                    params![page.to_string(), hash.to_string(), region],
+                )?;
+            }
+            None if has_table(conn, "detected_pages")? => {
+                conn.execute(
+                    "DELETE FROM detected_pages WHERE page = ?1",
+                    params![page.to_string()],
+                )?;
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     /// Reads lightweight page/translation/export statistics from a closed
@@ -540,16 +583,50 @@ pub(crate) fn compute_project_stats(
     stats
 }
 
-fn has_status_table(conn: &Connection) -> Result<bool> {
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
     let exists: bool = conn
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_status'",
-            [],
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
             |_| Ok(true),
         )
         .optional()?
         .unwrap_or(false);
     Ok(exists)
+}
+
+fn has_status_table(conn: &Connection) -> Result<bool> {
+    has_table(conn, "project_status")
+}
+
+fn read_detected_empty(conn: &Connection) -> Result<HashMap<PageId, (Hash, Option<Rect>)>> {
+    if !has_table(conn, "detected_pages")? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = conn.prepare("SELECT page, background, region FROM detected_pages")?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let page_raw: String = row.get(0)?;
+        let hash_raw: String = row.get(1)?;
+        let region_raw: String = row.get(2)?;
+        let Ok(page) = page_raw.parse::<Uuid>().map(PageId) else {
+            continue;
+        };
+        let Ok(hash) = hash_raw.parse::<Hash>() else {
+            continue;
+        };
+        let region = if region_raw.is_empty() {
+            None
+        } else {
+            match serde_json::from_str::<Rect>(&region_raw) {
+                Ok(rect) => Some(rect),
+                Err(_) => continue,
+            }
+        };
+        out.insert(page, (hash, region));
+    }
+    Ok(out)
 }
 
 fn read_exported_at_ms(conn: &Connection) -> Result<Option<i64>> {

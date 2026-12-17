@@ -135,6 +135,9 @@ pub(crate) struct Member {
     /// Whether the app was told the stage started on the page, which it's
     /// told once, however many turns the stage takes.
     pub(crate) started: Arc<AtomicBool>,
+    /// Whether this step already committed its result (or skipped with no work)
+    /// before any run cancellation took effect.
+    pub(crate) committed: Arc<AtomicBool>,
     pub(crate) metrics: Arc<MemberMetrics>,
 }
 
@@ -199,6 +202,7 @@ impl Member {
                     ops,
                 })?;
             }
+            member.committed.store(true, Ordering::Relaxed);
             Ok(())
         })
         .await?

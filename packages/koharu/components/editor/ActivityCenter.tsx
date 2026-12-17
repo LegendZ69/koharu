@@ -23,10 +23,11 @@ import { useTranslation } from 'react-i18next'
 
 import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { cldrLocales } from '@/lib/i18n'
-import { send, usePages } from '@/lib/queries'
+import { retryPipelineRun, send, usePages } from '@/lib/queries'
 import {
   effectiveJobTotal,
   estimateJobEtaMs,
+  jobHasHaltedStage,
   pipelineStages,
   retryPlanForJobs,
   useKoharuStore,
@@ -110,10 +111,6 @@ function jobHasDetails(job: Job): boolean {
     job.batches.length > 0 ||
     Object.keys(job.pageStats).length > 0
   )
-}
-
-function jobHasHaltedStage(job: Job): boolean {
-  return Object.values(job.stageStats).some((stat) => Boolean(stat?.halted))
 }
 
 export function ActivityCenter() {
@@ -421,17 +418,19 @@ function JobItem({
     [selectPages, selectLayers],
   )
 
+  const hasHaltedStage = jobHasHaltedStage(job)
   const retryPlan = useMemo(
     () => retryPlanForJobs([job], new Set(pageNumberById.keys())),
     [job, pageNumberById],
   )
+  const canRetry =
+    retryPlan.runIds.length > 0 ||
+    (job.state === 'failed' && job.failed.length > 0) ||
+    (job.state === 'running' && hasHaltedStage)
 
   const retryFailed = () => {
-    if (retryPlan.pages.length === 0) return
-    const targetStages =
-      retryPlan.stages.length > 0 ? retryPlan.stages : useKoharuStore.getState().processingStages
-    dismiss(String(job.id))
-    send(commands.runPipeline, { pages: retryPlan.pages }, targetStages, retryPlan.skipCompleted)
+    if (!canRetry) return
+    retryPipelineRun(job.id)
   }
 
   const elapsedMs =
@@ -476,6 +475,16 @@ function JobItem({
         >
           <CircleAlert className='mt-0.5 size-3 shrink-0' aria-hidden='true' />
           <p className='max-h-24 min-w-0 flex-1 overflow-y-auto wrap-anywhere'>{job.error}</p>
+          {hasHaltedStage && (
+            <Button
+              size='xs'
+              variant='outline'
+              className='h-5 shrink-0 px-1.5 text-[10px]'
+              onClick={retryFailed}
+            >
+              {t('activity.retry')}
+            </Button>
+          )}
         </div>
       )}
       <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-muted-foreground tabular-nums'>
@@ -566,7 +575,7 @@ function JobItem({
               {summaryFooter}
             </div>
           }
-          onRetry={retryPlan.pages.length > 0 ? retryFailed : undefined}
+          onRetry={canRetry ? retryFailed : undefined}
           onDismiss={() => dismiss(String(job.id))}
           noBorder
         />

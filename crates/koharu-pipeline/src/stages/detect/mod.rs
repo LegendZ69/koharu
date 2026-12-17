@@ -89,6 +89,9 @@ pub(crate) async fn detect(
     })
     .await??;
     let Some((_, scan)) = scan else {
+        member
+            .committed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         return Ok(());
     };
     let key = key(Stage::Detect, config).expect("a detector is Koharu's");

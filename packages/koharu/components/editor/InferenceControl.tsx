@@ -18,17 +18,16 @@ import { ModelPicker } from '@/components/controls/ModelPicker'
 import { OutputPicker } from '@/components/controls/OutputPicker'
 import { NumberField } from '@/components/preferences/PreferenceFields'
 import { modelName, vendorOf } from '@/lib/models'
-import { send, useModels, usePreferences, useProject, useSavePreferences } from '@/lib/queries'
+import {
+  retryPipelineRun,
+  useModels,
+  usePreferences,
+  useProject,
+  useSavePreferences,
+} from '@/lib/queries'
 import { pipelineStages, retryPlanForJobs, useKoharuStore, type PipelineScope } from '@/lib/store'
 import { languageName } from '@/lib/translation'
-import {
-  commands,
-  type Batching,
-  type Model,
-  type Preferences,
-  type Stage,
-  type TranslatorConfig,
-} from '@koharu/ipc/protocol'
+import type { Batching, Model, Preferences, Stage, TranslatorConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
@@ -57,7 +56,6 @@ export function InferenceControl({
     Object.values(state.jobs).some((job) => job.state === 'running'),
   )
   const jobs = useKoharuStore((state) => state.jobs)
-  const dismissJob = useKoharuStore((state) => state.dismissJob)
   const selectedPages = useKoharuStore((state) => state.selectedPages)
   const unavailable =
     (scope === 'selected-pages' && selectedPages.length === 0) ||
@@ -69,10 +67,8 @@ export function InferenceControl({
   }, [jobs, project?.pages])
 
   const retryFailed = () => {
-    if (retryPlan.pages.length === 0) return
-    const targetStages = retryPlan.stages.length > 0 ? retryPlan.stages : stages
-    for (const id of retryPlan.jobIds) dismissJob(id)
-    send(commands.runPipeline, { pages: retryPlan.pages }, targetStages, retryPlan.skipCompleted)
+    if (retryPlan.runIds.length === 0) return
+    for (const id of retryPlan.runIds) retryPipelineRun(id)
   }
 
   return (
@@ -99,7 +95,7 @@ export function InferenceControl({
         <span>{t('inference.run')}</span>
       </Button>
 
-      {retryPlan.pages.length > 0 && (
+      {retryPlan.runIds.length > 0 && (
         <Tooltip>
           <TooltipTrigger
             render={

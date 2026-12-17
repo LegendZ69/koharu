@@ -28,6 +28,7 @@ import { Choice } from '@/components/controls/Choice'
 import { zoomStep } from '@/components/editor/CanvasWorkspace'
 import { allLayers, removableLayers } from '@/lib/document'
 import {
+  retryPipelineRun,
   send,
   useCommand,
   useImportPages,
@@ -119,7 +120,6 @@ export function TitleBar() {
   const readerBorderless = useKoharuStore((state) => state.readerBorderless)
   const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
   const jobs = useKoharuStore((state) => state.jobs)
-  const dismissJob = useKoharuStore((state) => state.dismissJob)
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
   const activeRuns = Object.values(jobs).filter((job) => job.state === 'running')
   const retryPlan = useMemo(
@@ -488,15 +488,9 @@ export function TitleBar() {
               ))}
               <MenubarSeparator />
               <MenubarItem
-                disabled={retryPlan.pages.length === 0}
+                disabled={retryPlan.runIds.length === 0}
                 onClick={() => {
-                  for (const id of retryPlan.jobIds) dismissJob(id)
-                  send(
-                    commands.runPipeline,
-                    { pages: retryPlan.pages },
-                    retryPlan.stages.length > 0 ? retryPlan.stages : [...pipelineStages],
-                    retryPlan.skipCompleted,
-                  )
+                  for (const id of retryPlan.runIds) retryPipelineRun(id)
                 }}
               >
                 {t('menu.retryFailed', { count: retryPlan.pages.length })}

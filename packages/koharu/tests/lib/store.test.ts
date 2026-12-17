@@ -56,6 +56,7 @@ describe('editor state', () => {
       pages: ['p2'],
       stages: ['recognize', 'translate'],
       stage_steps: { recognize: 1, translate: 1 },
+      page_stages: { p2: ['recognize', 'translate'] },
       steps: 3,
       started_at_ms: 0,
     })
@@ -102,6 +103,11 @@ describe('editor state', () => {
       pages: ['p1', 'p2', 'p3'],
       stages: ['detect', 'translate'],
       stage_steps: { detect: 3, translate: 3 },
+      page_stages: {
+        p1: ['detect', 'translate'],
+        p2: ['detect', 'translate'],
+        p3: ['detect', 'translate'],
+      },
       steps: 6,
       started_at_ms: 1000,
     })
@@ -197,6 +203,7 @@ describe('editor state', () => {
       pages,
       stages: ['translate'],
       stage_steps: { translate: 6 },
+      page_stages: Object.fromEntries(pages.map((p) => [p, ['translate']])),
       steps: 6,
       started_at_ms: 0,
     })
@@ -251,6 +258,11 @@ describe('editor state', () => {
       pages: ['p1', 'p2', 'p3'],
       stages: ['inpaint', 'translate'],
       stage_steps: { inpaint: 3, translate: 3 },
+      page_stages: {
+        p1: ['inpaint', 'translate'],
+        p2: ['inpaint', 'translate'],
+        p3: ['inpaint', 'translate'],
+      },
       steps: 6,
       started_at_ms: 0,
     })
@@ -325,6 +337,11 @@ describe('editor state', () => {
       pages: ['p1', 'p2', 'p3'],
       stages: ['detect', 'recognize', 'inpaint', 'translate'],
       stage_steps: { detect: 3, recognize: 3, inpaint: 3, translate: 3 },
+      page_stages: {
+        p1: ['detect', 'recognize', 'inpaint', 'translate'],
+        p2: ['detect', 'recognize', 'inpaint', 'translate'],
+        p3: ['detect', 'recognize', 'inpaint', 'translate'],
+      },
       steps: 12,
       started_at_ms: 0,
     })
@@ -391,11 +408,11 @@ describe('editor state', () => {
       pages: ['p2', 'p3'],
       stages: ['recognize', 'inpaint', 'translate'],
       jobIds: ['21'],
-      skipCompleted: true,
+      runIds: [21],
     })
   })
 
-  it('keeps running other stages when translation halts, excludes halted stage from ETA, and retries translate only', () => {
+  it('keeps running other stages when translation halts, retries in-place cleanly, and ignores pre-skipped stages', () => {
     useKoharuStore.setState({ jobs: {} })
     const pages = ['p1', 'p2', 'p3']
     receivePipeline({
@@ -403,15 +420,21 @@ describe('editor state', () => {
       run: 31,
       pages,
       stages: ['detect', 'recognize', 'inpaint', 'translate'],
-      stage_steps: { detect: 3, recognize: 3, inpaint: 3, translate: 3 },
-      steps: 12,
+      stage_steps: { detect: 2, recognize: 2, inpaint: 2, translate: 3 },
+      // p1 already finished detect/recognize/inpaint in an earlier run; only translate was planned.
+      page_stages: {
+        p1: ['translate'],
+        p2: ['detect', 'recognize', 'inpaint', 'translate'],
+        p3: ['detect', 'recognize', 'inpaint', 'translate'],
+      },
+      steps: 9,
       started_at_ms: 0,
     })
     for (const stage of ['detect', 'recognize', 'inpaint'] as const) {
       receivePipeline({
         kind: 'finished',
         run: 31,
-        page: 'p1',
+        page: 'p2',
         stage,
         batch_id: null,
         elapsed_ms: 1000,
@@ -473,36 +496,90 @@ describe('editor state', () => {
     expect(midJob.state).toBe('running')
     expect(midJob.batches[0]?.state).toBe('failed')
     expect(midJob.stageStats.translate).toMatchObject({ halted: true, active: 0, failed: 1 })
-    expect(effectiveJobTotal(midJob)).toBe(10)
-    // Remaining GPU stages: detect (2*1000) + recognize (2*1000) + inpaint (2*1000) = 6000ms.
+    expect(effectiveJobTotal(midJob)).toBe(7)
+    // Remaining GPU stages on p3: detect (1000) + recognize (1000) + inpaint (1000) = 3000ms.
     const eta = estimateJobEtaMs(midJob, 4000)
     expect(eta.perStageMs.translate).toBeUndefined()
-    expect(eta.overallMs).toBe(6000)
+    expect(eta.overallMs).toBe(3000)
+    // Even while still running, retryPlanForJobs exposes ONLY the halted translate stage.
+    expect(retryPlanForJobs([midJob], new Set(pages))).toEqual({
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['translate'],
+      jobIds: ['31'],
+      runIds: [31],
+    })
 
-    // Remaining pages finish detect, recognize, and inpaint, then run ends with translate failure.
-    for (const pageId of ['p2', 'p3']) {
-      for (const stage of ['detect', 'recognize', 'inpaint'] as const) {
-        receivePipeline({
-          kind: 'finished',
-          run: 31,
-          page: pageId,
-          stage,
-          batch_id: null,
-          elapsed_ms: 1000,
-          queue_wait_ms: 0,
-          inference_ms: 1000,
-          tokens: null,
-          resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
-          skipped: false,
-        })
-      }
+    // Retrying translate in-place clears halted state/error and restores step totals cleanly.
+    receivePipeline({
+      kind: 'stage_retried',
+      run: 31,
+      stage: 'translate',
+      pages: ['p1', 'p2', 'p3'],
+      retried_failed: 1,
+      restored_steps: 2,
+    })
+    const resumed = useKoharuStore.getState().jobs['31']!
+    expect(resumed.state).toBe('running')
+    expect(resumed.completed).toBe(3)
+    expect(resumed.haltedSteps).toBe(0)
+    expect(effectiveJobTotal(resumed)).toBe(9)
+    expect(resumed.failed).toEqual([])
+    expect(resumed.error).toBeNull()
+    expect(resumed.stageStats.translate).toMatchObject({ halted: false, failed: 0, error: null })
+    expect(resumed.pageStats['p1']?.stages.translate).toBeUndefined()
+
+    // Suppose p1 now succeeds translate, then p2 hits 402 again and p3 finishes GPU stages.
+    receivePipeline({
+      kind: 'finished',
+      run: 31,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: 8,
+      elapsed_ms: 400,
+      queue_wait_ms: 0,
+      inference_ms: 400,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      skipped: false,
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 31,
+      page: 'p2',
+      stage: 'translate',
+      batch_id: 9,
+      elapsed_ms: 400,
+      reason: 'translate failed: status 402 Payment Required',
+    })
+    receivePipeline({
+      kind: 'stage_failed',
+      run: 31,
+      page: 'p2',
+      stage: 'translate',
+      reason: 'translate failed: status 402 Payment Required',
+      dropped_steps: 1,
+    })
+    for (const stage of ['detect', 'recognize', 'inpaint'] as const) {
+      receivePipeline({
+        kind: 'finished',
+        run: 31,
+        page: 'p3',
+        stage,
+        batch_id: null,
+        elapsed_ms: 1000,
+        queue_wait_ms: 0,
+        inference_ms: 1000,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: false,
+      })
     }
     receivePipeline({
       kind: 'ended',
       run: 31,
       outcome: {
         kind: 'failed',
-        page: 'p1',
+        page: 'p2',
         stage: 'translate',
         reason: 'translate failed: status 402 Payment Required',
       },
@@ -515,11 +592,13 @@ describe('editor state', () => {
 
     const doneJob = useKoharuStore.getState().jobs['31']!
     expect(doneJob.state).toBe('failed')
+    // p1 (pre-skipped GPU stages + finished translate) must NOT appear in retryPlan,
+    // and only translate (not detect/recognize/inpaint) is needed for p2 and p3.
     expect(retryPlanForJobs([doneJob], new Set(pages))).toEqual({
-      pages: ['p1', 'p2', 'p3'],
+      pages: ['p2', 'p3'],
       stages: ['translate'],
       jobIds: ['31'],
-      skipCompleted: true,
+      runIds: [31],
     })
   })
 })

@@ -24,6 +24,7 @@ import {
   type PageSummary,
   type Preferences,
   type ProjectAnswer,
+  type RunId,
 } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
@@ -129,6 +130,18 @@ export function send<Args extends unknown[]>(
     .mutate()
     .catch(() => undefined)
     .finally(() => observer.reset())
+}
+
+/** Retries a pipeline run through the backend scheduler: resumes halted stages
+ * in-place while running, or starts a continuation run for strictly the failed
+ * and unfinished steps and dismisses the superseded failed job card. */
+export function retryPipelineRun(runId: RunId): void {
+  send(async () => {
+    const nextId = await commands.retryPipeline(runId)
+    if (nextId !== runId) {
+      useKoharuStore.getState().dismissJob(String(runId))
+    }
+  })
 }
 
 const projectQuery = queryOptions({

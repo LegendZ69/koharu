@@ -60,6 +60,20 @@ pub async fn fill(
     )?))
 }
 
+/// Retries `run` on the calling window's open project: resumes halted stages
+/// in-place if still active (returning the same `RunId`), or starts a
+/// continuation run with strictly the failed and unfinished steps if ended
+/// (returning the new `RunId`).
+#[tauri::command]
+#[specta::specta]
+pub async fn retry_pipeline(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    run: RunId,
+) -> Result<Option<RunId>> {
+    Ok(app.retry_pipeline(window.label(), run).await?)
+}
+
 /// Stops a single run when `run` is given, or every run on the calling window's
 /// open project when `None`; what they finished stays.
 #[tauri::command]

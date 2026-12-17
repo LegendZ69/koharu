@@ -77,7 +77,7 @@ describe('pipeline job actions', () => {
       revisions: {},
     })
     const stop = vi.spyOn(commands, 'stopPipeline').mockResolvedValue(null)
-    const run = vi.spyOn(commands, 'runPipeline').mockResolvedValue(12)
+    const retry = vi.spyOn(commands, 'retryPipeline').mockResolvedValue(12)
     const showPage = vi.spyOn(commands, 'show').mockResolvedValue(null)
 
     receivePipeline({
@@ -86,6 +86,7 @@ describe('pipeline job actions', () => {
       pages: ['p1', 'p2'],
       stages: ['detect'],
       stage_steps: { detect: 2 },
+      page_stages: { p1: ['detect'], p2: ['detect'] },
       steps: 2,
       started_at_ms: 0,
     })
@@ -103,6 +104,7 @@ describe('pipeline job actions', () => {
       pages: ['p2'],
       stages: ['translate'],
       stage_steps: { translate: 1 },
+      page_stages: { p2: ['translate'] },
       steps: 1,
       started_at_ms: 2,
     })
@@ -134,11 +136,11 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(showPage).toHaveBeenCalledWith('p2', null))
 
     fireEvent.click(screen.getByRole('button', { name: translations.activity.retry }))
-    await waitFor(() => expect(run).toHaveBeenCalledWith({ pages: ['p2'] }, ['translate'], false))
-    expect(useKoharuStore.getState().jobs['8']).toBeUndefined()
+    await waitFor(() => expect(retry).toHaveBeenCalledWith(8))
+    await waitFor(() => expect(useKoharuStore.getState().jobs['8']).toBeUndefined())
   })
 
-  it('excludes textless skipped pages from translated count and resumes unfinished stages on retry', async () => {
+  it('excludes textless skipped pages from translated count and delegates retry to retryPipeline', async () => {
     queryClient.setQueryData(projectKey, {
       name: 'Book',
       page: 'p1',
@@ -151,7 +153,7 @@ describe('pipeline job actions', () => {
       meta: {},
       revisions: {},
     })
-    const run = vi.spyOn(commands, 'runPipeline').mockResolvedValue(22)
+    const retry = vi.spyOn(commands, 'retryPipeline').mockResolvedValue(22)
 
     receivePipeline({
       kind: 'queued',
@@ -159,6 +161,11 @@ describe('pipeline job actions', () => {
       pages: ['p1', 'p2', 'p3'],
       stages: ['inpaint', 'translate'],
       stage_steps: { inpaint: 3, translate: 3 },
+      page_stages: {
+        p1: ['inpaint', 'translate'],
+        p2: ['inpaint', 'translate'],
+        p3: ['inpaint', 'translate'],
+      },
       steps: 6,
       started_at_ms: 0,
     })
@@ -205,11 +212,10 @@ describe('pipeline job actions', () => {
     expect(screen.getAllByText('0/2').length).toBeGreaterThanOrEqual(2)
     expect(screen.getAllByText('1 skipped').length).toBeGreaterThanOrEqual(2)
 
-    // Retry resumes both unfinished pages (p2 and p3) across both unfinished stages with skipCompleted=true.
+    // Retry invokes backend retryPipeline for run 19 and dismisses the superseded card.
     fireEvent.click(screen.getByRole('button', { name: translations.activity.retry }))
-    await waitFor(() =>
-      expect(run).toHaveBeenCalledWith({ pages: ['p2', 'p3'] }, ['inpaint', 'translate'], true),
-    )
+    await waitFor(() => expect(retry).toHaveBeenCalledWith(19))
+    await waitFor(() => expect(useKoharuStore.getState().jobs['19']).toBeUndefined())
   })
 
   it('expands job details by default with a bounded scrollable viewport', () => {
@@ -230,6 +236,10 @@ describe('pipeline job actions', () => {
       pages: ['p1', 'p2'],
       stages: ['detect', 'recognize', 'inpaint', 'translate'],
       stage_steps: { detect: 2, recognize: 2, inpaint: 2, translate: 2 },
+      page_stages: {
+        p1: ['detect', 'recognize', 'inpaint', 'translate'],
+        p2: ['detect', 'recognize', 'inpaint', 'translate'],
+      },
       steps: 8,
       started_at_ms: 1000,
     })
@@ -260,7 +270,7 @@ describe('pipeline job actions', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
   })
 
-  it('shows an inline error and halted badge while remaining stages keep running', () => {
+  it('shows an inline error, halted badge, and in-place retry while remaining stages keep running', async () => {
     queryClient.setQueryData(projectKey, {
       name: 'Book',
       page: 'p1',
@@ -272,12 +282,14 @@ describe('pipeline job actions', () => {
       meta: {},
       revisions: {},
     })
+    const retry = vi.spyOn(commands, 'retryPipeline').mockResolvedValue(33)
     receivePipeline({
       kind: 'queued',
       run: 33,
       pages: ['p1', 'p2'],
       stages: ['detect', 'translate'],
       stage_steps: { detect: 2, translate: 2 },
+      page_stages: { p1: ['detect', 'translate'], p2: ['detect', 'translate'] },
       steps: 4,
       started_at_ms: 1000,
     })
@@ -322,11 +334,16 @@ describe('pipeline job actions', () => {
 
     show()
 
-    // Job stays running with its Stop button while showing the translation error and Failed badge.
+    // Job stays running with its Stop button while showing the translation error, Failed badge, and Retry button.
     expect(screen.getByRole('button', { name: translations.activity.stop })).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent(
       'translate failed: status 402 Payment Required',
     )
     expect(screen.getByText(translations.activity.telemetry.batchState.failed)).toBeInTheDocument()
+
+    // Clicking Retry resumes in-place on run 33 without dismissing the active running job.
+    fireEvent.click(screen.getByRole('button', { name: translations.activity.retry }))
+    await waitFor(() => expect(retry).toHaveBeenCalledWith(33))
+    expect(useKoharuStore.getState().jobs['33']?.state).toBe('running')
   })
 })

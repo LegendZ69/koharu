@@ -11,12 +11,12 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use koharu_scene::{Hash, PageId, ProjectId};
+use koharu_scene::{LayerId, PageId, ProjectId, Rect, Session};
 use parking_lot::{Mutex, RwLock};
 use petgraph::{
     Direction::{Incoming, Outgoing},
@@ -24,22 +24,28 @@ use petgraph::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     task::{self, JoinError, JoinSet},
     time::{self, Instant},
 };
 
-use self::run::Job;
+use self::run::{HaltedStage, Job, SavedJob, page_has_detected_layers};
 pub(crate) use self::run::{Plan, Run};
 use crate::{
     Batching, Event, LoadedModel, Outcome, PipelineConfig, RunId, Stage,
-    event::Events,
+    event::{Events, now_ms},
     gpu::{Gpu, Key, Turn},
     stages::{
         self, Failed, Inputs, Member, MemberMetrics, Task,
+        inpaint::AreaWork,
         translate::{AUTO_MAX_TEXTS, Conversations},
     },
 };
+
+/// Reference-counted map of full-page batch `(page, stage)` steps currently
+/// queued or running per project, shared with [`crate::Pipeline`] so
+/// `skip_completed` runs do not duplicate in-flight work.
+pub(crate) type ActiveSteps = Arc<Mutex<HashMap<ProjectId, HashMap<(PageId, Stage), usize>>>>;
 
 /// Pages admitted and not yet written: one reading its input, one on the GPU,
 /// one writing its result, so the CPU works beside the GPU without pegging
@@ -54,6 +60,10 @@ const KEEP: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) enum Command {
     Run(Run),
+    Retry {
+        run: RunId,
+        reply: oneshot::Sender<crate::Result<Option<RunId>>>,
+    },
     Stop(Option<RunId>),
     StopProject(ProjectId),
     Unload,
@@ -97,12 +107,31 @@ pub(crate) struct StepDone {
     pub(crate) reason: Option<String>,
 }
 
-/// A running task's stage, its jobs with their metrics and start flags, and the
-/// page it fails on if none started.
+/// A running task's stage, its jobs with their metrics, start flags, and
+/// commit flags, and the page it fails on if none started.
 struct Running {
     stage: Stage,
-    jobs: Vec<(RunId, NodeIndex, Arc<MemberMetrics>, Arc<AtomicBool>)>,
+    jobs: Vec<(
+        RunId,
+        NodeIndex,
+        PageId,
+        Arc<MemberMetrics>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    )>,
     page: PageId,
+}
+
+/// Exact failed and unfinished steps saved when a run ends with failures, so
+/// retrying continues strictly from what failed without restarting completed
+/// stages or pages.
+struct RetryRecord {
+    project: ProjectId,
+    session: Arc<Mutex<Session>>,
+    mode: Mode,
+    area: Option<Arc<AreaWork>>,
+    region: Option<Rect>,
+    jobs: Vec<SavedJob>,
 }
 
 pub(crate) struct Scheduler {
@@ -112,6 +141,7 @@ pub(crate) struct Scheduler {
     events: Events,
     gpu: Gpu,
     config: Arc<RwLock<PipelineConfig>>,
+    next: Arc<AtomicU64>,
     /// In the order they were asked for.
     runs: Vec<Run>,
     /// A permit for each local-GPU task in flight.
@@ -121,9 +151,8 @@ pub(crate) struct Scheduler {
     tasks: JoinSet<anyhow::Result<()>>,
     running: HashMap<task::Id, Running>,
     conversations: Conversations,
-    /// Full-page detections that legitimately produced zero layers, keyed by
-    /// `(project, page, background_hash)`, so resumed runs skip them too.
-    detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
+    active_steps: ActiveSteps,
+    retryable: HashMap<RunId, RetryRecord>,
     /// When the models no setting uses leave: `KEEP` after a run last ended.
     idle: Option<Instant>,
 }
@@ -135,7 +164,8 @@ impl Scheduler {
         config: Arc<RwLock<PipelineConfig>>,
         events: Events,
         loaded: Arc<RwLock<Vec<LoadedModel>>>,
-        detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
+        next: Arc<AtomicU64>,
+        active_steps: ActiveSteps,
     ) -> (mpsc::UnboundedSender<Command>, Gpu) {
         let (sender, commands) = mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
@@ -147,13 +177,15 @@ impl Scheduler {
             events,
             gpu: gpu.clone(),
             config,
+            next,
             runs: Vec::new(),
             ahead: Arc::new(Semaphore::new(AHEAD)),
             wake: Arc::new(Notify::new()),
             tasks: JoinSet::new(),
             running: HashMap::new(),
             conversations: Conversations::default(),
-            detected_empty,
+            active_steps,
+            retryable: HashMap::new(),
             idle: None,
         };
         tokio::spawn(scheduler.run());
@@ -196,11 +228,16 @@ impl Scheduler {
                 self.events.end_run(run.id, Outcome::Done);
             }
             Command::Run(run) => self.runs.push(run),
+            Command::Retry { run, reply } => {
+                let result = self.retry_run(run);
+                let _ = reply.send(result);
+            }
             Command::Stop(target) => {
                 // Each stopped task's call waiting for the GPU is dropped unrun.
                 let mut stopped = false;
                 for run in std::mem::take(&mut self.runs) {
                     if target.is_none_or(|id| id == run.id) {
+                        self.clear_run_active_steps(&run);
                         run.cancel.cancel();
                         self.events.end_run(run.id, Outcome::Stopped);
                         stopped = true;
@@ -216,6 +253,7 @@ impl Scheduler {
                 let mut stopped = false;
                 for run in std::mem::take(&mut self.runs) {
                     if run.project == project {
+                        self.clear_run_active_steps(&run);
                         run.cancel.cancel();
                         self.events.end_run(run.id, Outcome::Stopped);
                         stopped = true;
@@ -233,11 +271,201 @@ impl Scheduler {
             Command::Settle => self.settle(),
             Command::Close(project) => {
                 self.conversations.close(project);
-                self.detected_empty
-                    .lock()
-                    .retain(|(project_id, _, _)| *project_id != project);
+                self.retryable.retain(|_, record| record.project != project);
+                self.active_steps.lock().remove(&project);
             }
         }
+    }
+
+    fn is_full_page_batch(run: &Run, blocks: &Option<Arc<[LayerId]>>) -> bool {
+        run.mode == Mode::Batch && run.area.is_none() && run.region.is_none() && blocks.is_none()
+    }
+
+    fn add_active_step(&self, project: ProjectId, page: PageId, stage: Stage) {
+        let mut active = self.active_steps.lock();
+        *active
+            .entry(project)
+            .or_default()
+            .entry((page, stage))
+            .or_insert(0) += 1;
+    }
+
+    fn remove_active_step(&self, project: ProjectId, page: PageId, stage: Stage) {
+        let mut active = self.active_steps.lock();
+        let Some(steps) = active.get_mut(&project) else {
+            return;
+        };
+        if let Some(count) = steps.get_mut(&(page, stage)) {
+            if *count <= 1 {
+                steps.remove(&(page, stage));
+            } else {
+                *count -= 1;
+            }
+        }
+        if steps.is_empty() {
+            active.remove(&project);
+        }
+    }
+
+    fn clear_run_active_steps(&self, run: &Run) {
+        if run.mode != Mode::Batch || run.area.is_some() || run.region.is_some() {
+            return;
+        }
+        for job in run.graph.node_weights() {
+            if job.blocks.is_none() {
+                self.remove_active_step(run.project, job.page, job.stage);
+            }
+        }
+    }
+
+    /// Retries a live run's halted stage(s) in-place without restarting
+    /// independent stages, or starts a continuation run containing strictly
+    /// the failed and unfinished steps of an ended failed run.
+    fn retry_run(&mut self, run_id: RunId) -> crate::Result<Option<RunId>> {
+        if let Some(pos) = self.runs.iter().position(|run| run.id == run_id) {
+            let latest_config = Arc::new(self.config.read().clone());
+            self.runs[pos].config = latest_config;
+            let halted = std::mem::take(&mut self.runs[pos].halted);
+            if halted.is_empty() {
+                return Ok(Some(run_id));
+            }
+            let project_id = self.runs[pos].project;
+            let is_batch = self.runs[pos].mode == Mode::Batch
+                && self.runs[pos].area.is_none()
+                && self.runs[pos].region.is_none();
+            let project = self.runs[pos].session.lock().project();
+            let mut active_to_add: Vec<(PageId, Stage)> = Vec::new();
+            let mut events_to_emit: Vec<Event> = Vec::new();
+
+            for (stage, entry) in halted {
+                let mut dedup: HashMap<PageId, SavedJob> = HashMap::new();
+                for job in entry.jobs {
+                    if project.page(job.page).is_err() {
+                        continue;
+                    }
+                    let blocks = match job.blocks {
+                        None => None,
+                        Some(list) => {
+                            let kept: Vec<LayerId> = list
+                                .iter()
+                                .copied()
+                                .filter(|id| project.layer(*id).is_ok())
+                                .collect();
+                            if kept.is_empty() {
+                                continue;
+                            }
+                            Some(Arc::from(kept))
+                        }
+                    };
+                    dedup
+                        .entry(job.page)
+                        .and_modify(|existing| {
+                            existing.was_failed |= job.was_failed;
+                            existing.index = existing.index.min(job.index);
+                            if existing.blocks.is_some() && blocks.is_none() {
+                                existing.blocks = None;
+                            }
+                        })
+                        .or_insert(SavedJob {
+                            page: job.page,
+                            index: job.index,
+                            stage,
+                            blocks,
+                            was_failed: job.was_failed,
+                        });
+                }
+                let mut kept: Vec<SavedJob> = dedup.into_values().collect();
+                kept.sort_by_key(|job| job.index);
+                let retried_failed = kept.iter().filter(|job| job.was_failed).count();
+                let restored_steps = kept.iter().filter(|job| !job.was_failed).count();
+                let pages: Vec<PageId> = kept.iter().map(|job| job.page).collect();
+                let run = &mut self.runs[pos];
+                let mut prev_translate = None;
+                for saved in kept {
+                    if is_batch && saved.blocks.is_none() {
+                        active_to_add.push((saved.page, saved.stage));
+                    }
+                    let page = saved.page;
+                    let node = run.graph.add_node(Job {
+                        page,
+                        index: saved.index,
+                        stage: saved.stage,
+                        blocks: saved.blocks,
+                        running: false,
+                    });
+                    if saved.stage != Stage::Detect
+                        && let Some(detect) = run.graph.node_indices().find(|&idx| {
+                            idx != node
+                                && run.graph[idx].page == page
+                                && run.graph[idx].stage == Stage::Detect
+                        })
+                    {
+                        run.graph.add_edge(detect, node, ());
+                    }
+                    if saved.stage == Stage::Translate {
+                        if let Some(recognize) = run.graph.node_indices().find(|&idx| {
+                            idx != node
+                                && run.graph[idx].page == page
+                                && run.graph[idx].stage == Stage::Recognize
+                        }) {
+                            run.graph.add_edge(recognize, node, ());
+                        }
+                        if let Some(prev) = prev_translate.replace(node) {
+                            run.graph.add_edge(prev, node, ());
+                        }
+                    }
+                }
+                events_to_emit.push(Event::StageRetried {
+                    run: run_id,
+                    stage,
+                    pages,
+                    retried_failed,
+                    restored_steps,
+                });
+            }
+
+            self.runs[pos].failure = None;
+            for (page, stage) in active_to_add {
+                self.add_active_step(project_id, page, stage);
+            }
+            for event in events_to_emit {
+                self.emit(event);
+            }
+            return Ok(Some(run_id));
+        }
+
+        let Some(record) = self.retryable.remove(&run_id) else {
+            return Ok(None);
+        };
+        let config = self.config.read().clone();
+        let project = record.session.lock().project();
+        let plan = Plan::from_saved_jobs(
+            &project,
+            record.mode,
+            record.area,
+            record.region,
+            &record.jobs,
+        );
+        if plan.steps() == 0 {
+            return Ok(None);
+        }
+        let new_id = RunId(self.next.fetch_add(1, Ordering::Relaxed));
+        self.events.register_project(new_id, record.project);
+        for (page, stage) in plan.full_page_steps() {
+            self.add_active_step(record.project, page, stage);
+        }
+        self.emit(Event::Queued {
+            run: new_id,
+            pages: plan.page_ids(),
+            stages: plan.stages(),
+            stage_steps: plan.stage_steps(),
+            page_stages: plan.page_stages(),
+            steps: plan.steps(),
+            started_at_ms: now_ms(),
+        });
+        let run = Run::new(new_id, record.session, record.project, config, plan);
+        self.runs.push(run);
+        Ok(Some(new_id))
     }
 
     fn done(&mut self, joined: Result<(task::Id, anyhow::Result<()>), JoinError>) {
@@ -251,6 +479,24 @@ impl Scheduler {
             .running
             .remove(&id)
             .expect("every task is recorded when it starts");
+        // If a sibling task already committed before another failure ended the
+        // run, prune it from the saved retry record so Retry won't re-run it.
+        for (run_id, _, page, metrics, _, committed) in &task.jobs {
+            if !self.runs.iter().any(|r| r.id == *run_id)
+                && (committed.load(Ordering::Relaxed) || metrics.is_skipped())
+                && let Some(record) = self.retryable.get_mut(run_id)
+            {
+                if task.stage == Stage::Detect && record.region.is_none() {
+                    Self::record_detection_for(&record.session, *page);
+                }
+                record
+                    .jobs
+                    .retain(|job| !(job.page == *page && job.stage == task.stage));
+                if record.jobs.is_empty() {
+                    self.retryable.remove(run_id);
+                }
+            }
+        }
         let runs = self.runs.len();
         match result {
             Ok(()) => self.leave(&task, |_, _| None),
@@ -278,10 +524,28 @@ impl Scheduler {
         let runs = self.runs.len();
         for mut run in std::mem::take(&mut self.runs) {
             if run.id == step.run
-                && let Some(Job { page, stage, .. }) = run.graph.remove_node(step.job)
+                && let Some(Job {
+                    page,
+                    index,
+                    stage,
+                    blocks,
+                    ..
+                }) = run.graph.remove_node(step.job)
             {
+                if Self::is_full_page_batch(&run, &blocks) {
+                    self.remove_active_step(run.project, page, stage);
+                }
                 if step.reason.is_none() && stage == Stage::Detect && run.region.is_none() {
-                    self.record_detection(&run, page);
+                    Self::record_detection_for(&run.session, page);
+                }
+                if step.reason.is_some() {
+                    run.failed_jobs.push(SavedJob {
+                        page,
+                        index,
+                        stage,
+                        blocks,
+                        was_failed: true,
+                    });
                 }
                 let elapsed_ms = step.metrics.elapsed_ms();
                 let batch_id = step.metrics.batch_id();
@@ -319,9 +583,24 @@ impl Scheduler {
         }
     }
 
-    /// Ends a run whose graph drained, reporting any isolated stage failure
-    /// recorded earlier or `Outcome::Done` otherwise.
-    fn finish_run(&self, run: Run) {
+    /// Ends a run whose graph drained, saving any failed or halted steps for
+    /// exact retry and reporting any isolated stage failure recorded earlier.
+    fn finish_run(&mut self, mut run: Run) {
+        let mut saved = run.take_retry_jobs();
+        if !saved.is_empty() {
+            saved.sort_by_key(|job| (job.index, job.stage));
+            self.retryable.insert(
+                run.id,
+                RetryRecord {
+                    project: run.project,
+                    session: Arc::clone(&run.session),
+                    mode: run.mode,
+                    area: run.area.clone(),
+                    region: run.region,
+                    jobs: saved,
+                },
+            );
+        }
         let outcome = match run.failure {
             Some((page, stage, reason)) => Outcome::Failed {
                 page,
@@ -338,13 +617,31 @@ impl Scheduler {
     fn leave<'a>(&mut self, task: &Running, reason: impl Fn(RunId, NodeIndex) -> Option<&'a str>) {
         let resources = self.events.sample_resources();
         for mut run in std::mem::take(&mut self.runs) {
-            for (id, job, metrics, _) in &task.jobs {
+            for (id, job, _, metrics, _, _) in &task.jobs {
                 if *id == run.id
-                    && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
+                    && let Some(Job {
+                        page,
+                        index,
+                        stage,
+                        blocks,
+                        ..
+                    }) = run.graph.remove_node(*job)
                 {
+                    if Self::is_full_page_batch(&run, &blocks) {
+                        self.remove_active_step(run.project, page, stage);
+                    }
                     let failed = reason(*id, *job);
                     if failed.is_none() && stage == Stage::Detect && run.region.is_none() {
-                        self.record_detection(&run, page);
+                        Self::record_detection_for(&run.session, page);
+                    }
+                    if failed.is_some() {
+                        run.failed_jobs.push(SavedJob {
+                            page,
+                            index,
+                            stage,
+                            blocks,
+                            was_failed: true,
+                        });
                     }
                     let run = *id;
                     let elapsed_ms = metrics.elapsed_ms();
@@ -381,35 +678,54 @@ impl Scheduler {
         }
     }
 
-    /// Tracks full-page detections that legitimately found zero layers so
-    /// subsequent runs with `skip_completed` don't re-run detection on blank pages.
-    fn record_detection(&self, run: &Run, page: PageId) {
-        let project = run.session.lock().project();
+    /// Persists full-page detections that legitimately found zero layout layers
+    /// so subsequent runs with `skip_completed` skip blank pages across restarts.
+    fn record_detection_for(session: &Arc<Mutex<Session>>, page: PageId) {
+        let mut session = session.lock();
+        let project = session.project();
         let Ok(shown) = project.page(page) else {
             return;
         };
-        let mut empty = self.detected_empty.lock();
-        empty.retain(|(project_id, page_id, _)| !(*project_id == run.project && *page_id == page));
-        if shown.layers.is_empty()
-            && let Some(bg) = shown.background
-        {
-            empty.insert((run.project, page, bg.file));
+        let sig = if !page_has_detected_layers(&project, page) {
+            shown.background.map(|bg| (bg.file, bg.region))
+        } else {
+            None
+        };
+        if let Err(error) = session.set_detected_empty(page, sig) {
+            tracing::warn!("failed to persist detected_empty for {page}: {error:#}");
         }
     }
 
     /// Stops only `Stage::Translate` in the run(s) `task` worked for, letting
-    /// independent stages (`Detect`, `Recognize`, `Inpaint`) finish every page.
+    /// independent stages (`Detect`, `Recognize`, `Inpaint`) finish every page
+    /// while saving the failed and remaining `Translate` steps for exact retry.
     fn fail_translate(&mut self, task: &Running, reason: &str) {
         for mut run in std::mem::take(&mut self.runs) {
-            if !task.jobs.iter().any(|(id, _, _, _)| *id == run.id) {
+            if !task.jobs.iter().any(|(id, ..)| *id == run.id) {
                 self.runs.push(run);
                 continue;
             }
-            let any_started = task.jobs.iter().any(|(id, job, _, started)| {
+            let any_started = task.jobs.iter().any(|(id, job, _, _, started, _)| {
                 *id == run.id && run.graph.contains_node(*job) && started.load(Ordering::Relaxed)
             });
             let mut failed_page = None;
-            for (id, job, metrics, started) in &task.jobs {
+            let mut halted_jobs: Vec<SavedJob> = Vec::new();
+            // Fold any earlier per-page Translate failures in this run so an
+            // in-place Retry resumes every unfinished Translate page together.
+            let mut remaining_failed = Vec::new();
+            for job in std::mem::take(&mut run.failed_jobs) {
+                if job.stage == Stage::Translate {
+                    halted_jobs.push(job);
+                } else {
+                    remaining_failed.push(job);
+                }
+            }
+            run.failed_jobs = remaining_failed;
+            if let Some(existing) = run.halted.remove(&Stage::Translate) {
+                halted_jobs.extend(existing.jobs);
+            }
+
+            for (id, job, _, metrics, started, _) in &task.jobs {
                 if *id != run.id || !run.graph.contains_node(*job) {
                     continue;
                 }
@@ -421,8 +737,25 @@ impl Scheduler {
                 if !report {
                     continue;
                 }
-                if let Some(Job { page, stage, .. }) = run.graph.remove_node(*job) {
+                if let Some(Job {
+                    page,
+                    index,
+                    stage,
+                    blocks,
+                    ..
+                }) = run.graph.remove_node(*job)
+                {
+                    if Self::is_full_page_batch(&run, &blocks) {
+                        self.remove_active_step(run.project, page, stage);
+                    }
                     failed_page.get_or_insert(page);
+                    halted_jobs.push(SavedJob {
+                        page,
+                        index,
+                        stage,
+                        blocks,
+                        was_failed: true,
+                    });
                     self.emit(Event::Failed {
                         run: *id,
                         page,
@@ -440,7 +773,30 @@ impl Scheduler {
                 .collect();
             let dropped_steps = remaining_translate.len();
             for idx in remaining_translate {
-                run.graph.remove_node(idx);
+                if let Some(Job {
+                    page,
+                    index,
+                    stage,
+                    blocks,
+                    ..
+                }) = run.graph.remove_node(idx)
+                {
+                    if Self::is_full_page_batch(&run, &blocks) {
+                        self.remove_active_step(run.project, page, stage);
+                    }
+                    halted_jobs.push(SavedJob {
+                        page,
+                        index,
+                        stage,
+                        blocks,
+                        was_failed: false,
+                    });
+                }
+            }
+            if !halted_jobs.is_empty() {
+                halted_jobs.sort_by_key(|job| (job.index, job.stage));
+                run.halted
+                    .insert(Stage::Translate, HaltedStage { jobs: halted_jobs });
             }
             let failed_page = failed_page.unwrap_or(task.page);
             run.failure
@@ -460,15 +816,33 @@ impl Scheduler {
         }
     }
 
-    /// The runs `task` worked for end, failed for `reason`.
+    /// The runs `task` worked for end, failed for `reason`, saving every failed
+    /// and unfinished step for exact retry.
     fn fail(&mut self, task: &Running, reason: &str) {
         for mut run in std::mem::take(&mut self.runs) {
-            if task.jobs.iter().any(|(id, _, _, _)| *id == run.id) {
+            if task.jobs.iter().any(|(id, ..)| *id == run.id) {
                 run.cancel.cancel();
-                for (id, job, metrics, _) in &task.jobs {
+                let mut saved = run.take_retry_jobs();
+                for (id, job, _, metrics, _, _) in &task.jobs {
                     if *id == run.id
-                        && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
+                        && let Some(Job {
+                            page,
+                            index,
+                            stage,
+                            blocks,
+                            ..
+                        }) = run.graph.remove_node(*job)
                     {
+                        if Self::is_full_page_batch(&run, &blocks) {
+                            self.remove_active_step(run.project, page, stage);
+                        }
+                        saved.push(SavedJob {
+                            page,
+                            index,
+                            stage,
+                            blocks,
+                            was_failed: true,
+                        });
                         self.emit(Event::Failed {
                             run: *id,
                             page,
@@ -478,6 +852,41 @@ impl Scheduler {
                             reason: reason.to_owned(),
                         });
                     }
+                }
+                for idx in run.graph.node_indices().collect::<Vec<_>>() {
+                    if let Some(Job {
+                        page,
+                        index,
+                        stage,
+                        blocks,
+                        ..
+                    }) = run.graph.remove_node(idx)
+                    {
+                        if Self::is_full_page_batch(&run, &blocks) {
+                            self.remove_active_step(run.project, page, stage);
+                        }
+                        saved.push(SavedJob {
+                            page,
+                            index,
+                            stage,
+                            blocks,
+                            was_failed: false,
+                        });
+                    }
+                }
+                if !saved.is_empty() {
+                    saved.sort_by_key(|job| (job.index, job.stage));
+                    self.retryable.insert(
+                        run.id,
+                        RetryRecord {
+                            project: run.project,
+                            session: Arc::clone(&run.session),
+                            mode: run.mode,
+                            area: run.area.clone(),
+                            region: run.region,
+                            jobs: saved,
+                        },
+                    );
                 }
                 self.events.end_run(
                     run.id,
@@ -513,9 +922,28 @@ impl Scheduler {
             .run(Turn::Upkeep, move |models| models.retain(&wanted));
     }
 
+    /// Whether another active run on the same project still holds a
+    /// prerequisite stage (`Detect` or `Recognize`) for `(page, stage)`.
+    fn blocked_by_other_run(&self, run_idx: usize, page: PageId, stage: Stage) -> bool {
+        if stage == Stage::Detect {
+            return false;
+        }
+        let project = self.runs[run_idx].project;
+        self.runs.iter().enumerate().any(|(other_idx, other)| {
+            other_idx != run_idx
+                && other.project == project
+                && other.graph.node_weights().any(|w| {
+                    w.page == page
+                        && (w.stage == Stage::Detect
+                            || (stage == Stage::Translate && w.stage == Stage::Recognize))
+                })
+        })
+    }
+
     /// Consecutive `Translate` nodes starting at `start` whose prior
     /// per-page stages (`Detect`/`Recognize`) have already completed.
-    fn translate_chain(run: &Run, start: NodeIndex, limit: usize) -> Vec<NodeIndex> {
+    fn translate_chain(&self, run_idx: usize, start: NodeIndex, limit: usize) -> Vec<NodeIndex> {
+        let run = &self.runs[run_idx];
         let mut chain = vec![start];
         let mut prev = start;
         while chain.len() < limit {
@@ -527,6 +955,7 @@ impl Scheduler {
                     node.stage == Stage::Translate
                         && !node.running
                         && run.graph.neighbors_directed(candidate, Incoming).count() == 1
+                        && !self.blocked_by_other_run(run_idx, node.page, Stage::Translate)
                 });
             let Some(next) = next else {
                 break;
@@ -553,13 +982,14 @@ impl Scheduler {
 
     /// Whether a ready `Translate` head `job` has enough consecutive ready pages
     /// to dispatch now without waiting for the entire run's `Detect`/`Recognize`.
-    fn translate_batch_ready(run: &Run, job: NodeIndex, pending_ocr: bool) -> bool {
+    fn translate_batch_ready(&self, run_idx: usize, job: NodeIndex, pending_ocr: bool) -> bool {
+        let run = &self.runs[run_idx];
         let batching = run.config.translator.batching;
         let target = batching.stream_target();
         if target <= 1 || !pending_ocr {
             return true;
         }
-        let chain = Self::translate_chain(run, job, target);
+        let chain = self.translate_chain(run_idx, job, target);
         if chain.len() >= target {
             return true;
         }
@@ -571,10 +1001,14 @@ impl Scheduler {
             return true;
         }
         // Check if there are no remaining `Detect`/`Recognize` jobs on pages
-        // after the tail of the chain (i.e. this is the final trailing chunk).
+        // after the tail of the chain (in this run or a sibling run on the same project).
         let tail_page = run.graph[*chain.last().expect("non-empty chain")].index;
         let more_ocr_ahead = run.graph.node_weights().any(|node| {
             matches!(node.stage, Stage::Detect | Stage::Recognize) && node.index > tail_page
+        }) || run.graph.node_weights().any(|node| {
+            node.stage == Stage::Translate
+                && node.index > tail_page
+                && self.blocked_by_other_run(run_idx, node.page, Stage::Translate)
         });
         !more_ocr_ahead
     }
@@ -587,10 +1021,13 @@ impl Scheduler {
             // while OCR is still running, or pack all remaining ready pages once
             // OCR is done (auto_chunks still respects exact model token budgets).
             Batching::Auto => {
-                let pending_ocr = run
-                    .graph
-                    .node_weights()
-                    .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize));
+                let pending_ocr = self.runs.iter().any(|other| {
+                    other.project == run.project
+                        && other
+                            .graph
+                            .node_weights()
+                            .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
+                });
                 if pending_ocr {
                     batching.stream_target()
                 } else {
@@ -602,7 +1039,7 @@ impl Scheduler {
         if limit <= 1 {
             return vec![first];
         }
-        Self::translate_chain(run, first.job, limit)
+        self.translate_chain(first.run, first.job, limit)
             .into_iter()
             .map(|job| {
                 let node = &run.graph[job];
@@ -631,16 +1068,20 @@ impl Scheduler {
             .iter()
             .enumerate()
             .flat_map(|(at, run)| {
-                let pending_ocr = run
-                    .graph
-                    .node_weights()
-                    .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize));
+                let pending_ocr = self.runs.iter().any(|other| {
+                    other.project == run.project
+                        && other
+                            .graph
+                            .node_weights()
+                            .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
+                });
                 run.graph.externals(Incoming).filter_map(move |job| {
                     let node = &run.graph[job];
+                    let blocked = self.blocked_by_other_run(at, node.page, node.stage);
                     let held = node.stage == Stage::Translate
                         && (self.conversations.busy(run.project)
-                            || !Self::translate_batch_ready(run, job, pending_ocr));
-                    (!node.running && !held).then_some(Candidate {
+                            || !self.translate_batch_ready(at, job, pending_ocr));
+                    (!node.running && !blocked && !held).then_some(Candidate {
                         run: at,
                         job,
                         stage: node.stage,
@@ -722,6 +1163,7 @@ impl Scheduler {
                     session: Arc::clone(&run.session),
                     cancel: run.cancel.clone(),
                     started: Default::default(),
+                    committed: Default::default(),
                     metrics: Arc::new(MemberMetrics::default()),
                 }
             })
@@ -746,8 +1188,10 @@ impl Scheduler {
                     (
                         member.run,
                         member.job,
+                        member.page,
                         Arc::clone(&member.metrics),
                         Arc::clone(&member.started),
+                        Arc::clone(&member.committed),
                     )
                 })
                 .collect(),
@@ -763,7 +1207,9 @@ impl Scheduler {
             permit: Mutex::new(permit),
             wake: Arc::clone(&self.wake),
         };
-        let handle = self.tasks.spawn(async move { stages::run(task, inputs).await });
+        let handle = self
+            .tasks
+            .spawn(async move { stages::run(task, inputs).await });
         self.running.insert(handle.id(), running);
     }
 }
@@ -800,8 +1246,35 @@ mod tests {
         assert!(interactive < pages && pages < next_stage && next_stage < later);
     }
 
-    #[test]
-    fn auto_batching_streams_first_chunk_without_waiting_for_all_pages() -> anyhow::Result<()> {
+    fn test_scheduler(runs: Vec<Run>) -> (Scheduler, Gpu, Events) {
+        let (_cmd_tx, commands) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let events = Events::new(Arc::new(crate::ResourceSample::default));
+        let scheduler = Scheduler {
+            commands,
+            progress_tx,
+            progress_rx,
+            events: events.clone(),
+            gpu: gpu.clone(),
+            config: Arc::new(RwLock::new(PipelineConfig::default())),
+            next: Arc::new(AtomicU64::new(10)),
+            runs,
+            ahead: Arc::new(Semaphore::new(AHEAD)),
+            wake: Arc::new(Notify::new()),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            conversations: Conversations::default(),
+            active_steps: Arc::default(),
+            retryable: HashMap::new(),
+            idle: None,
+        };
+        (scheduler, gpu, events)
+    }
+
+    #[tokio::test]
+    async fn auto_batching_streams_first_chunk_without_waiting_for_all_pages() -> anyhow::Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let mut session = Session::create(dir.path().join("test.khr"), Meta::default())?;
         let page_count = AUTO_STREAM_PAGES + 6;
@@ -852,16 +1325,18 @@ mod tests {
             .find(|&n| run.graph[n].index == 0 && run.graph[n].stage == Stage::Translate)
             .expect("translate head");
 
+        let (scheduler, gpu, _) = test_scheduler(vec![run]);
         // Even though pages 6..12 still have pending Detect & Recognize, Auto
         // batching MUST be ready to start translating pages 0..6 immediately!
         assert!(
-            Scheduler::translate_batch_ready(&run, head, true),
+            scheduler.translate_batch_ready(0, head, true),
             "Auto batching must not stall on remaining pages' Detect/Recognize"
         );
         assert_eq!(
-            Scheduler::translate_chain(&run, head, AUTO_STREAM_PAGES).len(),
+            scheduler.translate_chain(0, head, AUTO_STREAM_PAGES).len(),
             AUTO_STREAM_PAGES
         );
+        gpu.shutdown();
         Ok(())
     }
 
@@ -913,25 +1388,7 @@ mod tests {
         remove(&mut run, 0, Stage::Recognize);
         remove(&mut run, page_count - 1, Stage::Detect);
 
-        let (_cmd_tx, commands) = mpsc::unbounded_channel();
-        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
-        let mut scheduler = Scheduler {
-            commands,
-            progress_tx,
-            progress_rx,
-            events: Events::new(Arc::new(crate::ResourceSample::default)),
-            gpu: gpu.clone(),
-            config: Arc::new(RwLock::new(PipelineConfig::default())),
-            runs: vec![run],
-            ahead: Arc::new(Semaphore::new(AHEAD)),
-            wake: Arc::new(Notify::new()),
-            tasks: JoinSet::new(),
-            running: HashMap::new(),
-            conversations: Conversations::default(),
-            detected_empty: Arc::default(),
-            idle: None,
-        };
+        let (mut scheduler, gpu, _) = test_scheduler(vec![run]);
         // Hold the project's conversation as if Translate(0) were in flight.
         let _guard = scheduler
             .conversations
@@ -963,7 +1420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fatal_translation_error_stops_only_translation_while_other_stages_finish()
+    async fn fatal_translation_error_stops_only_translation_and_retries_only_unfinished_translate()
     -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let mut session = Session::create(dir.path().join("test.khr"), Meta::default())?;
@@ -1018,26 +1475,7 @@ mod tests {
         // Page 0's translation completed incrementally before page 1 failed.
         run.graph.remove_node(t0);
 
-        let (_cmd_tx, commands) = mpsc::unbounded_channel();
-        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
-        let events = Events::new(Arc::new(crate::ResourceSample::default));
-        let mut scheduler = Scheduler {
-            commands,
-            progress_tx,
-            progress_rx,
-            events: events.clone(),
-            gpu: gpu.clone(),
-            config: Arc::new(RwLock::new(PipelineConfig::default())),
-            runs: vec![run],
-            ahead: Arc::new(Semaphore::new(AHEAD)),
-            wake: Arc::new(Notify::new()),
-            tasks: JoinSet::new(),
-            running: HashMap::new(),
-            conversations: Conversations::default(),
-            detected_empty: Arc::default(),
-            idle: None,
-        };
+        let (mut scheduler, gpu, events) = test_scheduler(vec![run]);
 
         let running_task = Running {
             stage: Stage::Translate,
@@ -1045,20 +1483,26 @@ mod tests {
                 (
                     RunId(0),
                     t0,
+                    page_ids[0],
                     Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
                     Arc::new(AtomicBool::new(true)),
                 ),
                 (
                     RunId(0),
                     t1,
+                    page_ids[1],
                     Arc::new(MemberMetrics::default()),
                     Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(false)),
                 ),
                 // Unstarted trailing chunk member in the same task must be dropped, not marked failed.
                 (
                     RunId(0),
                     t2,
+                    page_ids[2],
                     Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(false)),
                     Arc::new(AtomicBool::new(false)),
                 ),
             ],
@@ -1117,15 +1561,16 @@ mod tests {
         );
 
         // Drain all remaining independent Detect/Recognize/Inpaint jobs via `leave`.
-        let remaining: Vec<(RunId, NodeIndex, Arc<MemberMetrics>, Arc<AtomicBool>)> = scheduler
-            .runs[0]
+        let remaining: Vec<_> = scheduler.runs[0]
             .graph
             .node_indices()
             .map(|idx| {
                 (
                     RunId(0),
                     idx,
+                    scheduler.runs[0].graph[idx].page,
                     Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
                     Arc::new(AtomicBool::new(true)),
                 )
             })
@@ -1155,6 +1600,249 @@ mod tests {
             }) if *page == page_ids[1] && reason.contains("402")
         ));
 
+        // Retrying the ended run must start a continuation containing ONLY Translate
+        // on pages 1..=3 (never restarting page 0 or Detect/Recognize/Inpaint).
+        let retried = scheduler.retry_run(RunId(0))?.expect("continuation run");
+        assert_ne!(retried, RunId(0));
+        assert_eq!(scheduler.runs.len(), 1);
+        let mut nodes: Vec<(PageId, Stage)> = scheduler.runs[0]
+            .graph
+            .node_weights()
+            .map(|j| (j.page, j.stage))
+            .collect();
+        nodes.sort_by_key(|(p, s)| (page_ids.iter().position(|id| id == p), *s));
+        assert_eq!(
+            nodes,
+            vec![
+                (page_ids[1], Stage::Translate),
+                (page_ids[2], Stage::Translate),
+                (page_ids[3], Stage::Translate),
+            ]
+        );
+
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_retry_resumes_halted_stage_in_place_without_restarting_other_stages()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("live.khr"), Meta::default())?;
+        let ops = (0..4)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let page_ids: Vec<PageId> = project.pages().map(|p| p.id).collect();
+        let stages = BTreeSet::from([
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let mut run = Run::new(
+            RunId(0),
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        let find_node = |run: &Run, page_index: usize, stage: Stage| {
+            run.graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == page_index && run.graph[n].stage == stage)
+                .expect("node")
+        };
+        // Pages 0 and 1 finished Detect+Recognize; page 0 finished Translate; page 1 failed Translate.
+        for i in 0..2 {
+            let d = find_node(&run, i, Stage::Detect);
+            run.graph.remove_node(d);
+            let r = find_node(&run, i, Stage::Recognize);
+            run.graph.remove_node(r);
+        }
+        let t0 = find_node(&run, 0, Stage::Translate);
+        let t1 = find_node(&run, 1, Stage::Translate);
+        run.graph.remove_node(t0);
+
+        let (mut scheduler, gpu, events) = test_scheduler(vec![run]);
+        scheduler.fail_translate(
+            &Running {
+                stage: Stage::Translate,
+                jobs: vec![(
+                    RunId(0),
+                    t1,
+                    page_ids[1],
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(false)),
+                )],
+                page: page_ids[1],
+            },
+            "translate failed: status 402 Payment Required",
+        );
+
+        // User switches model and retries while Detect/Recognize/Inpaint are still running!
+        scheduler.config.write().translator.model = "google/gemini-2.5-flash".to_owned();
+        let resumed = scheduler.retry_run(RunId(0))?;
+        assert_eq!(resumed, Some(RunId(0)));
+        assert_eq!(scheduler.runs.len(), 1);
+        assert_eq!(
+            scheduler.runs[0].config.translator.model,
+            "google/gemini-2.5-flash"
+        );
+        assert!(scheduler.runs[0].failure.is_none());
+
+        // Translate nodes restored ONLY for pages 1..=3 (not page 0), with page 1 immediately ready
+        // and pages 2..=3 still waiting on their pending Detect/Recognize nodes.
+        let translate_pages: Vec<PageId> = scheduler.runs[0]
+            .graph
+            .node_weights()
+            .filter(|j| j.stage == Stage::Translate)
+            .map(|j| j.page)
+            .collect();
+        assert_eq!(translate_pages.len(), 3);
+        assert!(!translate_pages.contains(&page_ids[0]));
+        assert!(translate_pages.contains(&page_ids[1]));
+        assert!(translate_pages.contains(&page_ids[2]));
+        assert!(translate_pages.contains(&page_ids[3]));
+
+        let ready: Vec<(usize, Stage)> = scheduler
+            .ready()
+            .into_iter()
+            .map(|c| (c.priority.page, c.stage))
+            .collect();
+        assert!(ready.contains(&(1, Stage::Translate)));
+        assert!(!ready.contains(&(2, Stage::Translate)));
+
+        assert!(events.told().iter().any(|event| matches!(
+            event,
+            Event::StageRetried {
+                run: RunId(0),
+                stage: Stage::Translate,
+                retried_failed: 1,
+                restored_steps: 2,
+                pages,
+            } if *pages == vec![page_ids[1], page_ids[2], page_ids[3]]
+        )));
+
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mid_run_failure_retry_continues_from_failed_step_without_restarting_done_stages()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("mid.khr"), Meta::default())?;
+        let ops = (0..3)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let page_ids: Vec<PageId> = project.pages().map(|p| p.id).collect();
+        let stages = BTreeSet::from([
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let mut run = Run::new(
+            RunId(0),
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        let remove = |run: &mut Run, page_index: usize, stage: Stage| {
+            let idx = run
+                .graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == page_index && run.graph[n].stage == stage)
+                .expect("node");
+            run.graph.remove_node(idx);
+        };
+        // Page 0 completed all 4 stages; page 1 completed Detect + Recognize; Inpaint on page 1 fails.
+        for stage in [
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ] {
+            remove(&mut run, 0, stage);
+        }
+        remove(&mut run, 1, Stage::Detect);
+        remove(&mut run, 1, Stage::Recognize);
+        let inpaint_p1 = run
+            .graph
+            .node_indices()
+            .find(|&n| run.graph[n].index == 1 && run.graph[n].stage == Stage::Inpaint)
+            .expect("inpaint p1");
+
+        let (mut scheduler, gpu, _) = test_scheduler(vec![run]);
+        scheduler.fail(
+            &Running {
+                stage: Stage::Inpaint,
+                jobs: vec![(
+                    RunId(0),
+                    inpaint_p1,
+                    page_ids[1],
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicBool::new(false)),
+                )],
+                page: page_ids[1],
+            },
+            "inpaint failed: OOM",
+        );
+        assert!(scheduler.runs.is_empty());
+
+        let retried = scheduler.retry_run(RunId(0))?.expect("continuation run");
+        assert_ne!(retried, RunId(0));
+        let mut nodes: Vec<(usize, Stage)> = scheduler.runs[0]
+            .graph
+            .node_weights()
+            .map(|j| {
+                (
+                    page_ids.iter().position(|id| *id == j.page).unwrap(),
+                    j.stage,
+                )
+            })
+            .collect();
+        nodes.sort();
+        // Page 0 is completely excluded; Page 1 runs ONLY Inpaint+Translate (NOT Detect/Recognize);
+        // Page 2 continues through all 4 stages.
+        assert_eq!(
+            nodes,
+            vec![
+                (1, Stage::Inpaint),
+                (1, Stage::Translate),
+                (2, Stage::Detect),
+                (2, Stage::Recognize),
+                (2, Stage::Inpaint),
+                (2, Stage::Translate),
+            ]
+        );
         gpu.shutdown();
         Ok(())
     }
@@ -1194,26 +1882,7 @@ mod tests {
             .find(|&n| run.graph[n].index == 0)
             .expect("node");
 
-        let (_cmd_tx, commands) = mpsc::unbounded_channel();
-        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
-        let events = Events::new(Arc::new(crate::ResourceSample::default));
-        let mut scheduler = Scheduler {
-            commands,
-            progress_tx,
-            progress_rx,
-            events: events.clone(),
-            gpu: gpu.clone(),
-            config: Arc::new(RwLock::new(PipelineConfig::default())),
-            runs: vec![run],
-            ahead: Arc::new(Semaphore::new(AHEAD)),
-            wake: Arc::new(Notify::new()),
-            tasks: JoinSet::new(),
-            running: HashMap::new(),
-            conversations: Conversations::default(),
-            detected_empty: Arc::default(),
-            idle: None,
-        };
+        let (mut scheduler, gpu, events) = test_scheduler(vec![run]);
 
         // Model connection failed before any page started (`started == false`).
         scheduler.fail_translate(
@@ -1222,7 +1891,9 @@ mod tests {
                 jobs: vec![(
                     RunId(0),
                     t0,
+                    page_ids[0],
                     Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(false)),
                     Arc::new(AtomicBool::new(false)),
                 )],
                 page: page_ids[0],

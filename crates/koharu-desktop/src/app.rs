@@ -697,6 +697,23 @@ impl App {
         )?)
     }
 
+    /// Retries `run` on window `label`'s open project, resuming any halted
+    /// stage in-place if still active or starting a continuation run with only
+    /// its failed and unfinished steps if it ended.
+    pub async fn retry_pipeline(&self, label: &str, run: RunId) -> Result<Option<RunId>> {
+        let project_id = self
+            .workspace(label)
+            .project
+            .lock()
+            .as_ref()
+            .map(|project| project.id)
+            .context("no project is open")?;
+        if self.pipeline.run_project(run) != Some(project_id) {
+            return Ok(None);
+        }
+        Ok(self.pipeline.retry(run).await?)
+    }
+
     /// Stops all runs of window `label`'s open project (or all runs if none is open).
     pub fn stop_window_runs(&self, label: &str) {
         let project_id = self
@@ -1024,6 +1041,7 @@ fn event_run(event: &PipelineEvent) -> RunId {
         | PipelineEvent::Finished { run, .. }
         | PipelineEvent::Failed { run, .. }
         | PipelineEvent::StageFailed { run, .. }
+        | PipelineEvent::StageRetried { run, .. }
         | PipelineEvent::Ended { run, .. } => run,
     }
 }

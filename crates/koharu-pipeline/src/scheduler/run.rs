@@ -5,7 +5,7 @@
 //! leaves the graph.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -32,7 +32,30 @@ pub(crate) struct Run {
     /// Non-recoverable failure of an isolated stage (such as `Translate`) whose
     /// remaining steps were dropped while independent stages kept running.
     pub(super) failure: Option<(PageId, Stage, String)>,
+    /// Stages halted mid-run so they can be retried in-place without
+    /// restarting independent stages, or continued after the run ends.
+    pub(super) halted: BTreeMap<Stage, HaltedStage>,
+    /// Per-page failed steps recorded during the run for exact retry.
+    pub(super) failed_jobs: Vec<SavedJob>,
     _awake: Awake,
+}
+
+/// Snapshot of a failed or unfinished step saved for exact retry.
+#[derive(Clone, Debug)]
+pub(super) struct SavedJob {
+    pub(super) page: PageId,
+    pub(super) index: usize,
+    pub(super) stage: Stage,
+    pub(super) blocks: Option<Arc<[LayerId]>>,
+    /// Whether this step emitted `Event::Failed` before being saved (as
+    /// opposed to being dropped unrun when its stage halted).
+    pub(super) was_failed: bool,
+}
+
+/// Steps saved when a stage halts mid-run while independent stages continue.
+#[derive(Clone, Debug)]
+pub(super) struct HaltedStage {
+    pub(super) jobs: Vec<SavedJob>,
 }
 
 pub(super) struct Job {
@@ -44,11 +67,11 @@ pub(super) struct Job {
     pub(super) running: bool,
 }
 
-/// One page in a [`Plan`]: its blocks (if limited) and the stages to run on it.
+/// One page in a [`Plan`]: the stages to run on it, each optionally limited to
+/// specific blocks.
 pub(crate) struct PagePlan {
     pub(super) page: PageId,
-    pub(super) blocks: Option<Arc<[LayerId]>>,
-    pub(super) stages: BTreeSet<Stage>,
+    pub(super) stages: BTreeMap<Stage, Option<Arc<[LayerId]>>>,
 }
 
 /// What a run works on: its pages in order, each with the blocks it's
@@ -80,11 +103,35 @@ impl Plan {
     pub(crate) fn stage_steps(&self) -> BTreeMap<Stage, usize> {
         let mut counts = BTreeMap::new();
         for entry in &self.pages {
-            for &stage in &entry.stages {
+            for &stage in entry.stages.keys() {
                 *counts.entry(stage).or_insert(0) += 1;
             }
         }
         counts
+    }
+
+    /// Exact stages scheduled for each page in this plan, in pipeline order.
+    pub(crate) fn page_stages(&self) -> BTreeMap<PageId, Vec<Stage>> {
+        self.pages
+            .iter()
+            .map(|entry| (entry.page, entry.stages.keys().copied().collect()))
+            .collect()
+    }
+
+    /// Full-page batch `(page, stage)` steps in this plan, used to prevent
+    /// concurrent `skip_completed` runs from duplicating in-flight work.
+    pub(crate) fn full_page_steps(&self) -> Vec<(PageId, Stage)> {
+        if self.mode != Mode::Batch || self.area.is_some() || self.region.is_some() {
+            return Vec::new();
+        }
+        self.pages
+            .iter()
+            .flat_map(|entry| {
+                entry.stages.iter().filter_map(move |(&stage, blocks)| {
+                    blocks.is_none().then_some((entry.page, stage))
+                })
+            })
+            .collect()
     }
 
     /// What a run of `stages` on `target` works on, or why it can't run.
@@ -94,18 +141,27 @@ impl Plan {
         target: &Target,
         stages: &BTreeSet<Stage>,
     ) -> Result<Self> {
-        Self::build(project, target, stages, None, false, &HashSet::new())
+        Self::build(
+            project,
+            target,
+            stages,
+            None,
+            false,
+            &HashMap::new(),
+            &HashSet::new(),
+        )
     }
 
-    /// Like [`Plan::new`], skipping already-completed stages per page when
-    /// `skip_completed` is true on a page/project target.
+    /// Like [`Plan::new`], skipping already-completed (or already-active)
+    /// stages per page when `skip_completed` is true on a page/project target.
     pub(crate) fn for_run(
         project: &Project,
         target: &Target,
         stages: &BTreeSet<Stage>,
         config: &PipelineConfig,
         skip_completed: bool,
-        detected_empty: &HashSet<(ProjectId, PageId, Hash)>,
+        detected_empty: &HashMap<PageId, (Hash, Option<Rect>)>,
+        active_steps: &HashSet<(PageId, Stage)>,
     ) -> Result<Self> {
         Self::build(
             project,
@@ -114,7 +170,74 @@ impl Plan {
             Some(config),
             skip_completed,
             detected_empty,
+            active_steps,
         )
+    }
+
+    /// Rebuilds an exact continuation plan from failed and unfinished steps,
+    /// pruning any pages or blocks removed from `project` since the original run.
+    pub(super) fn from_saved_jobs(
+        project: &Project,
+        mode: Mode,
+        area: Option<Arc<AreaWork>>,
+        region: Option<Rect>,
+        jobs: &[SavedJob],
+    ) -> Self {
+        let mut by_page: HashMap<PageId, BTreeMap<Stage, Option<Arc<[LayerId]>>>> = HashMap::new();
+        for job in jobs {
+            if project.page(job.page).is_err() {
+                continue;
+            }
+            let blocks = match &job.blocks {
+                None => None,
+                Some(list) => {
+                    let kept: Vec<LayerId> = list
+                        .iter()
+                        .copied()
+                        .filter(|id| project.layer(*id).is_ok())
+                        .collect();
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    Some(Arc::from(kept))
+                }
+            };
+            let entry = by_page.entry(job.page).or_default();
+            match entry.get_mut(&job.stage) {
+                None => {
+                    entry.insert(job.stage, blocks);
+                }
+                Some(existing) => match (existing.as_ref(), blocks) {
+                    (None, _) => {}
+                    (_, None) => *existing = None,
+                    (Some(old), Some(new)) => {
+                        let mut merged: Vec<LayerId> = old.iter().copied().collect();
+                        for id in new.iter().copied() {
+                            if !merged.contains(&id) {
+                                merged.push(id);
+                            }
+                        }
+                        *existing = Some(Arc::from(merged));
+                    }
+                },
+            }
+        }
+        let pages = project
+            .pages()
+            .filter_map(|page| {
+                let stages = by_page.remove(&page.id)?;
+                (!stages.is_empty()).then_some(PagePlan {
+                    page: page.id,
+                    stages,
+                })
+            })
+            .collect();
+        Self {
+            mode,
+            pages,
+            area,
+            region,
+        }
     }
 
     fn build(
@@ -123,23 +246,30 @@ impl Plan {
         stages: &BTreeSet<Stage>,
         config: Option<&PipelineConfig>,
         skip_completed: bool,
-        detected_empty: &HashSet<(ProjectId, PageId, Hash)>,
+        detected_empty: &HashMap<PageId, (Hash, Option<Rect>)>,
+        active_steps: &HashSet<(PageId, Stage)>,
     ) -> Result<Self> {
         if stages.is_empty() {
             return Err(Error::invalid("a run needs a stage"));
         }
+        let full_stages =
+            |blocks: Option<Arc<[LayerId]>>| -> BTreeMap<Stage, Option<Arc<[LayerId]>>> {
+                stages
+                    .iter()
+                    .map(|&stage| (stage, blocks.clone()))
+                    .collect()
+            };
         let make_pages = |ids: Vec<PageId>| {
             let pages = ids
                 .into_iter()
                 .filter_map(|page| {
                     let chosen = if skip_completed && let Some(config) = config {
-                        pending_stages(project, page, stages, config, detected_empty)
+                        pending_stages(project, page, stages, config, detected_empty, active_steps)
                     } else {
-                        stages.clone()
+                        full_stages(None)
                     };
                     (!chosen.is_empty()).then_some(PagePlan {
                         page,
-                        blocks: None,
                         stages: chosen,
                     })
                 })
@@ -182,10 +312,10 @@ impl Plan {
                     pages: project
                         .pages()
                         .filter_map(|page| {
+                            let scope: Arc<[LayerId]> = held.remove(&page.id)?.into();
                             Some(PagePlan {
                                 page: page.id,
-                                blocks: Some(held.remove(&page.id)?.into()),
-                                stages: stages.clone(),
+                                stages: full_stages(Some(scope)),
                             })
                         })
                         .collect(),
@@ -219,8 +349,7 @@ impl Plan {
                     mode: Mode::Interactive,
                     pages: vec![PagePlan {
                         page: *page,
-                        blocks: None,
-                        stages: stages.clone(),
+                        stages: full_stages(None),
                     }],
                     area: Some(Arc::new(AreaWork {
                         area: area.clone(),
@@ -239,8 +368,7 @@ impl Plan {
                     mode: Mode::Interactive,
                     pages: vec![PagePlan {
                         page: *page,
-                        blocks: None,
-                        stages: stages.clone(),
+                        stages: full_stages(None),
                     }],
                     area: None,
                     region: Some(*rect),
@@ -250,25 +378,29 @@ impl Plan {
     }
 }
 
-/// The subset of `requested` stages that still need to run on `page_id`.
+/// The subset of `requested` stages (and unfinished blocks) that still need to
+/// run on `page_id`.
 fn pending_stages(
     project: &Project,
     page_id: PageId,
     requested: &BTreeSet<Stage>,
     config: &PipelineConfig,
-    detected_empty: &HashSet<(ProjectId, PageId, Hash)>,
-) -> BTreeSet<Stage> {
+    detected_empty: &HashMap<PageId, (Hash, Option<Rect>)>,
+    active_steps: &HashSet<(PageId, Stage)>,
+) -> BTreeMap<Stage, Option<Arc<[LayerId]>>> {
     let Ok(page) = project.page(page_id) else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
-    let mut pending = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    let active_detect = active_steps.contains(&(page_id, Stage::Detect));
     if requested.contains(&Stage::Detect)
         && page.background.is_some()
+        && !active_detect
         && !page_detected(project, page, detected_empty)
     {
-        pending.insert(Stage::Detect);
+        pending.insert(Stage::Detect, None);
     }
-    let will_detect = pending.contains(&Stage::Detect);
+    let will_detect = pending.contains_key(&Stage::Detect) || active_detect;
     let unlocked_blocks: Vec<_> = if will_detect {
         Vec::new()
     } else {
@@ -280,57 +412,94 @@ fn pending_stages(
             .collect()
     };
 
-    if requested.contains(&Stage::Recognize)
-        && (will_detect
-            || unlocked_blocks.iter().any(|(id, block)| {
-                block.source.bounds().is_some()
-                    && !has_c2pa(project, *id, "ocr")
-                    && block.source.content.text().trim().is_empty()
-            }))
-    {
-        pending.insert(Stage::Recognize);
+    let active_recognize = active_steps.contains(&(page_id, Stage::Recognize));
+    let mut pending_ocr_blocks: Vec<LayerId> = Vec::new();
+    if requested.contains(&Stage::Recognize) && page.background.is_some() && !active_recognize {
+        if will_detect {
+            pending.insert(Stage::Recognize, None);
+        } else {
+            let needed: Vec<LayerId> = unlocked_blocks
+                .iter()
+                .filter(|(id, block)| {
+                    block
+                        .source
+                        .bounds()
+                        .and_then(|bounds| {
+                            Rect::covering(bounds, page.size.width, page.size.height)
+                        })
+                        .is_some()
+                        && !has_c2pa(project, *id, "ocr")
+                        && block.source.content.text().trim().is_empty()
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if !needed.is_empty() {
+                let scope = (needed.len() < unlocked_blocks.len())
+                    .then(|| Arc::<[LayerId]>::from(needed.as_slice()));
+                pending.insert(Stage::Recognize, scope);
+                pending_ocr_blocks = needed;
+            }
+        }
     }
-    let will_recognize = pending.contains(&Stage::Recognize);
 
     if requested.contains(&Stage::Inpaint)
         && page.background.is_some()
-        && (will_detect
-            || unlocked_blocks.iter().any(|(id, block)| {
-                !block.cleanup.locked
-                    && project.has_tiles(block.mask.id)
-                    && !has_c2pa(project, *id, "inpainting")
-                    && !project.has_tiles(block.cleanup.id)
-            }))
+        && !active_steps.contains(&(page_id, Stage::Inpaint))
     {
-        pending.insert(Stage::Inpaint);
+        if will_detect {
+            pending.insert(Stage::Inpaint, None);
+        } else {
+            let needed: Vec<LayerId> = unlocked_blocks
+                .iter()
+                .filter(|(id, block)| {
+                    !block.cleanup.locked
+                        && project.has_tiles(block.mask.id)
+                        && !has_c2pa(project, *id, "inpainting")
+                        && !project.has_tiles(block.cleanup.id)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if !needed.is_empty() {
+                let scope = (needed.len() < unlocked_blocks.len())
+                    .then(|| Arc::<[LayerId]>::from(needed.as_slice()));
+                pending.insert(Stage::Inpaint, scope);
+            }
+        }
     }
 
-    if requested.contains(&Stage::Translate)
-        && (will_detect
-            || will_recognize
-            || unlocked_blocks.iter().any(|(id, block)| {
-                !block.source.content.text().trim().is_empty()
-                    && !block_translated_for(project, *id, block, &config.translator.target)
-            }))
+    if requested.contains(&Stage::Translate) && !active_steps.contains(&(page_id, Stage::Translate))
     {
-        pending.insert(Stage::Translate);
+        if will_detect || active_recognize {
+            pending.insert(Stage::Translate, None);
+        } else {
+            let ocr_set: HashSet<LayerId> = pending_ocr_blocks.into_iter().collect();
+            let needed: Vec<LayerId> = unlocked_blocks
+                .iter()
+                .filter(|(id, block)| {
+                    ocr_set.contains(id)
+                        || (!block.source.content.text().trim().is_empty()
+                            && !block_translated_for(
+                                project,
+                                *id,
+                                block,
+                                &config.translator.target,
+                            ))
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if !needed.is_empty() {
+                let scope = (needed.len() < unlocked_blocks.len())
+                    .then(|| Arc::<[LayerId]>::from(needed.as_slice()));
+                pending.insert(Stage::Translate, scope);
+            }
+        }
     }
 
     pending
 }
 
-fn page_detected(
-    project: &Project,
-    page: &Page,
-    detected_empty: &HashSet<(ProjectId, PageId, Hash)>,
-) -> bool {
-    if page
-        .background
-        .is_some_and(|bg| detected_empty.contains(&(project.id(), page.id, bg.file)))
-    {
-        return true;
-    }
-    project.layers_of(page.id).is_ok_and(|layers| {
+pub(super) fn page_has_detected_layers(project: &Project, page_id: PageId) -> bool {
+    project.layers_of(page_id).is_ok_and(|layers| {
         layers.iter().any(|layer| {
             matches!(
                 layer.content,
@@ -342,6 +511,20 @@ fn page_detected(
                 .is_some()
         })
     })
+}
+
+fn page_detected(
+    project: &Project,
+    page: &Page,
+    detected_empty: &HashMap<PageId, (Hash, Option<Rect>)>,
+) -> bool {
+    if page
+        .background
+        .is_some_and(|bg| detected_empty.get(&page.id) == Some(&(bg.file, bg.region)))
+    {
+        return true;
+    }
+    page_has_detected_layers(project, page.id)
 }
 
 fn has_c2pa(project: &Project, layer: LayerId, key: &str) -> bool {
@@ -392,13 +575,13 @@ impl Run {
         for (index, entry) in plan.pages.into_iter().enumerate() {
             let jobs: BTreeMap<Stage, NodeIndex> = entry
                 .stages
-                .iter()
-                .map(|&stage| {
+                .into_iter()
+                .map(|(stage, blocks)| {
                     let job = Job {
                         page: entry.page,
                         index,
                         stage,
-                        blocks: entry.blocks.clone(),
+                        blocks,
                         running: false,
                     };
                     (stage, graph.add_node(job))
@@ -429,8 +612,20 @@ impl Run {
             graph,
             cancel: CancellationToken::new(),
             failure: None,
+            halted: BTreeMap::new(),
+            failed_jobs: Vec::new(),
             _awake: keep_awake(),
         }
+    }
+
+    /// Takes all halted-stage and per-page failed jobs accumulated so far on
+    /// this run, ready to persist into a retry record when the run ends.
+    pub(super) fn take_retry_jobs(&mut self) -> Vec<SavedJob> {
+        let mut jobs = std::mem::take(&mut self.failed_jobs);
+        for halted in std::mem::take(&mut self.halted).into_values() {
+            jobs.extend(halted.jobs);
+        }
+        jobs
     }
 }
 
@@ -663,9 +858,10 @@ mod tests {
             Stage::Translate,
         ]);
         let config = PipelineConfig::default();
-        let empty = HashSet::new();
+        let empty = HashMap::new();
+        let active = HashSet::new();
 
-        // Only p2 needs Translate; p0 (textless detected) and p1 (fully translated) are skipped; p3 (raw) needs full pipeline.
+        // Only p2 needs Translate; p0 (textless detected) and p1 (fully translated) are skipped.
         let plan = Plan::for_run(
             &project,
             &Target::Pages(vec![p0, p1, p2]),
@@ -673,10 +869,18 @@ mod tests {
             &config,
             true,
             &empty,
+            &active,
         )?;
         assert_eq!(plan.pages.len(), 1);
         assert_eq!(plan.pages[0].page, p2);
-        assert_eq!(plan.pages[0].stages, stages(&[Stage::Translate]));
+        assert_eq!(
+            plan.pages[0]
+                .stages
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            stages(&[Stage::Translate])
+        );
         assert_eq!(plan.steps(), 1);
 
         // When targeting only already-complete pages, the plan is empty (0 steps).
@@ -687,6 +891,7 @@ mod tests {
             &config,
             true,
             &empty,
+            &active,
         )?;
         assert!(already_done.pages.is_empty());
         assert_eq!(already_done.steps(), 0);
@@ -701,10 +906,135 @@ mod tests {
             &zh_config,
             true,
             &empty,
+            &active,
         )?;
         assert_eq!(retranslate.pages.len(), 1);
         assert_eq!(retranslate.pages[0].page, p1);
-        assert_eq!(retranslate.pages[0].stages, stages(&[Stage::Translate]));
+        assert_eq!(
+            retranslate.pages[0]
+                .stages
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            stages(&[Stage::Translate])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn skip_completed_narrows_partial_page_to_unfinished_blocks_and_skips_active_steps()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(
+            dir.path().join("partial.khr"),
+            koharu_scene::Meta::default(),
+        )?;
+        let mut scan = Vec::new();
+        image::RgbImage::from_pixel(100, 100, image::Rgb([255; 3])).write_to(
+            &mut std::io::Cursor::new(&mut scan),
+            image::ImageFormat::Png,
+        )?;
+        let hash = Hash::of(&scan);
+        session.apply(Edit {
+            label: "setup".to_owned(),
+            ops: vec![
+                koharu_scene::Op::AddFile { bytes: scan },
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "id": "$p0",
+                    "index": 0,
+                    "background": hash
+                }))?,
+                // Block 0: OCR'd & translated.
+                serde_json::from_value(json!({
+                    "op": "add_layer",
+                    "page": "$p0",
+                    "index": 0,
+                    "layer": {
+                        "kind": "block",
+                        "source": {
+                            "content": "猫",
+                            "language": "ja",
+                            "frame": {"box": {"bounds": {"x": 0.0, "y": 0.0, "width": 20.0, "height": 20.0}}}
+                        },
+                        "translation": {"content": "Cat", "language": "en"}
+                    }
+                }))?,
+                // Block 1: OCR'd, NOT translated.
+                serde_json::from_value(json!({
+                    "op": "add_layer",
+                    "page": "$p0",
+                    "index": 1,
+                    "layer": {
+                        "kind": "block",
+                        "source": {
+                            "content": "犬",
+                            "language": "ja",
+                            "frame": {"box": {"bounds": {"x": 30.0, "y": 0.0, "width": 20.0, "height": 20.0}}}
+                        }
+                    }
+                }))?,
+                // Page 1: fresh undetected page with scan.
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "id": "$p1",
+                    "index": 1,
+                    "background": hash
+                }))?,
+            ],
+        })?;
+        let project = session.project();
+        let page_ids: Vec<PageId> = project.pages().map(|p| p.id).collect();
+        let (p0, p1) = (page_ids[0], page_ids[1]);
+        let block1 = project.blocks(p0)?[1].0;
+        let full = stages(&[
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let config = PipelineConfig::default();
+
+        // Pretend another live run is already running Detect/Recognize/Inpaint on p1.
+        let active = HashSet::from([
+            (p1, Stage::Detect),
+            (p1, Stage::Recognize),
+            (p1, Stage::Inpaint),
+        ]);
+        let plan = Plan::for_run(
+            &project,
+            &Target::Project,
+            &full,
+            &config,
+            true,
+            &HashMap::new(),
+            &active,
+        )?;
+        assert_eq!(plan.pages.len(), 2);
+        // p0 schedules ONLY Translate, narrowed ONLY to block1 (not already-translated block0).
+        assert_eq!(plan.pages[0].page, p0);
+        assert_eq!(
+            plan.pages[0]
+                .stages
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            stages(&[Stage::Translate])
+        );
+        assert_eq!(
+            plan.pages[0].stages[&Stage::Translate].as_deref(),
+            Some(&[block1][..])
+        );
+        // p1 skips active Detect/Recognize/Inpaint and schedules ONLY Translate.
+        assert_eq!(plan.pages[1].page, p1);
+        assert_eq!(
+            plan.pages[1]
+                .stages
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            stages(&[Stage::Translate])
+        );
         Ok(())
     }
 }

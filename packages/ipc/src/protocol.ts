@@ -1239,6 +1239,8 @@ export type PipelineEvent =
       pages: PageId[]
       stages: Stage[]
       stage_steps: Partial<{ [key in Stage]: number }>
+      /**  Exact stages scheduled per page in this run. */
+      page_stages: { [key in PageId]: Stage[] }
       steps: number
       started_at_ms: number
     }
@@ -1309,6 +1311,18 @@ export type PipelineEvent =
       stage: Stage
       reason: string
       dropped_steps: number
+    }
+  /**
+   *  A halted stage inside a live run was resumed in-place from its failed
+   *  and remaining pages without restarting independent stages.
+   */
+  | {
+      kind: 'stage_retried'
+      run: RunId
+      stage: Stage
+      pages: PageId[]
+      retried_failed: number
+      restored_steps: number
     }
   | {
       kind: 'ended'
@@ -2032,6 +2046,9 @@ export const commands = {
     runner('run_pipeline', (options) =>
       invoke<RunId>('run_pipeline', { target, stages, skipCompleted }, options),
     ),
+  /** Retries `run` on the calling window's open project: resumes halted stages in-place if still active (returning the same `RunId`), or starts a continuation run with strictly the failed and unfinished steps if ended (returning the new `RunId`). */
+  retryPipeline: (run: RunId) =>
+    runner('retry_pipeline', (options) => invoke<RunId | null>('retry_pipeline', { run }, options)),
   /** Stops a single run when `run` is given, or every run on the calling window's open project when `None`; what they finished stays. */
   stopPipeline: (run: RunId | null) =>
     runner('stop_pipeline', (options) => invoke<null>('stop_pipeline', { run }, options)),

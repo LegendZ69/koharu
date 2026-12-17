@@ -225,7 +225,7 @@
   },
   "inference": {
     "entireProject": "Entire project",
-    "entireProjectDescription": "Process every page in this project.",
+    "entireProjectDescription": "Process unfinished stages across every page in this project.",
     "model": "Model",
     "noModel": "No model",
     "notSet": "Not set",

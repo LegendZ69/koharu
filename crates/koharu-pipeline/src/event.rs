@@ -78,6 +78,8 @@ pub enum Event {
         pages: Vec<PageId>,
         stages: Vec<Stage>,
         stage_steps: BTreeMap<Stage, usize>,
+        /// Exact stages scheduled per page in this run.
+        page_stages: BTreeMap<PageId, Vec<Stage>>,
         steps: usize,
         started_at_ms: u64,
     },
@@ -140,6 +142,15 @@ pub enum Event {
         stage: Stage,
         reason: String,
         dropped_steps: usize,
+    },
+    /// A halted stage inside a live run was resumed in-place from its failed
+    /// and remaining pages without restarting independent stages.
+    StageRetried {
+        run: RunId,
+        stage: Stage,
+        pages: Vec<PageId>,
+        retried_failed: usize,
+        restored_steps: usize,
     },
     Ended {
         run: RunId,
@@ -283,6 +294,7 @@ impl Events {
         | Event::Finished { run, .. }
         | Event::Failed { run, .. }
         | Event::StageFailed { run, .. }
+        | Event::StageRetried { run, .. }
         | Event::Ended { run, .. }) = &event;
         {
             let mut runs = self.runs.lock();
@@ -349,6 +361,9 @@ impl Events {
                 }
                 Event::StageFailed { stage, reason, .. } => {
                     tracing::warn!("stage {stage} stopped: {reason}");
+                }
+                Event::StageRetried { stage, pages, .. } => {
+                    tracing::info!("stage {stage} retried ({} pages)", pages.len());
                 }
                 Event::Ended { outcome, .. } => {
                     if let Outcome::Failed { reason, .. } = outcome {

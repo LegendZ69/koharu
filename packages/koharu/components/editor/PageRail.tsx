@@ -39,7 +39,7 @@ import {
   type ProjectView,
 } from '@/lib/queries'
 import { deletePages, movePage } from '@/lib/scene'
-import { pipelineStages, useKoharuStore } from '@/lib/store'
+import { jobHasHaltedStage, pipelineStages, useKoharuStore } from '@/lib/store'
 import { commands, type ImportSource, type PageSummary, type Stage } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
@@ -90,7 +90,7 @@ export function PageRail() {
   const failedJobPagesKey = useKoharuStore((state) => {
     const ids: string[] = []
     for (const job of Object.values(state.jobs)) {
-      if (job.state === 'failed') ids.push(...job.failed)
+      if (job.state === 'failed' || jobHasHaltedStage(job)) ids.push(...job.failed)
     }
     return ids.join('\0')
   })

@@ -1,13 +1,16 @@
 //! The session: the open project, its file, and its undo history. Every
 //! committed edit is durable, so there's no save.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use tokio::sync::broadcast;
 
 use crate::{
-    Change, Edit, Error, Hash, History, LayerId, Meta, Project, ProjectId, Rect, Result, Revision,
-    Tiles, change, edit,
+    Change, Edit, Error, Hash, History, LayerId, Meta, PageId, Project, ProjectId, Rect, Result,
+    Revision, Tiles, change, edit,
     history::{ProjectDigest, StepDiff},
     project::Picture,
     store::{LoadedStep, ProjectFileStats, Store, compute_project_stats},
@@ -33,6 +36,7 @@ pub struct Session {
     revision: Revision,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    detected_empty: HashMap<PageId, (Hash, Option<Rect>)>,
     changes: broadcast::Sender<Change>,
 }
 
@@ -59,6 +63,7 @@ impl Session {
             digest,
             Vec::new(),
             Vec::new(),
+            HashMap::new(),
         ))
     }
 
@@ -86,6 +91,7 @@ impl Session {
             opened.digest,
             to_steps(opened.undo),
             to_steps(opened.redo),
+            opened.detected_empty,
         ))
     }
 
@@ -120,6 +126,7 @@ impl Session {
         digest: ProjectDigest,
         undo: Vec<Step>,
         redo: Vec<Step>,
+        detected_empty: HashMap<PageId, (Hash, Option<Rect>)>,
     ) -> Self {
         Self {
             store,
@@ -129,6 +136,7 @@ impl Session {
             revision: Revision::new(),
             undo,
             redo,
+            detected_empty,
             changes: broadcast::channel(CHANGES).0,
         }
     }
@@ -193,6 +201,31 @@ impl Session {
     /// Records the current timestamp as the project's last export time.
     pub fn mark_exported(&mut self) -> Result<i64> {
         self.store.mark_exported()
+    }
+
+    /// Pages whose scan completed full-page detection with zero layout layers.
+    #[must_use]
+    pub fn detected_empty(&self) -> &HashMap<PageId, (Hash, Option<Rect>)> {
+        &self.detected_empty
+    }
+
+    /// Persists or clears a page's empty-detection signature so project-wide
+    /// runs skip already-scanned blank/textless pages even after reopening.
+    pub fn set_detected_empty(
+        &mut self,
+        page: PageId,
+        background: Option<(Hash, Option<Rect>)>,
+    ) -> Result<()> {
+        self.store.set_detected_empty(page, background)?;
+        match background {
+            Some(sig) => {
+                self.detected_empty.insert(page, sig);
+            }
+            None => {
+                self.detected_empty.remove(&page);
+            }
+        }
+        Ok(())
     }
 
     /// Computes lightweight page/translation/export statistics from this open session.
@@ -741,5 +774,56 @@ mod tests {
         }
         let inspected_done = Session::inspect(&path).expect("inspect done");
         assert_eq!(inspected_done.completed_pages, 2);
+    }
+
+    #[test]
+    fn detected_empty_persists_across_reopen_and_clears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("empty_detect.khr");
+        let page_id;
+        let bg_hash = Hash::of(b"blank-page");
+        let region = Some(Rect {
+            x: 0,
+            y: 120,
+            width: 100,
+            height: 200,
+        });
+        {
+            let mut session = Session::create(&path, Meta::default()).expect("create");
+            let change = session
+                .apply(Edit {
+                    label: "setup".to_owned(),
+                    ops: vec![
+                        serde_json::from_value(json!({
+                            "op": "add_page",
+                            "index": 0,
+                            "size": { "width": 100, "height": 200 }
+                        }))
+                        .unwrap(),
+                    ],
+                })
+                .expect("apply");
+            page_id = change.pages.added[0];
+            session
+                .set_detected_empty(page_id, Some((bg_hash, region)))
+                .expect("record detected_empty");
+            assert_eq!(
+                session.detected_empty().get(&page_id),
+                Some(&(bg_hash, region))
+            );
+        }
+        {
+            let mut reopened = Session::open(&path, Meta::default()).expect("reopen");
+            assert_eq!(
+                reopened.detected_empty().get(&page_id),
+                Some(&(bg_hash, region))
+            );
+            reopened
+                .set_detected_empty(page_id, None)
+                .expect("clear detected_empty");
+            assert!(!reopened.detected_empty().contains_key(&page_id));
+        }
+        let reopened_again = Session::open(&path, Meta::default()).expect("reopen again");
+        assert!(reopened_again.detected_empty().is_empty());
     }
 }

@@ -7,15 +7,15 @@ use std::{
     time::Duration,
 };
 
-use koharu_scene::{Hash, PageId, ProjectId, Session};
+use koharu_scene::{ProjectId, Session};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::{
     Error, Event, LoadedModel, PipelineConfig, Request, ResourceSample, Result, RunId,
     event::{Events, ResourceSampler, now_ms},
     gpu::Gpu,
-    scheduler::{Command, Plan, Run, Scheduler},
+    scheduler::{ActiveSteps, Command, Plan, Run, Scheduler},
 };
 
 /// Runs Koharu's models for the app, its canvas, and the agent alike: a
@@ -30,8 +30,8 @@ struct Shared {
     commands: mpsc::UnboundedSender<Command>,
     gpu: Gpu,
     loaded: Arc<RwLock<Vec<LoadedModel>>>,
-    detected_empty: Arc<Mutex<HashSet<(ProjectId, PageId, Hash)>>>,
-    next: AtomicU64,
+    active_steps: ActiveSteps,
+    next: Arc<AtomicU64>,
 }
 
 impl Pipeline {
@@ -49,12 +49,14 @@ impl Pipeline {
         let config = Arc::new(RwLock::new(config));
         let events = Events::new(sampler);
         let loaded = Arc::new(RwLock::new(Vec::new()));
-        let detected_empty = Arc::new(Mutex::new(HashSet::new()));
+        let active_steps: ActiveSteps = Arc::default();
+        let next = Arc::new(AtomicU64::new(0));
         let (commands, gpu) = Scheduler::spawn(
             Arc::clone(&config),
             events.clone(),
             Arc::clone(&loaded),
-            Arc::clone(&detected_empty),
+            Arc::clone(&next),
+            Arc::clone(&active_steps),
         );
         Self(Arc::new(Shared {
             config,
@@ -62,8 +64,8 @@ impl Pipeline {
             commands,
             gpu,
             loaded,
-            detected_empty,
-            next: AtomicU64::new(0),
+            active_steps,
+            next,
         }))
     }
 
@@ -92,8 +94,21 @@ impl Pipeline {
         let config = request
             .config
             .unwrap_or_else(|| self.0.config.read().clone());
-        let project = session.lock().project();
-        let detected_empty = self.0.detected_empty.lock().clone();
+        let (project, detected_empty) = {
+            let guard = session.lock();
+            (guard.project(), guard.detected_empty().clone())
+        };
+        let project_id = project.id();
+        let active_steps: HashSet<_> = if request.skip_completed {
+            self.0
+                .active_steps
+                .lock()
+                .get(&project_id)
+                .map(|steps| steps.keys().copied().collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let plan = Plan::for_run(
             &project,
             &request.target,
@@ -101,15 +116,24 @@ impl Pipeline {
             &config,
             request.skip_completed,
             &detected_empty,
+            &active_steps,
         )?;
         let id = RunId(self.0.next.fetch_add(1, Ordering::Relaxed));
-        let project_id = project.id();
         // Register project ownership before emitting `Event::Queued` so
         // listeners can route every event of the run to the right window.
         self.0.events.register_project(id, project_id);
+        let full_steps = plan.full_page_steps();
+        if !full_steps.is_empty() {
+            let mut active = self.0.active_steps.lock();
+            let entry = active.entry(project_id).or_default();
+            for step in full_steps {
+                *entry.entry(step).or_insert(0) += 1;
+            }
+        }
         let pages = plan.page_ids();
         let stages = plan.stages();
         let stage_steps = plan.stage_steps();
+        let page_stages = plan.page_stages();
         let steps = plan.steps();
         self.0.events.send(Event::Queued {
             run: id,
@@ -117,11 +141,24 @@ impl Pipeline {
             pages,
             stages,
             stage_steps,
+            page_stages,
             started_at_ms: now_ms(),
         });
         let run = Run::new(id, session, project_id, config, plan);
         self.send(Command::Run(run));
         Ok(id)
+    }
+
+    /// Retries a run's failed/halted stage(s) in-place if the run is still
+    /// active (returning the same `RunId`), or starts a continuation run with
+    /// strictly the failed and unfinished steps if the run has ended (returning
+    /// the new `RunId`). Returns `None` when nothing remains to retry.
+    pub async fn retry(&self, run: RunId) -> Result<Option<RunId>> {
+        let (reply, receiver) = oneshot::channel();
+        self.send(Command::Retry { run, reply });
+        receiver
+            .await
+            .map_err(|_| Error::invalid("the pipeline scheduler is no longer running"))?
     }
 
     /// What `run` told so far, its events in order, once it ended or `wait`
@@ -347,6 +384,7 @@ mod tests {
             | Event::Finished { run, .. }
             | Event::Failed { run, .. }
             | Event::StageFailed { run, .. }
+            | Event::StageRetried { run, .. }
             | Event::Ended { run, .. } => *run == run_b,
         }));
         assert!(matches!(
@@ -432,6 +470,23 @@ mod tests {
                 },
                 ..
             })
+        ));
+
+        // Retrying the failed run must queue ONLY Translate across the 3 pages
+        // and must NOT restart Detect, Recognize, or Inpaint.
+        let retry_run = pipeline
+            .retry(run)
+            .await
+            .expect("retry")
+            .expect("continuation run id");
+        assert_ne!(retry_run, run);
+        let retry_history = pipeline
+            .history(retry_run, Duration::from_secs(5))
+            .await
+            .expect("retry history");
+        assert!(matches!(
+            retry_history.first(),
+            Some(Event::Queued { stages, steps: 3, .. }) if stages == &[Stage::Translate]
         ));
         pipeline.shutdown();
     }
