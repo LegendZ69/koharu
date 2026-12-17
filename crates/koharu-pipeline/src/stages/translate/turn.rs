@@ -11,7 +11,7 @@ use koharu_llm::{
             message::{DocumentSourceKind, Image, ImageMediaType, UserContent},
         },
         driver::DynModel,
-        error::{ErrorKind, ErrorReport},
+        error::{ErrorKind, ErrorReport, FailureClass},
         operation::Completion,
         structured_output::json_in_text,
     },
@@ -352,7 +352,13 @@ pub(super) fn is_batch_splittable(error: &anyhow::Error) -> bool {
     let Some(report) = prompt_report(prompt) else {
         return false;
     };
-    if matches!(report.http_status, Some(401 | 403 | 404)) {
+    if matches!(report.http_status, Some(401 | 402 | 403 | 404 | 429)) {
+        return false;
+    }
+    if matches!(
+        report.failure_class(),
+        FailureClass::Auth | FailureClass::RateLimited
+    ) {
         return false;
     }
     !matches!(
@@ -931,6 +937,27 @@ mod tests {
             ..ErrorReport::new(ErrorKind::Denied, "Invalid API key")
         });
         let missed = Missed::from(auth_err);
+        assert!(missed.why.is_none());
+        let err: anyhow::Error = missed.into();
+        assert!(!is_batch_splittable(&err));
+
+        let payment_err = PromptError::Report(ErrorReport {
+            http_status: Some(402),
+            ..ErrorReport::new(
+                ErrorKind::ProviderResponse,
+                "Your prepayment credits are depleted.",
+            )
+        });
+        let missed = Missed::from(payment_err);
+        assert!(missed.why.is_none());
+        let err: anyhow::Error = missed.into();
+        assert!(!is_batch_splittable(&err));
+
+        let rate_err = PromptError::Report(ErrorReport {
+            http_status: Some(429),
+            ..ErrorReport::new(ErrorKind::ProviderResponse, "Too Many Requests")
+        });
+        let missed = Missed::from(rate_err);
         assert!(missed.why.is_none());
         let err: anyhow::Error = missed.into();
         assert!(!is_batch_splittable(&err));

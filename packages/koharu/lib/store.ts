@@ -235,6 +235,8 @@ export interface StageTelemetry {
   skipped: number
   failed: number
   active: number
+  halted: boolean
+  error: string | null
   elapsedMs: number
   queueWaitMs: number
   inferenceMs: number
@@ -263,6 +265,8 @@ export interface Job {
   /** The page stages done, of `total`. */
   completed: number
   total: number
+  /** Remaining steps dropped when an isolated stage stopped early. */
+  haltedSteps: number
   /** The stage started last, and its page. */
   stage: Stage | null
   page: PageId | null
@@ -653,6 +657,8 @@ function emptyStageTelemetry(total: number): StageTelemetry {
     skipped: 0,
     failed: 0,
     active: 0,
+    halted: false,
+    error: null,
     elapsedMs: 0,
     queueWaitMs: 0,
     inferenceMs: 0,
@@ -684,6 +690,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
     state: 'running',
     completed: 0,
     total: 0,
+    haltedSteps: 0,
     stage: null,
     page: null,
     error: null,
@@ -950,12 +957,40 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
           },
         },
       }
+      const batches =
+        event.batch_id != null
+          ? current.batches.map((batch) =>
+              batch.batchId === event.batch_id && batch.state !== 'split'
+                ? { ...batch, state: 'failed' as const }
+                : batch,
+            )
+          : current.batches
       return {
         ...failed(current, event),
         completed: current.completed + 1,
         active,
+        batches,
         stageStats: { ...current.stageStats, [event.stage]: nextStage },
         pageStats: { ...current.pageStats, [event.page]: nextPage },
+      }
+    }
+    case 'stage_failed': {
+      const active = { ...current.active }
+      for (const [key, entry] of Object.entries(active)) {
+        if (entry.stage === event.stage) delete active[key]
+      }
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        active: 0,
+        halted: true,
+        error: event.reason,
+      }
+      return {
+        ...failed(current, event),
+        active,
+        haltedSteps: current.haltedSteps + event.dropped_steps,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
       }
     }
     case 'ended': {
@@ -1030,6 +1065,11 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
   }
 }
 
+/** Remaining effective step total excluding steps dropped from halted stages. */
+export function effectiveJobTotal(job: Job): number {
+  return Math.max(job.completed, job.total - job.haltedSteps)
+}
+
 /** Estimates remaining milliseconds overall and per stage, accounting for
  * overlapped GPU (detect/recognize/inpaint) and translation lanes. */
 export function estimateJobEtaMs(
@@ -1044,6 +1084,7 @@ export function estimateJobEtaMs(
   for (const stage of job.stages) {
     const stat = job.stageStats[stage]
     if (!stat) continue
+    if (stat.halted) continue
     const done = stat.completed + stat.skipped + stat.failed
     const remaining = Math.max(0, stat.total - done)
     if (remaining === 0) {
@@ -1100,9 +1141,10 @@ export function estimateJobEtaMs(
   }
 
   // Fallback before per-stage EWMAs warm up: simple linear projection once >= 1 step finishes.
-  if (job.completed > 0 && job.total > job.completed) {
+  const activeTotal = effectiveJobTotal(job)
+  if (job.completed > 0 && activeTotal > job.completed) {
     const elapsed = Math.max(1, now - job.startedAt)
-    const overallMs = (elapsed / job.completed) * (job.total - job.completed)
+    const overallMs = (elapsed / job.completed) * (activeTotal - job.completed)
     return { overallMs, perStageMs }
   }
   return { overallMs: null, perStageMs }

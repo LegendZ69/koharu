@@ -25,6 +25,7 @@ import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { cldrLocales } from '@/lib/i18n'
 import { send, usePages } from '@/lib/queries'
 import {
+  effectiveJobTotal,
   estimateJobEtaMs,
   pipelineStages,
   retryPlanForJobs,
@@ -111,6 +112,10 @@ function jobHasDetails(job: Job): boolean {
   )
 }
 
+function jobHasHaltedStage(job: Job): boolean {
+  return Object.values(job.stageStats).some((stat) => Boolean(stat?.halted))
+}
+
 export function ActivityCenter() {
   const { t } = useTranslation()
   const jobs = useKoharuStore((state) => state.jobs)
@@ -147,7 +152,9 @@ export function ActivityCenter() {
     chapter !== null ||
     runningDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'running')
-  const failing = failedDownloads.length > 0 || visibleJobs.some((job) => job.state === 'failed')
+  const failing =
+    failedDownloads.length > 0 ||
+    visibleJobs.some((job) => job.state === 'failed' || jobHasHaltedStage(job))
   const anyExpanded = visibleJobs.some((job) => !collapsedJobs[job.id] && jobHasDetails(job))
 
   return (
@@ -462,6 +469,15 @@ function JobItem({
 
   const summaryFooter = (
     <div className='mt-1.5 space-y-1.5'>
+      {job.state === 'running' && job.error && (
+        <div
+          role='alert'
+          className='flex items-start gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-[10px] text-destructive'
+        >
+          <CircleAlert className='mt-0.5 size-3 shrink-0' aria-hidden='true' />
+          <p className='max-h-24 min-w-0 flex-1 overflow-y-auto wrap-anywhere'>{job.error}</p>
+        </div>
+      )}
       <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-muted-foreground tabular-nums'>
         <span className='inline-flex items-center gap-1'>
           <Clock className='size-2.5 shrink-0' />
@@ -611,7 +627,7 @@ function JobItem({
       label={label}
       detail={activeSummary}
       completed={job.completed}
-      total={job.total}
+      total={effectiveJobTotal(job)}
       footer={summaryFooter}
       action={
         <Button
@@ -711,6 +727,11 @@ function JobTelemetryPanel({
                         <span className='size-1.5 animate-pulse rounded-full bg-primary' />
                       )}
                       {t(`phase.${stage}`, { defaultValue: stage })}
+                      {stat.halted && (
+                        <span className='rounded bg-destructive/15 px-1.5 py-0.5 text-[9px] font-normal text-destructive'>
+                          {t('activity.telemetry.batchState.failed')}
+                        </span>
+                      )}
                     </span>
                     <span className='text-muted-foreground tabular-nums'>
                       {stat.completed}/{effectiveTotal}

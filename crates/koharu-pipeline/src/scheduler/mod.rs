@@ -9,7 +9,10 @@ mod run;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -94,10 +97,11 @@ pub(crate) struct StepDone {
     pub(crate) reason: Option<String>,
 }
 
-/// A running task's stage, its jobs with their metrics, and the page it fails on.
+/// A running task's stage, its jobs with their metrics and start flags, and the
+/// page it fails on if none started.
 struct Running {
     stage: Stage,
-    jobs: Vec<(RunId, NodeIndex, Arc<MemberMetrics>)>,
+    jobs: Vec<(RunId, NodeIndex, Arc<MemberMetrics>, Arc<AtomicBool>)>,
     page: PageId,
 }
 
@@ -252,9 +256,12 @@ impl Scheduler {
             Ok(()) => self.leave(&task, |_, _| None),
             Err(error) => {
                 let reason = format!("{} failed: {error:#}", task.stage);
-                match error.is::<Failed>() {
-                    true => self.leave(&task, |_, _| Some(&reason)),
-                    false => self.fail(&task, &reason),
+                if error.is::<Failed>() {
+                    self.leave(&task, |_, _| Some(&reason));
+                } else if task.stage == Stage::Translate {
+                    self.fail_translate(&task, &reason);
+                } else {
+                    self.fail(&task, &reason);
                 }
             }
         }
@@ -302,7 +309,7 @@ impl Scheduler {
                 });
             }
             if run.graph.node_count() == 0 {
-                self.events.end_run(run.id, Outcome::Done);
+                self.finish_run(run);
             } else {
                 self.runs.push(run);
             }
@@ -312,12 +319,26 @@ impl Scheduler {
         }
     }
 
+    /// Ends a run whose graph drained, reporting any isolated stage failure
+    /// recorded earlier or `Outcome::Done` otherwise.
+    fn finish_run(&self, run: Run) {
+        let outcome = match run.failure {
+            Some((page, stage, reason)) => Outcome::Failed {
+                page,
+                stage,
+                reason,
+            },
+            None => Outcome::Done,
+        };
+        self.events.end_run(run.id, outcome);
+    }
+
     /// `task`'s jobs leave their runs, finished or failed for `reason`, and a
     /// run ends with its last.
     fn leave<'a>(&mut self, task: &Running, reason: impl Fn(RunId, NodeIndex) -> Option<&'a str>) {
         let resources = self.events.sample_resources();
         for mut run in std::mem::take(&mut self.runs) {
-            for (id, job, metrics) in &task.jobs {
+            for (id, job, metrics, _) in &task.jobs {
                 if *id == run.id
                     && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
                 {
@@ -353,7 +374,7 @@ impl Scheduler {
                 }
             }
             if run.graph.node_count() == 0 {
-                self.events.end_run(run.id, Outcome::Done);
+                self.finish_run(run);
             } else {
                 self.runs.push(run);
             }
@@ -376,12 +397,75 @@ impl Scheduler {
         }
     }
 
+    /// Stops only `Stage::Translate` in the run(s) `task` worked for, letting
+    /// independent stages (`Detect`, `Recognize`, `Inpaint`) finish every page.
+    fn fail_translate(&mut self, task: &Running, reason: &str) {
+        for mut run in std::mem::take(&mut self.runs) {
+            if !task.jobs.iter().any(|(id, _, _, _)| *id == run.id) {
+                self.runs.push(run);
+                continue;
+            }
+            let any_started = task.jobs.iter().any(|(id, job, _, started)| {
+                *id == run.id && run.graph.contains_node(*job) && started.load(Ordering::Relaxed)
+            });
+            let mut failed_page = None;
+            for (id, job, metrics, started) in &task.jobs {
+                if *id != run.id || !run.graph.contains_node(*job) {
+                    continue;
+                }
+                let report = if any_started {
+                    started.load(Ordering::Relaxed)
+                } else {
+                    failed_page.is_none()
+                };
+                if !report {
+                    continue;
+                }
+                if let Some(Job { page, stage, .. }) = run.graph.remove_node(*job) {
+                    failed_page.get_or_insert(page);
+                    self.emit(Event::Failed {
+                        run: *id,
+                        page,
+                        stage,
+                        batch_id: metrics.batch_id(),
+                        elapsed_ms: metrics.elapsed_ms(),
+                        reason: reason.to_owned(),
+                    });
+                }
+            }
+            let remaining_translate: Vec<NodeIndex> = run
+                .graph
+                .node_indices()
+                .filter(|&idx| run.graph[idx].stage == Stage::Translate)
+                .collect();
+            let dropped_steps = remaining_translate.len();
+            for idx in remaining_translate {
+                run.graph.remove_node(idx);
+            }
+            let failed_page = failed_page.unwrap_or(task.page);
+            run.failure
+                .get_or_insert_with(|| (failed_page, task.stage, reason.to_owned()));
+            if run.graph.node_count() == 0 {
+                self.finish_run(run);
+            } else {
+                self.emit(Event::StageFailed {
+                    run: run.id,
+                    page: failed_page,
+                    stage: task.stage,
+                    reason: reason.to_owned(),
+                    dropped_steps,
+                });
+                self.runs.push(run);
+            }
+        }
+    }
+
     /// The runs `task` worked for end, failed for `reason`.
     fn fail(&mut self, task: &Running, reason: &str) {
         for mut run in std::mem::take(&mut self.runs) {
-            if task.jobs.iter().any(|(id, _, _)| *id == run.id) {
+            if task.jobs.iter().any(|(id, _, _, _)| *id == run.id) {
                 run.cancel.cancel();
-                for (id, job, metrics) in &task.jobs {
+                for (id, job, metrics, _) in &task.jobs {
                     if *id == run.id
                         && let Some(Job { page, stage, .. }) = run.graph.remove_node(*job)
                     {
@@ -658,7 +742,14 @@ impl Scheduler {
             stage: first.stage,
             jobs: members
                 .iter()
-                .map(|member| (member.run, member.job, Arc::clone(&member.metrics)))
+                .map(|member| {
+                    (
+                        member.run,
+                        member.job,
+                        Arc::clone(&member.metrics),
+                        Arc::clone(&member.started),
+                    )
+                })
                 .collect(),
             page: members[0].page,
         };
@@ -869,5 +960,290 @@ mod tests {
         assert!(parts.iter().all(|&p| (4_416..=4_417).contains(&p)));
         assert_eq!(stages::amortize(0, 4, 0), 0);
         assert_eq!(stages::amortize(1_234, 1, 0), 1_234);
+    }
+
+    #[tokio::test]
+    async fn fatal_translation_error_stops_only_translation_while_other_stages_finish()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("test.khr"), Meta::default())?;
+        let ops = (0..4)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let page_ids: Vec<PageId> = project.pages().map(|p| p.id).collect();
+        let stages = BTreeSet::from([
+            Stage::Detect,
+            Stage::Recognize,
+            Stage::Inpaint,
+            Stage::Translate,
+        ]);
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let mut run = Run::new(
+            RunId(0),
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        let find_node = |run: &Run, page_index: usize, stage: Stage| {
+            run.graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == page_index && run.graph[n].stage == stage)
+                .expect("node")
+        };
+
+        // Simulate pages 0 and 1 finished Detect+Recognize; page 0 already succeeded Translate,
+        // page 1 started Translate and hit 402 Payment Required, while pages 2 and 3 still have
+        // Detect, Recognize, Inpaint, Translate pending and pages 0..1 still have Inpaint pending.
+        for i in 0..2 {
+            let d = find_node(&run, i, Stage::Detect);
+            run.graph.remove_node(d);
+            let r = find_node(&run, i, Stage::Recognize);
+            run.graph.remove_node(r);
+        }
+        let t0 = find_node(&run, 0, Stage::Translate);
+        let t1 = find_node(&run, 1, Stage::Translate);
+        let t2 = find_node(&run, 2, Stage::Translate);
+        // Page 0's translation completed incrementally before page 1 failed.
+        run.graph.remove_node(t0);
+
+        let (_cmd_tx, commands) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let events = Events::new(Arc::new(crate::ResourceSample::default));
+        let mut scheduler = Scheduler {
+            commands,
+            progress_tx,
+            progress_rx,
+            events: events.clone(),
+            gpu: gpu.clone(),
+            config: Arc::new(RwLock::new(PipelineConfig::default())),
+            runs: vec![run],
+            ahead: Arc::new(Semaphore::new(AHEAD)),
+            wake: Arc::new(Notify::new()),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            conversations: Conversations::default(),
+            detected_empty: Arc::default(),
+            idle: None,
+        };
+
+        let running_task = Running {
+            stage: Stage::Translate,
+            jobs: vec![
+                (
+                    RunId(0),
+                    t0,
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
+                ),
+                (
+                    RunId(0),
+                    t1,
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
+                ),
+                // Unstarted trailing chunk member in the same task must be dropped, not marked failed.
+                (
+                    RunId(0),
+                    t2,
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+            ],
+            page: page_ids[0],
+        };
+
+        scheduler.fail_translate(&running_task, "translate failed: 402 Payment Required");
+
+        // The run must stay alive and uncancelled so Detect, Recognize, and Inpaint finish.
+        assert_eq!(scheduler.runs.len(), 1);
+        assert!(!scheduler.runs[0].cancel.is_cancelled());
+        assert!(
+            !scheduler.runs[0]
+                .graph
+                .node_weights()
+                .any(|job| job.stage == Stage::Translate),
+            "no Translate nodes should remain after fatal translation error"
+        );
+        assert!(
+            scheduler.runs[0]
+                .graph
+                .node_weights()
+                .any(|job| job.stage == Stage::Detect)
+        );
+        assert!(
+            scheduler.runs[0]
+                .graph
+                .node_weights()
+                .any(|job| job.stage == Stage::Inpaint)
+        );
+
+        let told = events.told();
+        // Only page 1 (actually started & still in graph) emitted Event::Failed.
+        let failed_pages: Vec<PageId> = told
+            .iter()
+            .filter_map(|event| match event {
+                Event::Failed { page, stage, .. } if *stage == Stage::Translate => Some(*page),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed_pages, vec![page_ids[1]]);
+        // StageFailed reports the failed page (page 1, NOT page 0) and 2 dropped pages (pages 2 & 3).
+        assert!(told.iter().any(|event| matches!(
+            event,
+            Event::StageFailed {
+                page,
+                stage: Stage::Translate,
+                dropped_steps: 2,
+                ..
+            } if *page == page_ids[1]
+        )));
+        assert!(
+            !told
+                .iter()
+                .any(|event| matches!(event, Event::Ended { .. }))
+        );
+
+        // Drain all remaining independent Detect/Recognize/Inpaint jobs via `leave`.
+        let remaining: Vec<(RunId, NodeIndex, Arc<MemberMetrics>, Arc<AtomicBool>)> = scheduler
+            .runs[0]
+            .graph
+            .node_indices()
+            .map(|idx| {
+                (
+                    RunId(0),
+                    idx,
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(true)),
+                )
+            })
+            .collect();
+        scheduler.leave(
+            &Running {
+                stage: Stage::Inpaint,
+                jobs: remaining,
+                page: page_ids[0],
+            },
+            |_, _| None,
+        );
+
+        // Once all remaining independent stages complete, the run ends with Outcome::Failed
+        // pointing at the failed translation page (page 1).
+        assert!(scheduler.runs.is_empty());
+        let final_events = events.told();
+        assert!(matches!(
+            final_events.last(),
+            Some(Event::Ended {
+                outcome: Outcome::Failed {
+                    page,
+                    stage: Stage::Translate,
+                    reason,
+                },
+                ..
+            }) if *page == page_ids[1] && reason.contains("402")
+        ));
+
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fatal_translation_error_in_translate_only_run_ends_immediately() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("test.khr"), Meta::default())?;
+        let ops = (0..3)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let page_ids: Vec<PageId> = project.pages().map(|p| p.id).collect();
+        let stages = BTreeSet::from([Stage::Translate]);
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let run = Run::new(
+            RunId(0),
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        let t0 = run
+            .graph
+            .node_indices()
+            .find(|&n| run.graph[n].index == 0)
+            .expect("node");
+
+        let (_cmd_tx, commands) = mpsc::unbounded_channel();
+        let (progress_tx, progress_rx) = mpsc::unbounded_channel();
+        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let events = Events::new(Arc::new(crate::ResourceSample::default));
+        let mut scheduler = Scheduler {
+            commands,
+            progress_tx,
+            progress_rx,
+            events: events.clone(),
+            gpu: gpu.clone(),
+            config: Arc::new(RwLock::new(PipelineConfig::default())),
+            runs: vec![run],
+            ahead: Arc::new(Semaphore::new(AHEAD)),
+            wake: Arc::new(Notify::new()),
+            tasks: JoinSet::new(),
+            running: HashMap::new(),
+            conversations: Conversations::default(),
+            detected_empty: Arc::default(),
+            idle: None,
+        };
+
+        // Model connection failed before any page started (`started == false`).
+        scheduler.fail_translate(
+            &Running {
+                stage: Stage::Translate,
+                jobs: vec![(
+                    RunId(0),
+                    t0,
+                    Arc::new(MemberMetrics::default()),
+                    Arc::new(AtomicBool::new(false)),
+                )],
+                page: page_ids[0],
+            },
+            "translate failed: missing API key",
+        );
+
+        assert!(scheduler.runs.is_empty());
+        let told = events.told();
+        assert!(matches!(
+            told.last(),
+            Some(Event::Ended {
+                outcome: Outcome::Failed {
+                    page,
+                    stage: Stage::Translate,
+                    reason,
+                },
+                ..
+            }) if *page == page_ids[0] && reason.contains("missing API key")
+        ));
+        gpu.shutdown();
+        Ok(())
     }
 }

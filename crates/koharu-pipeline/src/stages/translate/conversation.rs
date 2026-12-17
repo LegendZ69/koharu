@@ -112,6 +112,12 @@ impl Conversation {
         Ok(model)
     }
 
+    /// Drops the cached hosted client so a subsequent retry reconnects with
+    /// fresh credentials or provider state.
+    pub(super) fn reset_hosted(&mut self) {
+        self.hosted = None;
+    }
+
     /// The newest of `history` to send beside what rig estimates at `asked`
     /// tokens: from where it started last time, while that leaves `model`'s
     /// reserve free; otherwise, or before anything was counted, as many exchanges

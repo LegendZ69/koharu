@@ -29,6 +29,9 @@ pub(crate) struct Run {
     pub(super) region: Option<Rect>,
     pub(super) graph: StableDiGraph<Job, ()>,
     pub(super) cancel: CancellationToken,
+    /// Non-recoverable failure of an isolated stage (such as `Translate`) whose
+    /// remaining steps were dropped while independent stages kept running.
+    pub(super) failure: Option<(PageId, Stage, String)>,
     _awake: Awake,
 }
 
@@ -425,6 +428,7 @@ impl Run {
             region: plan.region,
             graph,
             cancel: CancellationToken::new(),
+            failure: None,
             _awake: keep_awake(),
         }
     }

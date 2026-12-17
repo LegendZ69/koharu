@@ -303,6 +303,9 @@ pub(crate) async fn translate(
         let (translations, usage) = match result {
             Ok(done) => done,
             Err(error) => {
+                if !error.is::<Failed>() && !error.is::<Stopped>() {
+                    conversation.reset_hosted();
+                }
                 let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                 member.metrics.set_elapsed_ms(elapsed_ms);
                 let queue_wait_ms = member.metrics.queue_wait_ms.load(Ordering::Relaxed);
@@ -434,6 +437,7 @@ pub(crate) async fn translate(
                     );
                 }
                 Err(error) => {
+                    conversation.reset_hosted();
                     let elapsed_ms = batch_started.elapsed().as_millis() as u64;
                     member.metrics.set_elapsed_ms(elapsed_ms);
                     task.emit_batch_finished(
@@ -574,7 +578,16 @@ pub(crate) async fn translate(
                 }
             }
             Err(error) => {
+                conversation.reset_hosted();
                 let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                let chunk_len = chunk.len();
+                for (pos, &idx) in chunk.iter().enumerate() {
+                    loaded[idx].0.metrics.set_elapsed_ms(amortize(
+                        batch_elapsed_ms,
+                        chunk_len,
+                        pos,
+                    ));
+                }
                 task.emit_batch_finished(
                     batch_id,
                     &chunk_members,

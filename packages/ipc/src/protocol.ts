@@ -1306,6 +1306,19 @@ export type PipelineEvent =
       elapsed_ms: number
       reason: string
     }
+  /**
+   *  A stage stopped after a non-recoverable error while independent stages
+   *  in the same run continue; `dropped_steps` counts remaining steps of
+   *  that stage removed from the run.
+   */
+  | {
+      kind: 'stage_failed'
+      run: RunId
+      page: PageId
+      stage: Stage
+      reason: string
+      dropped_steps: number
+    }
   | {
       kind: 'ended'
       run: RunId

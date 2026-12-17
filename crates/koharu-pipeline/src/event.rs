@@ -131,6 +131,16 @@ pub enum Event {
         elapsed_ms: u64,
         reason: String,
     },
+    /// A stage stopped after a non-recoverable error while independent stages
+    /// in the same run continue; `dropped_steps` counts remaining steps of
+    /// that stage removed from the run.
+    StageFailed {
+        run: RunId,
+        page: PageId,
+        stage: Stage,
+        reason: String,
+        dropped_steps: usize,
+    },
     Ended {
         run: RunId,
         outcome: Outcome,
@@ -272,6 +282,7 @@ impl Events {
         | Event::Started { run, .. }
         | Event::Finished { run, .. }
         | Event::Failed { run, .. }
+        | Event::StageFailed { run, .. }
         | Event::Ended { run, .. }) = &event;
         {
             let mut runs = self.runs.lock();
@@ -335,6 +346,9 @@ impl Events {
                 } => {
                     tracing::warn!("a page failed: {reason}");
                     record.stages.remove(&(*page, *stage));
+                }
+                Event::StageFailed { stage, reason, .. } => {
+                    tracing::warn!("stage {stage} stopped: {reason}");
                 }
                 Event::Ended { outcome, .. } => {
                     if let Outcome::Failed { reason, .. } = outcome {

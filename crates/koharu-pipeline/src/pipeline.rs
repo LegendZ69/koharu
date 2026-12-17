@@ -346,6 +346,7 @@ mod tests {
             | Event::Started { run, .. }
             | Event::Finished { run, .. }
             | Event::Failed { run, .. }
+            | Event::StageFailed { run, .. }
             | Event::Ended { run, .. } => *run == run_b,
         }));
         assert!(matches!(
@@ -354,6 +355,84 @@ mod tests {
         ));
         assert!(pipeline.told_for(id_a, a_reopened).is_empty());
 
+        pipeline.shutdown();
+    }
+
+    #[tokio::test]
+    async fn translation_error_does_not_stop_other_stages_in_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session =
+            Session::create(dir.path().join("multi.khr"), koharu_scene::Meta::default())
+                .expect("session");
+        session
+            .apply(Edit {
+                label: "setup".to_owned(),
+                ops: serde_json::from_value(json!([
+                    {"op": "add_page", "id": "$p0", "index": 0, "size": {"width": 100, "height": 100}},
+                    {"op": "add_layer", "page": "$p0", "index": 0, "layer": {
+                        "kind": "block", "source": {"content": "猫", "language": "ja"}
+                    }},
+                    {"op": "add_page", "id": "$p1", "index": 1, "size": {"width": 100, "height": 100}},
+                    {"op": "add_layer", "page": "$p1", "index": 0, "layer": {
+                        "kind": "block", "source": {"content": "犬", "language": "ja"}
+                    }},
+                    {"op": "add_page", "id": "$p2", "index": 2, "size": {"width": 100, "height": 100}},
+                    {"op": "add_layer", "page": "$p2", "index": 0, "layer": {
+                        "kind": "block", "source": {"content": "鳥", "language": "ja"}
+                    }},
+                ]))
+                .expect("ops"),
+            })
+            .expect("apply");
+        let session = Arc::new(Mutex::new(session));
+        let mut config = PipelineConfig::default();
+        config.translator.model = "nonexistent/model".to_owned();
+        let pipeline = Pipeline::new(config);
+        let run = pipeline
+            .run(
+                session,
+                Request {
+                    target: Target::Project,
+                    stages: BTreeSet::from([
+                        Stage::Detect,
+                        Stage::Recognize,
+                        Stage::Inpaint,
+                        Stage::Translate,
+                    ]),
+                    config: None,
+                    skip_completed: false,
+                },
+            )
+            .expect("run");
+
+        let history = pipeline
+            .history(run, Duration::from_secs(5))
+            .await
+            .expect("history");
+
+        // All 3 pages must finish Detect, Recognize, and Inpaint despite Translate failing.
+        for expected_stage in [Stage::Detect, Stage::Recognize, Stage::Inpaint] {
+            let finished = history
+                .iter()
+                .filter(|event| {
+                    matches!(event, Event::Finished { stage, .. } if *stage == expected_stage)
+                })
+                .count();
+            assert_eq!(
+                finished, 3,
+                "expected all 3 pages to finish {expected_stage}, got {finished}"
+            );
+        }
+        assert!(matches!(
+            history.last(),
+            Some(Event::Ended {
+                outcome: Outcome::Failed {
+                    stage: Stage::Translate,
+                    ..
+                },
+                ..
+            })
+        ));
         pipeline.shutdown();
     }
 }

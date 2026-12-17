@@ -259,4 +259,74 @@ describe('pipeline job actions', () => {
     fireEvent.click(toggle)
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
   })
+
+  it('shows an inline error and halted badge while remaining stages keep running', () => {
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 2, translated: 0 },
+        { id: 'p2', size: { width: 100, height: 100 }, background: null, texts: 2, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    receivePipeline({
+      kind: 'queued',
+      run: 33,
+      pages: ['p1', 'p2'],
+      stages: ['detect', 'translate'],
+      stage_steps: { detect: 2, translate: 2 },
+      steps: 4,
+      started_at_ms: 1000,
+    })
+    receivePipeline({
+      kind: 'finished',
+      run: 33,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      elapsed_ms: 500,
+      queue_wait_ms: 0,
+      inference_ms: 500,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      skipped: false,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 33,
+      page: 'p2',
+      stage: 'detect',
+      batch_id: null,
+      started_at_ms: 1500,
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 33,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: null,
+      elapsed_ms: 200,
+      reason: 'translate failed: status 402 Payment Required',
+    })
+    receivePipeline({
+      kind: 'stage_failed',
+      run: 33,
+      page: 'p1',
+      stage: 'translate',
+      reason: 'translate failed: status 402 Payment Required',
+      dropped_steps: 1,
+    })
+
+    show()
+
+    // Job stays running with its Stop button while showing the translation error and Failed badge.
+    expect(screen.getByRole('button', { name: translations.activity.stop })).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'translate failed: status 402 Payment Required',
+    )
+    expect(screen.getByText(translations.activity.telemetry.batchState.failed)).toBeInTheDocument()
+  })
 })

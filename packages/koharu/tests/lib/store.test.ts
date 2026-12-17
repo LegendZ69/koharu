@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  effectiveJobTotal,
   estimateJobEtaMs,
   receiveDownload,
   receivePipeline,
@@ -390,6 +391,134 @@ describe('editor state', () => {
       pages: ['p2', 'p3'],
       stages: ['recognize', 'inpaint', 'translate'],
       jobIds: ['21'],
+      skipCompleted: true,
+    })
+  })
+
+  it('keeps running other stages when translation halts, excludes halted stage from ETA, and retries translate only', () => {
+    useKoharuStore.setState({ jobs: {} })
+    const pages = ['p1', 'p2', 'p3']
+    receivePipeline({
+      kind: 'queued',
+      run: 31,
+      pages,
+      stages: ['detect', 'recognize', 'inpaint', 'translate'],
+      stage_steps: { detect: 3, recognize: 3, inpaint: 3, translate: 3 },
+      steps: 12,
+      started_at_ms: 0,
+    })
+    for (const stage of ['detect', 'recognize', 'inpaint'] as const) {
+      receivePipeline({
+        kind: 'finished',
+        run: 31,
+        page: 'p1',
+        stage,
+        batch_id: null,
+        elapsed_ms: 1000,
+        queue_wait_ms: 0,
+        inference_ms: 1000,
+        tokens: null,
+        resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+        skipped: false,
+      })
+    }
+    receivePipeline({
+      kind: 'batch_started',
+      run: 31,
+      batch_id: 7,
+      stage: 'translate',
+      pages: ['p1'],
+      model: 'gemini/gemini-4-neon',
+      started_at_ms: 3000,
+    })
+    receivePipeline({
+      kind: 'started',
+      run: 31,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: 7,
+      started_at_ms: 3000,
+    })
+    receivePipeline({
+      kind: 'batch_finished',
+      run: 31,
+      batch_id: 7,
+      stage: 'translate',
+      pages: ['p1'],
+      elapsed_ms: 500,
+      queue_wait_ms: 0,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      split: false,
+    })
+    receivePipeline({
+      kind: 'failed',
+      run: 31,
+      page: 'p1',
+      stage: 'translate',
+      batch_id: 7,
+      elapsed_ms: 500,
+      reason: 'translate failed: status 402 Payment Required',
+    })
+    receivePipeline({
+      kind: 'stage_failed',
+      run: 31,
+      page: 'p1',
+      stage: 'translate',
+      reason: 'translate failed: status 402 Payment Required',
+      dropped_steps: 2,
+    })
+
+    const midJob = useKoharuStore.getState().jobs['31']!
+    expect(midJob.state).toBe('running')
+    expect(midJob.batches[0]?.state).toBe('failed')
+    expect(midJob.stageStats.translate).toMatchObject({ halted: true, active: 0, failed: 1 })
+    expect(effectiveJobTotal(midJob)).toBe(10)
+    // Remaining GPU stages: detect (2*1000) + recognize (2*1000) + inpaint (2*1000) = 6000ms.
+    const eta = estimateJobEtaMs(midJob, 4000)
+    expect(eta.perStageMs.translate).toBeUndefined()
+    expect(eta.overallMs).toBe(6000)
+
+    // Remaining pages finish detect, recognize, and inpaint, then run ends with translate failure.
+    for (const pageId of ['p2', 'p3']) {
+      for (const stage of ['detect', 'recognize', 'inpaint'] as const) {
+        receivePipeline({
+          kind: 'finished',
+          run: 31,
+          page: pageId,
+          stage,
+          batch_id: null,
+          elapsed_ms: 1000,
+          queue_wait_ms: 0,
+          inference_ms: 1000,
+          tokens: null,
+          resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+          skipped: false,
+        })
+      }
+    }
+    receivePipeline({
+      kind: 'ended',
+      run: 31,
+      outcome: {
+        kind: 'failed',
+        page: 'p1',
+        stage: 'translate',
+        reason: 'translate failed: status 402 Payment Required',
+      },
+      elapsed_ms: 9500,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    const doneJob = useKoharuStore.getState().jobs['31']!
+    expect(doneJob.state).toBe('failed')
+    expect(retryPlanForJobs([doneJob], new Set(pages))).toEqual({
+      pages: ['p1', 'p2', 'p3'],
+      stages: ['translate'],
+      jobIds: ['31'],
       skipCompleted: true,
     })
   })

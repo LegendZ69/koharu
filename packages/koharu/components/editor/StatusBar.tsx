@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next'
 
 import { formatDuration } from '@/components/editor/ActivityCenter'
 import { send, usePage, useProject } from '@/lib/queries'
-import { estimateJobEtaMs, useKoharuStore } from '@/lib/store'
+import { effectiveJobTotal, estimateJobEtaMs, useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import {
   DropdownMenu,
@@ -106,7 +106,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
         <span className='inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary tabular-nums'>
           <LoaderCircle className='size-2.5 shrink-0 animate-spin' aria-hidden='true' />
           <span>
-            {activeJob.completed}/{activeJob.total}
+            {activeJob.completed}/{effectiveJobTotal(activeJob)}
           </span>
           <span className='text-primary/70'>·</span>
           <span>{formatDuration(activeElapsed)}</span>

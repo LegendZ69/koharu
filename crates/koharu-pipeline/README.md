@@ -304,10 +304,11 @@ changing the model or the instructions, loses nothing.
   once.
 - **Failure.** A page the translation model blocks, can't fit, or answers with
   nothing it can take, fails alone: it's named with the reason, and the run goes
-  on. Any other
-  failure would come again with the next page, so it ends its run, a panic
-  included. What it finished stays. Stopping is the same without the error, for
-  every run, and cuts short a diffusion model's redraw under way.
+  on. Any other translation failure stops only translation for that run so
+  independent stages (`detect`, `recognize`, `inpaint`) still finish every page;
+  the run ends failed once they do. Any other stage failure ends its run, a
+  panic included. What it finished stays. Stopping is the same without the
+  error, for every run, and cuts short a diffusion model's redraw under way.
 
 ## 6. Settings
 

@@ -161,6 +161,9 @@ async fn main() -> Result<()> {
             Event::Failed { page, reason, .. } => {
                 println!("{elapsed:7.1}s page {} {reason}", number(page))
             }
+            Event::StageFailed { stage, reason, .. } => {
+                println!("{elapsed:7.1}s stage {stage} stopped: {reason}")
+            }
             Event::Ended {
                 run: ended,
                 outcome,
