@@ -1,7 +1,9 @@
 //! The thread that owns the models and runs one call at a time, as
 //! koharu-llm's engine thread owns its model, so a model is never shared and
-//! needs no lock. Calls wait in a priority queue, so an interactive run goes
-//! ahead at the next call. A model loads the first time a stage asks for it and stays
+//! needs no lock. Calls wait in a fair priority queue: upkeep goes first,
+//! interactive runs preempt batch runs at the next call, and batch runs from
+//! different open projects share GPU time fairly so no window starves behind
+//! another. A model loads the first time a stage asks for it and stays
 //! until the settings switch away from it, `unload` is called, or the
 //! pipeline ends; one no setting uses, which a run brought, stays five minutes
 //! after a run last ended. Nothing is unloaded to make room: a model that doesn't fit
@@ -10,20 +12,24 @@
 
 use std::{
     any::Any,
-    cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
 use bytesize::ByteSize;
 use koharu_runtime::Device;
+use koharu_scene::ProjectId;
 use koharu_torch::Cuda;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Result, Stage, scheduler::Priority};
+use crate::{
+    Error, Result, RunId, Stage,
+    scheduler::{Mode, Priority},
+};
 
 /// Summary of a model currently resident on the pipeline GPU thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, specta::Type)]
@@ -36,12 +42,16 @@ pub struct LoadedModel {
 /// Work for the GPU thread.
 pub(crate) type Work = Box<dyn FnOnce(&mut Models) + Send>;
 
-/// A call's place in line, the smallest first: model upkeep goes ahead of
-/// every stage's call.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// A call's place in line: model upkeep goes ahead of every stage's call,
+/// interactive stages preempt batch stages, and batch stages from different
+/// projects share GPU time fairly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Turn {
     Upkeep,
-    Stage(Priority),
+    Stage {
+        project: ProjectId,
+        priority: Priority,
+    },
 }
 
 /// The way to the GPU thread. It ends, unloading the models and joining its
@@ -98,40 +108,55 @@ impl Gpu {
                     device: None,
                     mirror,
                 };
-                let mut queue = BinaryHeap::new();
-                let mut sent = 0;
+                let mut queue = FairQueue::default();
                 const CACHE_FLUSH_INTERVAL: u32 = 16;
+                const IDLE_RESET: Duration = Duration::from_secs(5);
                 let mut calls_since_flush: u32 = 0;
                 loop {
                     if models.shutdown.is_cancelled() {
                         break;
                     }
-                    // Waits only when nothing is queued; release libtorch's
-                    // allocator cache during idle gaps so unified memory stays
-                    // lean between translation batches.
-                    let first = match queue.is_empty() {
-                        true => {
-                            if calls_since_flush > 0 {
-                                models.empty_cache();
-                                calls_since_flush = 0;
-                            }
-                            match receiver.recv() {
-                                Ok(call) => Some(call),
-                                Err(_) => break,
-                            }
+                    // Drain any calls already waiting in the channel before
+                    // declaring the GPU idle so fairness state and allocator
+                    // cache survive back-to-back calls across windows.
+                    for (turn, work) in receiver.try_iter() {
+                        queue.push(turn, work);
+                    }
+                    if queue.is_empty() {
+                        if calls_since_flush > 0 {
+                            models.empty_cache();
+                            calls_since_flush = 0;
                         }
-                        false => None,
-                    };
-                    for (turn, work) in first.into_iter().chain(receiver.try_iter()) {
-                        queue.push(Call { turn, sent, work });
-                        sent += 1;
+                        let idle_since = Instant::now();
+                        match receiver.recv() {
+                            Ok((turn, work)) => {
+                                if idle_since.elapsed() >= IDLE_RESET {
+                                    queue.reset_idle();
+                                }
+                                queue.push(turn, work);
+                                for (turn, work) in receiver.try_iter() {
+                                    queue.push(turn, work);
+                                }
+                            }
+                            Err(_) => break,
+                        }
                     }
                     if models.shutdown.is_cancelled() {
                         break;
                     }
                     if let Some(call) = queue.pop() {
-                        let is_stage = matches!(call.turn, Turn::Stage(_));
+                        let batch_project = match call.turn {
+                            Turn::Stage { project, priority } if priority.mode == Mode::Batch => {
+                                Some(project)
+                            }
+                            _ => None,
+                        };
+                        let is_stage = matches!(call.turn, Turn::Stage { .. });
+                        let started = Instant::now();
                         (call.work)(&mut models);
+                        if let Some(project) = batch_project {
+                            queue.record_batch(project, started.elapsed().as_micros() as u64);
+                        }
                         if is_stage {
                             calls_since_flush += 1;
                             if calls_since_flush >= CACHE_FLUSH_INTERVAL {
@@ -198,33 +223,134 @@ impl Drop for Shutdown {
     }
 }
 
-/// A queued call; `BinaryHeap` pops the greatest, so the order is reversed:
-/// the earliest turn, then the earliest sent.
-struct Call {
+/// Maximum GPU-time credit (30s) a returning project keeps relative to the
+/// active floor after a long pause (such as waiting on a hosted rate limit),
+/// large enough to cover slow generative inpainting turns while preventing a
+/// long-idle window from monopolizing the GPU when it resumes.
+const MAX_LAG_US: u64 = 30_000_000;
+
+/// A queued call for the GPU thread.
+struct Call<W = Work> {
     turn: Turn,
     sent: u64,
-    work: Work,
+    work: W,
 }
 
-impl Ord for Call {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (other.turn, other.sent).cmp(&(self.turn, self.sent))
+/// Fair GPU queue with CFS-style virtual runtime across concurrent batch
+/// projects, preserving strict `Upkeep > Interactive > Batch` priority and
+/// `(run, page, stage, sent)` ordering within each project.
+struct FairQueue<W = Work> {
+    calls: Vec<Call<W>>,
+    vruntime_us: HashMap<ProjectId, u64>,
+    last_served: HashMap<ProjectId, u64>,
+    last_run: HashMap<ProjectId, RunId>,
+    last_batch_project: Option<ProjectId>,
+    served_seq: u64,
+    sent: u64,
+}
+
+impl<W> Default for FairQueue<W> {
+    fn default() -> Self {
+        Self {
+            calls: Vec::new(),
+            vruntime_us: HashMap::new(),
+            last_served: HashMap::new(),
+            last_run: HashMap::new(),
+            last_batch_project: None,
+            served_seq: 0,
+            sent: 0,
+        }
     }
 }
 
-impl PartialOrd for Call {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl<W> FairQueue<W> {
+    fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    fn reset_idle(&mut self) {
+        self.vruntime_us.clear();
+        self.last_served.clear();
+        self.last_run.clear();
+        self.last_batch_project = None;
+        self.served_seq = 0;
+    }
+
+    /// Baseline virtual runtime across currently queued batch projects and the
+    /// most recently served batch project so newly started windows join at the
+    /// live floor without inheriting stale backlog credit.
+    fn floor(&self) -> u64 {
+        let queued_min = self.calls.iter().filter_map(|call| match call.turn {
+            Turn::Stage { project, priority } if priority.mode == Mode::Batch => {
+                self.vruntime_us.get(&project).copied()
+            }
+            _ => None,
+        });
+        let recent = self
+            .last_batch_project
+            .and_then(|project| self.vruntime_us.get(&project).copied());
+        queued_min.chain(recent).min().unwrap_or(0)
+    }
+
+    fn push(&mut self, turn: Turn, work: W) {
+        if let Turn::Stage { project, priority } = turn
+            && priority.mode == Mode::Batch
+        {
+            let floor = self.floor();
+            let same_run = self.last_run.get(&project) == Some(&priority.run);
+            if !same_run {
+                self.vruntime_us.insert(project, floor);
+                self.last_served.insert(project, 0);
+                self.last_run.insert(project, priority.run);
+            } else {
+                let min_allowed = floor.saturating_sub(MAX_LAG_US);
+                let entry = self.vruntime_us.entry(project).or_insert(floor);
+                if *entry < min_allowed {
+                    *entry = min_allowed;
+                }
+            }
+        }
+        let sent = self.sent;
+        self.sent += 1;
+        self.calls.push(Call { turn, sent, work });
+    }
+
+    fn pop(&mut self) -> Option<Call<W>> {
+        let (index, _) = self
+            .calls
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, call)| match call.turn {
+                Turn::Upkeep => (0u8, 0u64, 0u64, RunId(0), 0usize, Stage::Detect, call.sent),
+                Turn::Stage { priority, .. } if priority.mode == Mode::Interactive => (
+                    1u8,
+                    0u64,
+                    0u64,
+                    priority.run,
+                    priority.page,
+                    priority.stage,
+                    call.sent,
+                ),
+                Turn::Stage { project, priority } => (
+                    2u8,
+                    self.vruntime_us.get(&project).copied().unwrap_or(0),
+                    self.last_served.get(&project).copied().unwrap_or(0),
+                    priority.run,
+                    priority.page,
+                    priority.stage,
+                    call.sent,
+                ),
+            })?;
+        Some(self.calls.swap_remove(index))
+    }
+
+    fn record_batch(&mut self, project: ProjectId, elapsed_us: u64) {
+        self.served_seq += 1;
+        self.last_served.insert(project, self.served_seq);
+        *self.vruntime_us.entry(project).or_insert(0) += elapsed_us.max(1);
+        self.last_batch_project = Some(project);
     }
 }
-
-impl PartialEq for Call {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Call {}
 
 /// A model as the settings name it: its stage, and its name there.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -389,5 +515,142 @@ fn failure(key: &Key, device: &Device, cuda: bool, source: anyhow::Error) -> Err
         reserved: ByteSize(held.map_or(0, |held| held.reserved)),
         active: ByteSize(held.map_or(0, |held| held.active)),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project_id(n: u128) -> ProjectId {
+        ProjectId(koharu_scene::Uuid::from_u128(n))
+    }
+
+    fn batch_turn(project: ProjectId, run: u64, page: usize, stage: Stage) -> Turn {
+        Turn::Stage {
+            project,
+            priority: Priority {
+                mode: Mode::Batch,
+                run: RunId(run),
+                page,
+                stage,
+            },
+        }
+    }
+
+    fn interactive_turn(project: ProjectId, run: u64, page: usize, stage: Stage) -> Turn {
+        Turn::Stage {
+            project,
+            priority: Priority {
+                mode: Mode::Interactive,
+                run: RunId(run),
+                page,
+                stage,
+            },
+        }
+    }
+
+    #[test]
+    fn fair_queue_interleaves_projects_by_gpu_time_and_preserves_preemption() {
+        let project_a = project_id(1);
+        let project_b = project_id(2);
+        let mut queue = FairQueue::<&str>::default();
+
+        // Project A runs heavily first (simulating a long-running window at 60s of GPU time).
+        queue.push(batch_turn(project_a, 0, 0, Stage::Recognize), "a-0");
+        assert_eq!(queue.pop().unwrap().work, "a-0");
+        queue.record_batch(project_a, 60_000_000);
+
+        // Project A queues another heavy batch; Project B opens later with RunId(1).
+        queue.push(batch_turn(project_a, 0, 1, Stage::Recognize), "a-1");
+        queue.push(batch_turn(project_b, 1, 0, Stage::Detect), "b-0");
+
+        // Project B must run immediately ahead of A's next queued batch, not starve behind RunId(0).
+        assert_eq!(queue.pop().unwrap().work, "b-0");
+        queue.record_batch(project_b, 400_000);
+
+        // Next, A (at 60.0s) runs a 3s OCR batch ahead of B (at 60.4s).
+        queue.push(batch_turn(project_b, 1, 1, Stage::Detect), "b-1");
+        assert_eq!(queue.pop().unwrap().work, "a-1");
+        queue.record_batch(project_a, 3_000_000);
+
+        // Now A is at 63.0s and B is at 60.4s: B's fast 400ms calls catch up before A runs again.
+        queue.push(batch_turn(project_a, 0, 2, Stage::Recognize), "a-2");
+        assert_eq!(queue.pop().unwrap().work, "b-1");
+        queue.record_batch(project_b, 400_000);
+
+        queue.push(batch_turn(project_b, 1, 2, Stage::Detect), "b-2");
+        assert_eq!(queue.pop().unwrap().work, "b-2");
+        queue.record_batch(project_b, 2_500_000); // B reaches 63.3s > A's 63.0s
+
+        // Interactive and Upkeep still preempt all batch work.
+        queue.push(batch_turn(project_b, 1, 3, Stage::Detect), "b-3");
+        queue.push(
+            interactive_turn(project_b, 2, 0, Stage::Inpaint),
+            "interactive",
+        );
+        queue.push(Turn::Upkeep, "upkeep");
+        assert_eq!(queue.pop().unwrap().work, "upkeep");
+        assert_eq!(queue.pop().unwrap().work, "interactive");
+        assert_eq!(queue.pop().unwrap().work, "a-2");
+        assert_eq!(queue.pop().unwrap().work, "b-3");
+    }
+
+    #[test]
+    fn fair_queue_preserves_page_and_stage_order_within_single_project() {
+        let project_a = project_id(1);
+        let mut queue = FairQueue::<&str>::default();
+
+        queue.push(batch_turn(project_a, 0, 2, Stage::Detect), "p2-detect");
+        queue.push(batch_turn(project_a, 0, 0, Stage::Inpaint), "p0-inpaint");
+        queue.push(batch_turn(project_a, 0, 0, Stage::Recognize), "p0-ocr");
+        queue.push(batch_turn(project_a, 0, 1, Stage::Detect), "p1-detect");
+
+        assert_eq!(queue.pop().unwrap().work, "p0-ocr");
+        assert_eq!(queue.pop().unwrap().work, "p0-inpaint");
+        assert_eq!(queue.pop().unwrap().work, "p1-detect");
+        assert_eq!(queue.pop().unwrap().work, "p2-detect");
+    }
+
+    #[tokio::test]
+    async fn live_gpu_thread_serves_new_project_immediately_after_in_flight_call() {
+        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let project_a = project_id(10);
+        let project_b = project_id(20);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let (a0_started_tx, a0_started_rx) = std::sync::mpsc::channel();
+        let (release_a0_tx, release_a0_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        // Start a first call on Project A that occupies the GPU thread while
+        // both A's next call and B's first call arrive in the channel.
+        let order_a0 = Arc::clone(&order);
+        gpu.run(batch_turn(project_a, 0, 0, Stage::Detect), move |_| {
+            order_a0.lock().push("a-0");
+            let _ = a0_started_tx.send(());
+            let _ = release_a0_rx.recv();
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        a0_started_rx.recv().expect("a-0 started");
+
+        // Project A queues page 1 BEFORE Project B queues page 0.
+        let order_a1 = Arc::clone(&order);
+        gpu.run(batch_turn(project_a, 0, 1, Stage::Detect), move |_| {
+            order_a1.lock().push("a-1");
+            let _ = done_tx.send(());
+        });
+        let order_b0 = Arc::clone(&order);
+        gpu.run(batch_turn(project_b, 1, 0, Stage::Detect), move |_| {
+            order_b0.lock().push("b-0");
+        });
+
+        release_a0_tx.send(()).expect("release a-0");
+        done_rx.await.expect("a-1 finished");
+        gpu.shutdown();
+
+        // Project B must execute immediately after A's in-flight call finishes,
+        // ahead of A's queued follow-up call.
+        assert_eq!(*order.lock(), vec!["a-0", "b-0", "a-1"]);
     }
 }

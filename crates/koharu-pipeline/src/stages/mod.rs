@@ -20,13 +20,13 @@ use std::{
 use anyhow::anyhow;
 use image::{DynamicImage, GrayImage, Luma};
 use koharu_renderer::Renderer;
-use koharu_scene::{Block, Content, Edit, LayerId, Op, PageId, Project, Rect, Session};
+use koharu_scene::{Block, Content, Edit, LayerId, Op, PageId, Project, ProjectId, Rect, Session};
 use kurbo::{BezPath, ParamCurve as _};
 use parking_lot::Mutex;
 use petgraph::stable_graph::NodeIndex;
 use serde_json::{Value, json};
 use strum::VariantArray;
-use tokio::sync::{Notify, OwnedMutexGuard, OwnedSemaphorePermit, mpsc, oneshot};
+use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::info_span;
 
@@ -34,7 +34,7 @@ use crate::{
     Event, PipelineConfig, ResourceSample, RunId, Stage, TokenUsage,
     event::{Events, now_ms},
     gpu::{Gpu, Key, Models, Turn},
-    scheduler::{Priority, StepDone},
+    scheduler::{Priority, Slot, StepDone},
 };
 
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -225,6 +225,7 @@ pub(crate) fn writable(project: &Project, id: LayerId) -> Option<&Block> {
 /// A stage on one or more pages at once, recognition's on several, and what
 /// it reaches: the GPU at its place in line, and the events.
 pub(crate) struct Task {
+    pub(crate) project: ProjectId,
     pub(crate) stage: Stage,
     pub(crate) members: Vec<Member>,
     pub(crate) priority: Priority,
@@ -233,10 +234,9 @@ pub(crate) struct Task {
     /// Reports individual completed or failed members back to the scheduler
     /// before a multi-chunk task finishes.
     pub(crate) progress: mpsc::UnboundedSender<StepDone>,
-    /// Optional local-stage permit that can be released early once off the GPU thread.
-    pub(crate) permit: Mutex<Option<OwnedSemaphorePermit>>,
-    /// Notifies the scheduler immediately when a permit is released early.
-    pub(crate) wake: Arc<Notify>,
+    /// Optional local-stage admission slot that can be released early once off
+    /// the GPU thread (dropping it notifies the scheduler immediately).
+    pub(crate) permit: Mutex<Option<Slot>>,
 }
 
 /// A stage's failure on one page alone, which its run goes past.
@@ -250,13 +250,11 @@ pub(crate) struct Failed(pub(crate) anyhow::Error);
 pub(crate) struct Stopped;
 
 impl Task {
-    /// Drops this task's local-GPU admission permit early (e.g. after a local
-    /// LLM has cloned its engine handle and moved off the GPU thread) and wakes
-    /// the scheduler so waiting local stages admit immediately.
+    /// Drops this task's local-GPU admission slot early (e.g. after a local
+    /// LLM has cloned its engine handle and moved off the GPU thread), waking
+    /// the scheduler immediately so waiting local stages admit.
     pub(crate) fn release_permit(&self) {
-        if self.permit.lock().take().is_some() {
-            self.wake.notify_one();
-        }
+        self.permit.lock().take();
     }
 
     /// Marks `member` finished (or failed with `reason`) immediately in the
@@ -340,36 +338,43 @@ impl Task {
         let events = self.events.clone();
         let queued = Instant::now();
         let (sender, receiver) = oneshot::channel();
-        self.gpu.run(Turn::Stage(self.priority), move |models| {
-            if cancels.iter().all(CancellationToken::is_cancelled) {
-                return;
-            }
-            let waited = queued.elapsed();
-            let wait_ms = waited.as_millis() as u64;
-            for metric in &metrics {
-                metric.mark_started();
-                metric.add_queue_wait_ms(wait_ms);
-            }
-            let _span = info_span!("inference", %stage, ?pages, waited = ?waited).entered();
-            for event in started {
-                events.send(event);
-            }
-            let inf_start = Instant::now();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(models)))
-                .unwrap_or_else(|panic| {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .map(|message| (*message).to_owned())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_default();
-                    Err(anyhow!("the model panicked: {message}"))
-                });
-            let inf_ms = inf_start.elapsed().as_millis() as u64;
-            for metric in &metrics {
-                metric.add_inference_ms(inf_ms);
-            }
-            let _ = sender.send(result);
-        });
+        self.gpu.run(
+            Turn::Stage {
+                project: self.project,
+                priority: self.priority,
+            },
+            move |models| {
+                if cancels.iter().all(CancellationToken::is_cancelled) {
+                    return;
+                }
+                let waited = queued.elapsed();
+                let wait_ms = waited.as_millis() as u64;
+                for metric in &metrics {
+                    metric.mark_started();
+                    metric.add_queue_wait_ms(wait_ms);
+                }
+                let _span = info_span!("inference", %stage, ?pages, waited = ?waited).entered();
+                for event in started {
+                    events.send(event);
+                }
+                let inf_start = Instant::now();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(models)))
+                        .unwrap_or_else(|panic| {
+                            let message = panic
+                                .downcast_ref::<&str>()
+                                .map(|message| (*message).to_owned())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_default();
+                            Err(anyhow!("the model panicked: {message}"))
+                        });
+                let inf_ms = inf_start.elapsed().as_millis() as u64;
+                for metric in &metrics {
+                    metric.add_inference_ms(inf_ms);
+                }
+                let _ = sender.send(result);
+            },
+        );
         receiver.await.map_err(|_| Stopped)?
     }
 

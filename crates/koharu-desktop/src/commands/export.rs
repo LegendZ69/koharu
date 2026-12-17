@@ -7,7 +7,7 @@ use std::{
     collections::HashSet,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use anyhow::{Context as _, anyhow, ensure};
@@ -349,15 +349,47 @@ impl Tool for Export {
     }
 }
 
-/// Held by the export that's writing. Another is refused, not kept waiting,
-/// so two never write the same file, and none starts after its caller left.
-static EXPORTING: Mutex<()> = Mutex::new(());
+/// Active export destinations, keyed by normalized path so two exports never
+/// write the same file or folder while different windows export in parallel.
+static EXPORTING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+struct ExportLock(PathBuf);
+
+impl ExportLock {
+    fn acquire(destination: &Path) -> anyhow::Result<Self> {
+        let key = destination_key(destination);
+        let mut active = EXPORTING.lock();
+        if !active.insert(key.clone()) {
+            anyhow::bail!("another export is still writing to this destination");
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for ExportLock {
+    fn drop(&mut self) {
+        EXPORTING.lock().remove(&self.0);
+    }
+}
+
+fn destination_key(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs_err::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = fs_err::canonicalize(parent)
+    {
+        return canonical_parent.join(name);
+    }
+    path.to_path_buf()
+}
 
 /// Writes the project's pages to `destination`, a folder for images and PSDs,
 /// made if it isn't there, or the file itself for a CBZ or a PDF: `pages`
 /// alone, or every page when it's `None`, in the project's order. A page the
 /// project doesn't have fails it before anything is written, and so does
-/// another export still writing. Answers the names of the files written.
+/// another export still writing to the same destination. Answers the names of
+/// the files written.
 fn write(
     session: &Mutex<Session>,
     renderer: &Renderer,
@@ -370,9 +402,7 @@ fn write(
         project.page(*page)?;
     }
     let order: Vec<PageId> = project.pages().map(|page| page.id).collect();
-    let _exporting = EXPORTING
-        .try_lock()
-        .context("another export is still writing")?;
+    let _exporting = ExportLock::acquire(destination)?;
     let digits = order.len().to_string().len().max(3);
     // A page keeps its number in the project whichever pages go with it, so
     // one exported again replaces its own file.
@@ -575,4 +605,26 @@ fn page_file(
         file = format!("{stem}-{copy}.{extension}");
     }
     file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_lock_allows_distinct_destinations_and_blocks_same_destination() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("project-a.cbz");
+        let b = dir.path().join("project-b.cbz");
+
+        let lock_a = ExportLock::acquire(&a)?;
+        let lock_b = ExportLock::acquire(&b)?;
+        assert!(ExportLock::acquire(&a).is_err());
+
+        drop(lock_a);
+        let relocked_a = ExportLock::acquire(&a)?;
+        drop((relocked_a, lock_b));
+        Ok(())
+    }
 }

@@ -24,7 +24,7 @@ use petgraph::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::{self, JoinError, JoinSet},
     time::{self, Instant},
 };
@@ -47,10 +47,16 @@ use crate::{
 /// `skip_completed` runs do not duplicate in-flight work.
 pub(crate) type ActiveSteps = Arc<Mutex<HashMap<ProjectId, HashMap<(PageId, Stage), usize>>>>;
 
-/// Pages admitted and not yet written: one reading its input, one on the GPU,
-/// one writing its result, so the CPU works beside the GPU without pegging
-/// every core and ballooning memory.
+/// Pages admitted and not yet written for a single active project: one reading
+/// its input, one on the GPU, one writing its result, so the CPU works beside
+/// the GPU without pegging every core and ballooning memory.
 const AHEAD: usize = 3;
+/// Per-project local-stage concurrency when multiple projects run at once so
+/// every open window overlaps CPU read/write with fair GPU turns.
+const SHARED_AHEAD: usize = 2;
+/// Soft global cap on extra local-stage slots across many concurrent projects
+/// (every active project is still guaranteed at least one slot).
+const MAX_AHEAD: usize = 8;
 /// The most pages one recognition call reads.
 const RECOGNIZE_PAGES: usize = 8;
 /// How long a model no setting uses, one a run brought as Generative Fill's
@@ -80,13 +86,90 @@ pub(crate) enum Mode {
     Batch,
 }
 
-/// A job's place in line; the smallest goes first.
+/// A job's place in line within a mode/project; the smallest goes first.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Priority {
-    mode: Mode,
-    run: RunId,
-    page: usize,
-    stage: Stage,
+    pub(crate) mode: Mode,
+    pub(crate) run: RunId,
+    pub(crate) page: usize,
+    pub(crate) stage: Stage,
+}
+
+#[derive(Clone, Copy)]
+enum SlotKind {
+    Batch(ProjectId),
+    Interactive,
+}
+
+/// Tracks local-GPU tasks currently admitted per project (and interactive
+/// tasks independently) so every open project makes concurrent progress
+/// without starving other windows or pegging CPU/RAM.
+#[derive(Default)]
+struct InFlight {
+    state: Mutex<InFlightState>,
+    wake: Notify,
+}
+
+#[derive(Default)]
+struct InFlightState {
+    batch: HashMap<ProjectId, usize>,
+    interactive: usize,
+}
+
+impl InFlight {
+    fn batch_counts(&self) -> HashMap<ProjectId, usize> {
+        self.state.lock().batch.clone()
+    }
+
+    fn interactive(&self) -> usize {
+        self.state.lock().interactive
+    }
+
+    fn acquire_batch(self: &Arc<Self>, project: ProjectId) -> Slot {
+        *self.state.lock().batch.entry(project).or_insert(0) += 1;
+        Slot {
+            in_flight: Arc::clone(self),
+            kind: SlotKind::Batch(project),
+        }
+    }
+
+    fn acquire_interactive(self: &Arc<Self>) -> Slot {
+        self.state.lock().interactive += 1;
+        Slot {
+            in_flight: Arc::clone(self),
+            kind: SlotKind::Interactive,
+        }
+    }
+}
+
+/// RAII local-stage admission slot; dropping it decrements its counter and
+/// immediately wakes the scheduler.
+pub(crate) struct Slot {
+    in_flight: Arc<InFlight>,
+    kind: SlotKind,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        {
+            let mut state = self.in_flight.state.lock();
+            match self.kind {
+                SlotKind::Batch(project) => {
+                    if let Some(count) = state.batch.get_mut(&project) {
+                        if *count <= 1 {
+                            state.batch.remove(&project);
+                        } else {
+                            *count -= 1;
+                        }
+                    }
+                }
+                SlotKind::Interactive => {
+                    state.interactive = state.interactive.saturating_sub(1);
+                }
+            }
+        }
+        self.in_flight.wake.notify_one();
+    }
 }
 
 /// A ready job: its run's place among the runs, and its node.
@@ -144,10 +227,11 @@ pub(crate) struct Scheduler {
     next: Arc<AtomicU64>,
     /// In the order they were asked for.
     runs: Vec<Run>,
-    /// A permit for each local-GPU task in flight.
-    ahead: Arc<Semaphore>,
-    /// Woken when a task drops its `ahead` permit early (e.g. local LLM decode).
-    wake: Arc<Notify>,
+    /// Tracks admitted local-GPU tasks per project and wakes on early release.
+    in_flight: Arc<InFlight>,
+    /// Round-robin admission order across open projects.
+    last_admitted: HashMap<ProjectId, u64>,
+    admit_seq: u64,
     tasks: JoinSet<anyhow::Result<()>>,
     running: HashMap<task::Id, Running>,
     conversations: Conversations,
@@ -179,8 +263,9 @@ impl Scheduler {
             config,
             next,
             runs: Vec::new(),
-            ahead: Arc::new(Semaphore::new(AHEAD)),
-            wake: Arc::new(Notify::new()),
+            in_flight: Arc::default(),
+            last_admitted: HashMap::new(),
+            admit_seq: 0,
             tasks: JoinSet::new(),
             running: HashMap::new(),
             conversations: Conversations::default(),
@@ -201,7 +286,7 @@ impl Scheduler {
                 },
                 Some(step) = self.progress_rx.recv() => self.complete_step(step),
                 Some(joined) = self.tasks.join_next_with_id() => self.done(joined),
-                () = self.wake.notified() => {}
+                () = self.in_flight.wake.notified() => {}
                 () = time::sleep_until(self.idle.unwrap_or_else(Instant::now)),
                     if self.idle.is_some() =>
                 {
@@ -273,6 +358,7 @@ impl Scheduler {
                 self.conversations.close(project);
                 self.retryable.retain(|_, record| record.project != project);
                 self.active_steps.lock().remove(&project);
+                self.last_admitted.remove(&project);
             }
         }
     }
@@ -1097,12 +1183,100 @@ impl Scheduler {
             .collect()
     }
 
+    /// Selects the next ready local `Mode::Batch` candidate fairly across all
+    /// open projects: a single project pipelines up to `AHEAD` tasks, while
+    /// multiple concurrent projects each get up to `SHARED_AHEAD` (always at
+    /// least 1 per active project) and rotate in round-robin order.
+    fn next_batch_candidate(&self, ready: &[Candidate]) -> Option<Candidate> {
+        let batch_ready: Vec<&Candidate> = ready
+            .iter()
+            .filter(|candidate| candidate.priority.mode == Mode::Batch)
+            .collect();
+        if batch_ready.is_empty() {
+            return None;
+        }
+        let in_flight = self.in_flight.batch_counts();
+        let total_in_flight: usize = in_flight.values().sum();
+        let mut active_projects: HashSet<ProjectId> = in_flight.keys().copied().collect();
+        for candidate in &batch_ready {
+            active_projects.insert(self.runs[candidate.run].project);
+        }
+        let project_count = active_projects.len();
+        let (per_project_cap, global_cap) = if project_count <= 1 {
+            (AHEAD, AHEAD)
+        } else {
+            (
+                SHARED_AHEAD,
+                (project_count * SHARED_AHEAD)
+                    .min(MAX_AHEAD)
+                    .max(project_count),
+            )
+        };
+
+        let mut best_per_project: HashMap<ProjectId, Candidate> = HashMap::new();
+        for &&candidate in &batch_ready {
+            let project = self.runs[candidate.run].project;
+            let current = in_flight.get(&project).copied().unwrap_or(0);
+            let eligible =
+                current == 0 || (current < per_project_cap && total_in_flight < global_cap);
+            if !eligible {
+                continue;
+            }
+            best_per_project
+                .entry(project)
+                .and_modify(|existing| {
+                    if candidate.priority < existing.priority {
+                        *existing = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        }
+
+        best_per_project
+            .into_iter()
+            .min_by_key(|&(project, candidate)| {
+                (
+                    in_flight.get(&project).copied().unwrap_or(0),
+                    self.last_admitted.get(&project).copied().unwrap_or(0),
+                    candidate.priority,
+                )
+            })
+            .map(|(_, candidate)| candidate)
+    }
+
+    /// Expands `first` into its batch of same-run jobs (`Translate` chains or
+    /// `Recognize` batches). Keeping OCR batches within a single run ensures
+    /// per-window batch telemetry and failure/cancellation isolation.
+    fn group_candidates(&self, first: Candidate, ready: &[Candidate]) -> Vec<Candidate> {
+        let mut chosen = if first.stage == Stage::Translate {
+            self.translate_candidates(first)
+        } else {
+            vec![first]
+        };
+        if first.stage == Stage::Recognize {
+            let model = stages::key(first.stage, &self.runs[first.run].config);
+            let mut others: Vec<Candidate> = ready
+                .iter()
+                .filter(|other| {
+                    other.run == first.run
+                        && other.stage == Stage::Recognize
+                        && other.priority != first.priority
+                        && stages::key(other.stage, &self.runs[other.run].config) == model
+                })
+                .copied()
+                .collect();
+            others.sort_by_key(|other| other.priority);
+            chosen.extend(others.into_iter().take(RECOGNIZE_PAGES - 1));
+        }
+        chosen
+    }
+
     fn admit(&mut self) {
         loop {
             let ready = self.ready();
             // A stage with no model of Koharu's to load (hosted translation)
             // doesn't wait for the local GPU, so it launches immediately in
-            // parallel with Detect/Recognize/Inpaint.
+            // parallel across every project alongside Detect/Recognize/Inpaint.
             let hosted = ready
                 .iter()
                 .filter(|candidate| {
@@ -1118,36 +1292,34 @@ impl Scheduler {
                 self.start(chosen, None);
                 continue;
             }
-            let Some(&first) = ready.iter().min_by_key(|candidate| candidate.priority) else {
-                return;
-            };
-            let Ok(permit) = Arc::clone(&self.ahead).try_acquire_owned() else {
-                return;
-            };
-            let mut chosen = if first.stage == Stage::Translate {
-                self.translate_candidates(first)
-            } else {
-                vec![first]
-            };
-            if first.stage == Stage::Recognize {
-                let model = stages::key(first.stage, &self.runs[first.run].config);
-                let mut others: Vec<Candidate> = ready
+
+            // Interactive local work bypasses batch caps so canvas editing
+            // remains immediate while batch projects run across windows.
+            if self.in_flight.interactive() < AHEAD
+                && let Some(&first) = ready
                     .iter()
-                    .filter(|other| {
-                        other.stage == Stage::Recognize
-                            && other.priority != first.priority
-                            && stages::key(other.stage, &self.runs[other.run].config) == model
-                    })
-                    .copied()
-                    .collect();
-                others.sort_by_key(|other| other.priority);
-                chosen.extend(others.into_iter().take(RECOGNIZE_PAGES - 1));
+                    .filter(|candidate| candidate.priority.mode == Mode::Interactive)
+                    .min_by_key(|candidate| candidate.priority)
+            {
+                let slot = self.in_flight.acquire_interactive();
+                let chosen = self.group_candidates(first, &ready);
+                self.start(chosen, Some(slot));
+                continue;
             }
-            self.start(chosen, Some(permit));
+
+            let Some(first) = self.next_batch_candidate(&ready) else {
+                return;
+            };
+            let project = self.runs[first.run].project;
+            self.admit_seq += 1;
+            self.last_admitted.insert(project, self.admit_seq);
+            let slot = self.in_flight.acquire_batch(project);
+            let chosen = self.group_candidates(first, &ready);
+            self.start(chosen, Some(slot));
         }
     }
 
-    fn start(&mut self, chosen: Vec<Candidate>, permit: Option<OwnedSemaphorePermit>) {
+    fn start(&mut self, chosen: Vec<Candidate>, permit: Option<Slot>) {
         let members: Vec<Member> = chosen
             .iter()
             .map(|candidate| {
@@ -1198,6 +1370,7 @@ impl Scheduler {
             page: members[0].page,
         };
         let task = Task {
+            project: run.project,
             stage: first.stage,
             members,
             priority: first.priority,
@@ -1205,7 +1378,6 @@ impl Scheduler {
             events: self.events.clone(),
             progress: self.progress_tx.clone(),
             permit: Mutex::new(permit),
-            wake: Arc::clone(&self.wake),
         };
         let handle = self
             .tasks
@@ -1260,8 +1432,9 @@ mod tests {
             config: Arc::new(RwLock::new(PipelineConfig::default())),
             next: Arc::new(AtomicU64::new(10)),
             runs,
-            ahead: Arc::new(Semaphore::new(AHEAD)),
-            wake: Arc::new(Notify::new()),
+            in_flight: Arc::default(),
+            last_admitted: HashMap::new(),
+            admit_seq: 0,
             tasks: JoinSet::new(),
             running: HashMap::new(),
             conversations: Conversations::default(),
@@ -1914,6 +2087,142 @@ mod tests {
                 ..
             }) if *page == page_ids[0] && reason.contains("missing API key")
         ));
+        gpu.shutdown();
+        Ok(())
+    }
+
+    fn make_test_run(
+        run_id: RunId,
+        pages: usize,
+        stages: &[Stage],
+    ) -> anyhow::Result<(tempfile::TempDir, Run)> {
+        let dir = tempfile::tempdir()?;
+        let mut session = Session::create(dir.path().join("project.khr"), Meta::default())?;
+        let ops = (0..pages)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "op": "add_page",
+                    "index": i,
+                    "size": {"width": 100, "height": 100}
+                }))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        session.apply(Edit {
+            label: "pages".to_owned(),
+            ops,
+        })?;
+        let project = session.project();
+        let stages: BTreeSet<Stage> = stages.iter().copied().collect();
+        let plan = Plan::new(&project, &Target::Project, &stages)?;
+        let run = Run::new(
+            run_id,
+            Arc::new(Mutex::new(session)),
+            project.id(),
+            PipelineConfig::default(),
+            plan,
+        );
+        Ok((dir, run))
+    }
+
+    #[tokio::test]
+    async fn batch_admission_interleaves_projects_without_starving_newer_windows()
+    -> anyhow::Result<()> {
+        let (_dir_a, run_a) = make_test_run(RunId(0), 20, &[Stage::Detect])?;
+        let (_dir_b, run_b) = make_test_run(RunId(1), 10, &[Stage::Detect])?;
+        let project_a = run_a.project;
+        let project_b = run_b.project;
+
+        let (mut scheduler, gpu, _) = test_scheduler(vec![run_a, run_b]);
+
+        // Even if Project A already holds all 3 single-project slots when Project B starts,
+        // Project B is immediately admitted rather than waiting for Project A's 20 pages.
+        let slot_a1 = scheduler.in_flight.acquire_batch(project_a);
+        let slot_a2 = scheduler.in_flight.acquire_batch(project_a);
+        let slot_a3 = scheduler.in_flight.acquire_batch(project_a);
+        let ready = scheduler.ready();
+        let picked = scheduler
+            .next_batch_candidate(&ready)
+            .expect("project B must admit immediately");
+        assert_eq!(scheduler.runs[picked.run].project, project_b);
+
+        // Once Project A drops back down, both projects alternate fairly up to SHARED_AHEAD each.
+        drop((slot_a1, slot_a2, slot_a3));
+        let mut slots = Vec::new();
+        let mut admitted_projects = Vec::new();
+        for _ in 0..(SHARED_AHEAD * 2) {
+            let ready = scheduler.ready();
+            let candidate = scheduler
+                .next_batch_candidate(&ready)
+                .expect("slot available");
+            let project = scheduler.runs[candidate.run].project;
+            scheduler.runs[candidate.run].graph[candidate.job].running = true;
+            scheduler.admit_seq += 1;
+            scheduler.last_admitted.insert(project, scheduler.admit_seq);
+            slots.push(scheduler.in_flight.acquire_batch(project));
+            admitted_projects.push(project);
+        }
+        assert_eq!(
+            admitted_projects,
+            vec![project_a, project_b, project_a, project_b]
+        );
+        // Both projects are at SHARED_AHEAD (2 each = 4 total), so no 5th task admits yet.
+        let ready = scheduler.ready();
+        assert!(scheduler.next_batch_candidate(&ready).is_none());
+
+        drop(slots);
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_open_project_gets_at_least_one_slot_beyond_max_ahead() -> anyhow::Result<()> {
+        let mut dirs = Vec::new();
+        let mut runs = Vec::new();
+        let mut projects = Vec::new();
+        for i in 0..6u64 {
+            let (dir, run) = make_test_run(RunId(i), 3, &[Stage::Detect])?;
+            projects.push(run.project);
+            dirs.push(dir);
+            runs.push(run);
+        }
+        let (mut scheduler, gpu, _) = test_scheduler(runs);
+        let mut slots = Vec::new();
+        let mut first_six = Vec::new();
+        for _ in 0..6 {
+            let ready = scheduler.ready();
+            let candidate = scheduler
+                .next_batch_candidate(&ready)
+                .expect("every active project gets an initial slot");
+            let project = scheduler.runs[candidate.run].project;
+            scheduler.runs[candidate.run].graph[candidate.job].running = true;
+            scheduler.admit_seq += 1;
+            scheduler.last_admitted.insert(project, scheduler.admit_seq);
+            slots.push(scheduler.in_flight.acquire_batch(project));
+            first_six.push(project);
+        }
+        assert_eq!(first_six, projects);
+        drop(slots);
+        drop(dirs);
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recognize_batching_never_mixes_pages_from_different_runs() -> anyhow::Result<()> {
+        let (_dir_a, run_a) = make_test_run(RunId(0), 3, &[Stage::Recognize])?;
+        let (_dir_b, run_b) = make_test_run(RunId(1), 3, &[Stage::Recognize])?;
+        let (scheduler, gpu, _) = test_scheduler(vec![run_a, run_b]);
+
+        let ready = scheduler.ready();
+        let first = ready
+            .iter()
+            .copied()
+            .find(|c| c.priority.run == RunId(0))
+            .expect("run 0 candidate");
+        let grouped = scheduler.group_candidates(first, &ready);
+        assert_eq!(grouped.len(), 3);
+        assert!(grouped.iter().all(|c| c.priority.run == RunId(0)));
+
         gpu.shutdown();
         Ok(())
     }
