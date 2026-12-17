@@ -656,7 +656,7 @@
         "onomatopoeiaDescription": "Detect sound effects and add text blocks for them.",
         "onomatopoeiaThreshold": "Onomatopoeia threshold",
         "prompt": "Prompt",
-        "promptDescription": "Applies only to generative models.",
+        "promptDescription": "Built-in prompt used by generative models.",
         "style": "Style detection",
         "styleDescription": "Match the source's lettering style.",
         "textThreshold": "Text threshold"
@@ -682,8 +682,6 @@
       "thresholds": "Thresholds",
       "title": "Pipeline",
       "translator": {
-        "instructions": "Additional instructions",
-        "instructionsDescription": "Optional, in any language and form, such as a name's spelling or the tone. Koharu adds them, as written, after its own system prompt.",
         "reasoning": "Reasoning",
         "reasoningDescription": "Use model reasoning during translation.",
         "targetLanguageDescription": "Choose the language to translate text into.",
@@ -760,7 +758,7 @@
     },
     "translation": {
       "title": "Translation",
-      "description": "Configure translation model parameters, batching, safety filters, and prompts.",
+      "description": "Configure translation model parameters, batching, safety filters, and inspect built-in prompts.",
       "model": "Model",
       "modelDescription": "Choose the language model used for translation.",
       "translationModel": "Translation model",
@@ -807,19 +805,15 @@
         "custom": "Send a fixed number of pages per request."
       },
       "prompts": "Prompts",
-      "promptsDescription": "Customize translation and agent system prompts.",
-      "instructionsPlaceholder": "Glossary terms, character names, tone, or style notes…",
+      "promptsDescription": "Target language and built-in system prompts (read-only).",
       "systemPrompt": "Single-page system prompt",
-      "systemPromptDescription": "Override the built-in prompt used for single-page translation.",
+      "systemPromptDescription": "Built-in system prompt used for single-page translation.",
       "batchSystemPrompt": "Batch system prompt",
-      "batchSystemPromptDescription": "Override the built-in prompt used for multi-page batch translation.",
+      "batchSystemPromptDescription": "Built-in system prompt used for multi-page batch translation.",
       "agentSystemPrompt": "Agent system prompt",
-      "agentSystemPromptDescription": "Override the built-in system prompt for the Koharu Agent.",
-      "agentInstructions": "Agent instructions",
-      "agentInstructionsDescription": "Additional instructions appended to the agent prompt.",
-      "agentInstructionsPlaceholder": "Optional instructions for Koharu Agent…",
-      "resetPrompt": "Reset to default"
+      "agentSystemPromptDescription": "Built-in system prompt used for the Koharu Agent."
     },
+    "copyPrompt": "Copy {{prompt}}",
     "resetSection": "Reset to defaults",
     "resetToDefault": "Reset to default",
     "resetSetting": "Reset {{setting}} to default",

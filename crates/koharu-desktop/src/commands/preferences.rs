@@ -89,8 +89,8 @@ pub async fn save_preferences(
     .await??)
 }
 
-/// Built-in default prompt templates shown in Settings so users can inspect,
-/// customize, or reset any prompt without guessing internal wording.
+/// Built-in prompt templates shown read-only in Settings so users can inspect
+/// or copy the exact wording Koharu sends.
 #[derive(Clone, Debug, Serialize, Type)]
 pub struct DefaultPrompts {
     pub translate_system: String,

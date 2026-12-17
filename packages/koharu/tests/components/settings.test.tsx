@@ -217,6 +217,35 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await waitFor(() => expect(savePreferences).toHaveBeenCalledWith(defaults))
     expect(useKoharuStore.getState().editFitWidth).toBe(DEFAULT_CANVAS_SETTINGS.editFitWidth)
   })
+
+  it('removes custom prompt/instruction editors and exposes all built-in prompts read-only', async () => {
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'translation' })
+    renderSettings()
+
+    const singlePrompt = await screen.findByRole('textbox', { name: 'Single-page system prompt' })
+    const batchPrompt = screen.getByRole('textbox', { name: 'Batch system prompt' })
+    const agentPrompt = screen.getByRole('textbox', { name: 'Agent system prompt' })
+
+    expect(singlePrompt).toHaveAttribute('readonly')
+    expect(batchPrompt).toHaveAttribute('readonly')
+    expect(agentPrompt).toHaveAttribute('readonly')
+    await waitFor(() => expect(singlePrompt).toHaveValue('Translate manga.'))
+    expect(batchPrompt).toHaveValue('Translate manga batch.')
+    expect(agentPrompt).toHaveValue('Assist with manga translation.')
+
+    expect(screen.queryByText('Additional instructions')).not.toBeInTheDocument()
+    expect(screen.queryByText('Agent instructions')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('textbox', { name: 'Additional instructions' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Agent instructions' })).not.toBeInTheDocument()
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('tab', { name: 'Pipeline' }))
+    const inpaintPrompt = await screen.findByRole('textbox', { name: 'Prompt' })
+    expect(inpaintPrompt).toHaveAttribute('readonly')
+    await waitFor(() => expect(inpaintPrompt).toHaveValue('Remove text.'))
+  })
 })
 
 describe('ResourceMonitor outside click dismissal', () => {

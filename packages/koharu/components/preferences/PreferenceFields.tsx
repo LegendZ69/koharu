@@ -1,6 +1,7 @@
 'use client'
 
-import { RotateCcw } from 'lucide-react'
+import { Check, Copy, RotateCcw } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@koharu/ui/components/button'
@@ -10,6 +11,7 @@ import {
   NumberFieldGroup,
   NumberFieldInput,
 } from '@koharu/ui/components/number-field'
+import { Textarea } from '@koharu/ui/components/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
 export function PreferencePage({
@@ -197,5 +199,51 @@ export function NumberField({
         </NumberFieldGroup>
       </NumberFieldRoot>
     </label>
+  )
+}
+
+/** Displays a built-in prompt template as read-only selectable text with a copy button. */
+export function ReadOnlyPrompt({ label, value }: { label: string; value: string }) {
+  const { t } = useTranslation()
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  return (
+    <div className='relative'>
+      <Textarea
+        aria-label={label}
+        readOnly
+        value={value}
+        className='min-h-24 resize-none border-border/60 bg-muted/35 pr-9 text-[11px] leading-5 text-muted-foreground select-text focus-visible:border-border focus-visible:ring-0 dark:bg-muted/20'
+      />
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type='button'
+              variant='ghost'
+              size='icon-xs'
+              disabled={!value}
+              aria-label={t('settings.copyPrompt', { prompt: label })}
+              className='absolute top-1.5 right-1.5 size-6 text-muted-foreground hover:text-foreground'
+              onClick={() =>
+                void navigator.clipboard
+                  ?.writeText(value)
+                  .then(() => setCopied(true))
+                  .catch(() => undefined)
+              }
+            />
+          }
+        >
+          {copied ? <Check className='size-3' /> : <Copy className='size-3' />}
+        </TooltipTrigger>
+        <TooltipContent side='top'>{t(copied ? 'common.copied' : 'common.copy')}</TooltipContent>
+      </Tooltip>
+    </div>
   )
 }

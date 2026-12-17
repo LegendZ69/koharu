@@ -26,7 +26,6 @@ use icu_experimental::displaynames::{
 };
 use icu_locale::LocaleExpander;
 use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
-use indoc::formatdoc;
 use koharu_llm::{
     GenerationSettings, SafetyFilter,
     rig::{
@@ -98,11 +97,11 @@ const AUTO_IMAGE_TOKENS: u64 = 1200;
 /// Cap on text entries packed into a single `Auto` request to avoid output truncation.
 pub(crate) const AUTO_MAX_TEXTS: usize = 200;
 
-/// Default system prompt for translating a single page (`{target}` is replaced with the language name).
-pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. If a value is intentionally corrupted, garbled, mojibake, or unreadable glitch/symbol text, return that exact original value unchanged rather than emitting Latin/UTF-8 mojibake. Output only the translated JSON, without any explanation.";
+/// Built-in system prompt for translating a single page (`{target}` is replaced with the language name).
+pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
 
-/// Default system prompt for translating a multi-page batch (`{target}` is replaced with the language name).
-pub const DEFAULT_BATCH_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. If a value is intentionally corrupted, garbled, mojibake, or unreadable glitch/symbol text, return that exact original value unchanged rather than emitting Latin/UTF-8 mojibake. Output only the translated JSON, without any explanation.";
+/// Built-in system prompt for translating a multi-page batch (`{target}` is replaced with the language name).
+pub const DEFAULT_BATCH_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. The message holds multiple consecutive pages as one JSON object whose keys are formatted pXX_YY (page number and text number in reading order): translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,13 +113,6 @@ pub struct TranslatorConfig {
     #[serde(deserialize_with = "target")]
     #[specta(type = String)]
     pub target: LanguageIdentifier,
-    /// Optional replacement for [`DEFAULT_SYSTEM_PROMPT`] (`{target}` is interpolated).
-    pub system_prompt: Option<String>,
-    /// Optional replacement for [`DEFAULT_BATCH_SYSTEM_PROMPT`] (`{target}` is interpolated).
-    pub batch_system_prompt: Option<String>,
-    /// The user's own instructions to the model, in any language and form,
-    /// such as a name's spelling or the tone; they follow the system prompt.
-    pub instructions: String,
     /// Whether each page's turn shows the model the page itself beside its
     /// texts, as an image goes with a chat message to OpenAI's and Gemini's
     /// models; a model that reads no images goes without it.
@@ -148,9 +140,6 @@ impl Default for TranslatorConfig {
             // about twice the decoding time.
             model: "koharu/index-translate-9b".to_owned(),
             target: langid!("en"),
-            system_prompt: None,
-            batch_system_prompt: None,
-            instructions: String::new(),
             vision: false,
             reasoning: None,
             generation: GenerationSettings::default(),
@@ -160,45 +149,14 @@ impl Default for TranslatorConfig {
     }
 }
 
-fn render_prompt(custom: Option<&str>, fallback: &str, target: &str) -> String {
-    let base = custom
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or(fallback);
-    base.replace("{target}", target)
-}
-
-/// The system prompt: Index-Translate's structured-data template (or the user's
-/// custom override) with `{target}` interpolated, followed by user instructions.
+/// The built-in single-page system prompt with `{target}` interpolated.
 fn system(config: &TranslatorConfig) -> Result<String> {
-    let template = render_prompt(
-        config.system_prompt.as_deref(),
-        DEFAULT_SYSTEM_PROMPT,
-        &name(&config.target)?,
-    );
-    Ok(append_instructions(template, &config.instructions))
+    Ok(DEFAULT_SYSTEM_PROMPT.replace("{target}", &name(&config.target)?))
 }
 
+/// The built-in multi-page batch system prompt with `{target}` interpolated.
 fn batch_system(config: &TranslatorConfig) -> Result<String> {
-    let template = render_prompt(
-        config.batch_system_prompt.as_deref(),
-        DEFAULT_BATCH_SYSTEM_PROMPT,
-        &name(&config.target)?,
-    );
-    Ok(append_instructions(template, &config.instructions))
-}
-
-fn append_instructions(template: String, instructions: &str) -> String {
-    match instructions.trim() {
-        "" => template,
-        instructions => formatdoc! {"
-            {template}
-
-            {instructions}",
-            template = template,
-            instructions = instructions,
-        },
-    }
+    Ok(DEFAULT_BATCH_SYSTEM_PROMPT.replace("{target}", &name(&config.target)?))
 }
 
 fn target<'de, D: Deserializer<'de>>(deserializer: D) -> Result<LanguageIdentifier, D::Error> {
@@ -882,7 +840,6 @@ fn name(target: &LanguageIdentifier) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use indoc::indoc;
     use koharu_scene::{Edit, Session};
 
     use super::*;
@@ -945,30 +902,38 @@ mod tests {
     }
 
     #[test]
-    fn instructions_follow_the_whole_template() {
-        let template = system(&TranslatorConfig::default()).expect("English names it");
+    fn system_prompts_interpolate_target_language() {
         let config = TranslatorConfig {
-            instructions: indoc! {"
-
-                シャーレはSchaleと訳す。
-
-                敬称は残す。
-
-            "}
-            .to_owned(),
+            target: langid!("ja"),
             ..Default::default()
         };
         assert_eq!(
             system(&config).expect("English names it"),
-            formatdoc! {"
-                {template}
-
-                シャーレはSchaleと訳す。
-
-                敬称は残す。",
-                template = template,
-            }
+            DEFAULT_SYSTEM_PROMPT.replace("{target}", "Japanese")
         );
+        assert_eq!(
+            batch_system(&config).expect("English names it"),
+            DEFAULT_BATCH_SYSTEM_PROMPT.replace("{target}", "Japanese")
+        );
+    }
+
+    #[test]
+    fn legacy_custom_prompt_fields_are_ignored_when_deserializing() -> Result<()> {
+        let config: TranslatorConfig = serde_json::from_value(json!({
+            "target": "en",
+            "instructions": "Keep honorifics.",
+            "system_prompt": "Custom prompt",
+            "batch_system_prompt": "Custom batch prompt"
+        }))?;
+        assert_eq!(
+            system(&config)?,
+            DEFAULT_SYSTEM_PROMPT.replace("{target}", "English")
+        );
+        assert_eq!(
+            batch_system(&config)?,
+            DEFAULT_BATCH_SYSTEM_PROMPT.replace("{target}", "English")
+        );
+        Ok(())
     }
 
     #[test]

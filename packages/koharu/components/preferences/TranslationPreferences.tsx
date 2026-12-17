@@ -1,7 +1,7 @@
 'use client'
 
 import { ChevronDown, ChevronRight, ListChecks, LoaderCircle } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -11,6 +11,7 @@ import {
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
+  ReadOnlyPrompt,
 } from '@/components/preferences/PreferenceFields'
 import { modelName, REASONING, vendorOf } from '@/lib/models'
 import { useDefaultPrompts } from '@/lib/queries'
@@ -18,7 +19,6 @@ import { languageNames } from '@/lib/translation'
 import { vendorName } from '@/lib/vendors'
 import {
   commands,
-  type AgentConfig,
   type Batching,
   type GenerationSettings,
   type Model,
@@ -34,7 +34,6 @@ import {
 } from '@koharu/ui/components/collapsible'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { Switch } from '@koharu/ui/components/switch'
-import { Textarea } from '@koharu/ui/components/textarea'
 
 const SAFETY_FILTERS: readonly SafetyFilter[] = [
   'default',
@@ -46,25 +45,19 @@ const SAFETY_FILTERS: readonly SafetyFilter[] = [
 
 export function TranslationPreferences({
   value,
-  agent,
   defaults: defaultTranslator,
-  agentDefaults: defaultAgent,
   models,
   modelsLoading = false,
   onRefreshModels,
   onChange,
-  onAgentChange,
   onResetAll,
 }: {
   value: TranslatorConfig
-  agent: AgentConfig
   defaults?: TranslatorConfig
-  agentDefaults?: AgentConfig
   models: Model[]
   modelsLoading?: boolean
   onRefreshModels?: () => void
   onChange: (value: TranslatorConfig) => void
-  onAgentChange: (value: AgentConfig) => void
   onResetAll?: () => void
 }) {
   const { t, i18n } = useTranslation()
@@ -144,8 +137,6 @@ export function TranslationPreferences({
   const defaultVision = defaultTranslator?.vision ?? false
   const defaultBatching: Batching = defaultTranslator?.batching ?? { mode: 'single' }
   const defaultTarget = defaultTranslator?.target ?? 'en'
-  const defaultInstructions = defaultTranslator?.instructions ?? ''
-  const defaultAgentInstructions = defaultAgent?.instructions ?? ''
 
   const currentReasoning = value.reasoning || null
   const samplingModified =
@@ -162,18 +153,6 @@ export function TranslationPreferences({
     (batching.mode === 'custom' &&
       defaultBatching.mode === 'custom' &&
       batching.pages !== defaultBatching.pages)
-  const systemPromptModified = Boolean(
-    value.system_prompt?.trim() &&
-    value.system_prompt.trim() !== (defaults?.translate_system ?? '').trim(),
-  )
-  const batchSystemPromptModified = Boolean(
-    value.batch_system_prompt?.trim() &&
-    value.batch_system_prompt.trim() !== (defaults?.translate_batch_system ?? '').trim(),
-  )
-  const agentSystemPromptModified = Boolean(
-    agent.system_prompt?.trim() &&
-    agent.system_prompt.trim() !== (defaults?.agent_system ?? '').trim(),
-  )
   const modelModified = modelRef !== defaultModelRef
   const translationModified =
     modelModified ||
@@ -182,12 +161,7 @@ export function TranslationPreferences({
     safety !== defaultSafety ||
     (value.vision ?? false) !== defaultVision ||
     batchingModified ||
-    (value.target ?? 'en') !== defaultTarget ||
-    (value.instructions ?? '') !== defaultInstructions ||
-    systemPromptModified ||
-    batchSystemPromptModified ||
-    agentSystemPromptModified ||
-    (agent.instructions ?? '') !== defaultAgentInstructions
+    (value.target ?? 'en') !== defaultTarget
 
   return (
     <PreferencePage
@@ -518,41 +492,13 @@ export function TranslationPreferences({
         </PreferenceRow>
 
         <PreferenceRow
-          title={t('settings.pipeline.translator.instructions')}
-          description={t('settings.pipeline.translator.instructionsDescription')}
-          align='start'
-          onReset={
-            (value.instructions ?? '') !== defaultInstructions
-              ? () => onChange({ ...value, instructions: defaultInstructions || undefined })
-              : undefined
-          }
-        >
-          <PromptEditor
-            label={t('settings.pipeline.translator.instructions')}
-            value={value.instructions ?? ''}
-            placeholder={t('settings.translation.instructionsPlaceholder')}
-            onChange={(instructions) => onChange({ ...value, instructions })}
-          />
-        </PreferenceRow>
-
-        <PreferenceRow
           title={t('settings.translation.systemPrompt')}
           description={t('settings.translation.systemPromptDescription')}
           align='start'
-          onReset={
-            systemPromptModified ? () => onChange({ ...value, system_prompt: null }) : undefined
-          }
         >
-          <PromptEditor
+          <ReadOnlyPrompt
             label={t('settings.translation.systemPrompt')}
-            value={value.system_prompt ?? defaults?.translate_system ?? ''}
-            onChange={(next) =>
-              onChange({
-                ...value,
-                system_prompt:
-                  next.trim() === (defaults?.translate_system ?? '').trim() ? null : next,
-              })
-            }
+            value={defaults?.translate_system ?? ''}
           />
         </PreferenceRow>
 
@@ -560,22 +506,10 @@ export function TranslationPreferences({
           title={t('settings.translation.batchSystemPrompt')}
           description={t('settings.translation.batchSystemPromptDescription')}
           align='start'
-          onReset={
-            batchSystemPromptModified
-              ? () => onChange({ ...value, batch_system_prompt: null })
-              : undefined
-          }
         >
-          <PromptEditor
+          <ReadOnlyPrompt
             label={t('settings.translation.batchSystemPrompt')}
-            value={value.batch_system_prompt ?? defaults?.translate_batch_system ?? ''}
-            onChange={(next) =>
-              onChange({
-                ...value,
-                batch_system_prompt:
-                  next.trim() === (defaults?.translate_batch_system ?? '').trim() ? null : next,
-              })
-            }
+            value={defaults?.translate_batch_system ?? ''}
           />
         </PreferenceRow>
 
@@ -583,77 +517,13 @@ export function TranslationPreferences({
           title={t('settings.translation.agentSystemPrompt')}
           description={t('settings.translation.agentSystemPromptDescription')}
           align='start'
-          onReset={
-            agentSystemPromptModified
-              ? () => onAgentChange({ ...agent, system_prompt: null })
-              : undefined
-          }
         >
-          <PromptEditor
+          <ReadOnlyPrompt
             label={t('settings.translation.agentSystemPrompt')}
-            value={agent.system_prompt ?? defaults?.agent_system ?? ''}
-            onChange={(next) =>
-              onAgentChange({
-                ...agent,
-                system_prompt: next.trim() === (defaults?.agent_system ?? '').trim() ? null : next,
-              })
-            }
-          />
-        </PreferenceRow>
-
-        <PreferenceRow
-          title={t('settings.translation.agentInstructions')}
-          description={t('settings.translation.agentInstructionsDescription')}
-          align='start'
-          onReset={
-            (agent.instructions ?? '') !== defaultAgentInstructions
-              ? () =>
-                  onAgentChange({
-                    ...agent,
-                    instructions: defaultAgentInstructions || undefined,
-                  })
-              : undefined
-          }
-        >
-          <PromptEditor
-            label={t('settings.translation.agentInstructions')}
-            value={agent.instructions ?? ''}
-            placeholder={t('settings.translation.agentInstructionsPlaceholder')}
-            onChange={(instructions) => onAgentChange({ ...agent, instructions })}
+            value={defaults?.agent_system ?? ''}
           />
         </PreferenceRow>
       </PreferenceSection>
     </PreferencePage>
-  )
-}
-
-function PromptEditor({
-  label,
-  value,
-  placeholder,
-  onChange,
-}: {
-  label: string
-  value: string
-  placeholder?: string
-  onChange: (value: string) => void
-}) {
-  const [draft, setDraft] = useState(value)
-
-  useEffect(() => {
-    setDraft(value)
-  }, [value])
-
-  return (
-    <Textarea
-      aria-label={label}
-      value={draft}
-      placeholder={placeholder}
-      className='min-h-24 resize-y text-[11px] leading-5'
-      onChange={(event) => {
-        setDraft(event.currentTarget.value)
-        onChange(event.currentTarget.value)
-      }}
-    />
   )
 }

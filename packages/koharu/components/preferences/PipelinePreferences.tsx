@@ -1,7 +1,7 @@
 'use client'
 
 import { ArrowRight, ChevronRight } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -10,6 +10,7 @@ import {
   PreferencePage,
   PreferenceRow,
   PreferenceSection,
+  ReadOnlyPrompt,
 } from '@/components/preferences/PreferenceFields'
 import { detectors, inpainters, recognizers } from '@/lib/models'
 import { useDefaultPrompts } from '@/lib/queries'
@@ -22,7 +23,6 @@ import {
   CollapsibleTrigger,
 } from '@koharu/ui/components/collapsible'
 import { Switch } from '@koharu/ui/components/switch'
-import { Textarea } from '@koharu/ui/components/textarea'
 
 type StageName = 'detect' | 'recognize' | 'inpaint' | 'translate'
 
@@ -53,13 +53,7 @@ export function PipelinePreferences({
   const defaultOnoThreshold = defaultPipeline?.detector?.thresholds?.onomatopoeia ?? null
   const defaultRecognizerModel = defaultPipeline?.recognizer?.model ?? 'hayai-ocr'
   const defaultInpainterModel = defaultPipeline?.inpainter?.model ?? 'lama'
-  const defaultInpaintPrompt = defaults?.inpaint ?? defaultPipeline?.inpainter?.prompt ?? null
 
-  const inpaintPromptCustomized = Boolean(
-    defaultInpaintPrompt != null &&
-    inpainter.prompt != null &&
-    inpainter.prompt.trim() !== defaultInpaintPrompt.trim(),
-  )
   const thresholdsModified =
     (detector.thresholds?.text ?? null) !== defaultTextThreshold ||
     (detector.thresholds?.onomatopoeia ?? null) !== defaultOnoThreshold
@@ -70,8 +64,7 @@ export function PipelinePreferences({
     (detector.dilation ?? null) !== defaultDilation ||
     thresholdsModified ||
     (value.recognizer?.model ?? defaultRecognizerModel) !== defaultRecognizerModel ||
-    (inpainter.model ?? defaultInpainterModel) !== defaultInpainterModel ||
-    inpaintPromptCustomized
+    (inpainter.model ?? defaultInpainterModel) !== defaultInpainterModel
 
   const resetPipeline = () =>
     onChange({
@@ -86,7 +79,6 @@ export function PipelinePreferences({
       recognizer: defaultPipeline?.recognizer ?? { model: defaultRecognizerModel },
       inpainter: defaultPipeline?.inpainter ?? {
         model: defaultInpainterModel,
-        prompt: defaultInpaintPrompt ?? undefined,
       },
     })
 
@@ -265,20 +257,10 @@ export function PipelinePreferences({
           title={t('settings.pipeline.options.prompt')}
           description={t('settings.pipeline.options.promptDescription')}
           align='start'
-          onReset={
-            inpaintPromptCustomized && defaultInpaintPrompt != null
-              ? () =>
-                  onChange({
-                    ...value,
-                    inpainter: { ...inpainter, prompt: defaultInpaintPrompt },
-                  })
-              : undefined
-          }
         >
-          <TextBox
+          <ReadOnlyPrompt
             label={t('settings.pipeline.options.prompt')}
-            value={inpainter.prompt ?? defaultInpaintPrompt ?? ''}
-            onChange={(prompt) => onChange({ ...value, inpainter: { ...inpainter, prompt } })}
+            value={defaults?.inpaint ?? ''}
           />
         </PreferenceRow>
       </Stage>
@@ -352,37 +334,6 @@ function ModelSelect<Model extends Detector | Recognizer | Inpainter>({
         stage: t(`settings.pipeline.stages.${stage}.title`),
       })}
       onChange={onChange}
-    />
-  )
-}
-
-/** A text box that holds what's typed itself. The preferences show an edit a tick later, and a box
- * waiting for them would put the older text back after each keystroke, ending the input method's
- * composition. */
-function TextBox({
-  label,
-  value,
-  onChange,
-}: {
-  label: string
-  value: string
-  onChange: (value: string) => void
-}) {
-  const [draft, setDraft] = useState(value)
-
-  useEffect(() => {
-    setDraft(value)
-  }, [value])
-
-  return (
-    <Textarea
-      aria-label={label}
-      value={draft}
-      className='min-h-28 resize-none text-[12px] leading-5'
-      onChange={(event) => {
-        setDraft(event.currentTarget.value)
-        onChange(event.currentTarget.value)
-      }}
     />
   )
 }

@@ -26,7 +26,7 @@ export type Account = {
   name: string | null
 }
 
-/**  `[agent]`: the agent's model, reasoning effort, and optional prompt overrides. */
+/**  `[agent]`: the agent's model and how much it reasons. */
 export type AgentConfig = {
   /**  A `vendor/model` reference, as koharu-llm connects one. */
   model?: string | null
@@ -37,10 +37,6 @@ export type AgentConfig = {
    *  can't stop reasoning.
    */
   reasoning?: string | null
-  /**  Optional replacement for [`DEFAULT_PROMPT`]. Empty or `None` uses the built-in prompt. */
-  system_prompt?: string | null
-  /**  Extra instructions appended to the agent system prompt. */
-  instructions?: string
 }
 
 /**
@@ -384,8 +380,8 @@ export type Created =
   | { kind: 'layer'; id: LayerId; label: string | null }
 
 /**
- *  Built-in default prompt templates shown in Settings so users can inspect,
- *  customize, or reset any prompt without guessing internal wording.
+ *  Built-in prompt templates shown read-only in Settings so users can inspect
+ *  or copy the exact wording Koharu sends.
  */
 export type DefaultPrompts = {
   translate_system: string
@@ -764,11 +760,6 @@ export type InpainterConfig = {
    *  its bar shows, in `model`'s place for its run.
    */
   fill?: Inpainter
-  /**
-   *  What the model is asked when a run brings no prompt of its own, as an
-   *  area's can; LaMa, which takes none, ignores it.
-   */
-  prompt?: string
 }
 
 export type InstallMethod = 'tauriUpdater' | 'directAsset'
@@ -1862,15 +1853,6 @@ export type TranslatorConfig = {
   model?: string
   /**  A language CLDR names in English. */
   target?: string
-  /**  Optional replacement for [`DEFAULT_SYSTEM_PROMPT`] (`{target}` is interpolated). */
-  system_prompt?: string | null
-  /**  Optional replacement for [`DEFAULT_BATCH_SYSTEM_PROMPT`] (`{target}` is interpolated). */
-  batch_system_prompt?: string | null
-  /**
-   *  The user's own instructions to the model, in any language and form,
-   *  such as a name's spelling or the tone; they follow the system prompt.
-   */
-  instructions?: string
   /**
    *  Whether each page's turn shows the model the page itself beside its
    *  texts, as an image goes with a chat message to OpenAI's and Gemini's

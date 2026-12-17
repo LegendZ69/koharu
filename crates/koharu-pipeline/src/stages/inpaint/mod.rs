@@ -44,11 +44,14 @@ pub struct InpainterConfig {
     /// Photoshop's Generative Fill keeps its own model; a fill brings the one
     /// its bar shows, in `model`'s place for its run.
     pub fill: Inpainter,
-    /// What the model is asked when a run brings no prompt of its own, as an
-    /// area's can; LaMa, which takes none, ignores it.
-    pub prompt: String,
 }
 
+/// Built-in prompt asked of generative inpainters when a run brings no prompt
+/// of its own; LaMa, which takes none, ignores it.
+///
+/// An instruction, which Qwen-Image's edits read best. FLUX.3's edits removed
+/// as much lettering with it as with a caption of the result on seven page
+/// windows, and one sound effect less of seven over busy art.
 pub const DEFAULT_INPAINT_PROMPT: &str = indoc! {"
     Remove all the text, including dialogue, sound effects, and handwritten notes.
     Leave speech bubbles empty and keep everything else exactly the same."};
@@ -60,11 +63,6 @@ impl Default for InpainterConfig {
             // A fill draws what its prompt asks, which LaMa, the clean-up's
             // default, can't.
             fill: Inpainter::Flux3Klein,
-            // An instruction, which Qwen-Image's edits read best. FLUX.3's
-            // edits removed as much lettering with it as with a caption of the
-            // result on seven page windows, and one sound effect less of seven
-            // over busy art.
-            prompt: DEFAULT_INPAINT_PROMPT.to_owned(),
         }
     }
 }
@@ -142,7 +140,7 @@ pub(crate) async fn inpaint(
     let layer = area.as_ref().and_then(|area| area.layer);
     let own = area.and_then(|area| area.prompt.clone());
     let name = own.clone().unwrap_or_default();
-    let prompt = own.unwrap_or_else(|| config.inpainter.prompt.clone());
+    let prompt = own.unwrap_or_else(|| DEFAULT_INPAINT_PROMPT.to_owned());
     let asked = prompt.clone();
     let (cancel, runtime) = (member.cancel.clone(), Handle::current());
     let work = if work.regions.is_empty() {
@@ -187,4 +185,19 @@ fn inside(rect: Rect, x: u32, y: u32) -> bool {
     let (x, y) = (i64::from(x), i64::from(y));
     (i64::from(rect.x)..i64::from(rect.x) + i64::from(rect.width)).contains(&x)
         && (i64::from(rect.y)..i64::from(rect.y) + i64::from(rect.height)).contains(&y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_custom_prompt_field_is_ignored_when_deserializing() {
+        let config: InpainterConfig = serde_json::from_value(serde_json::json!({
+            "model": "lama",
+            "prompt": "Custom inpaint prompt"
+        }))
+        .expect("legacy inpainter config deserializes");
+        assert_eq!(config, InpainterConfig::default());
+    }
 }

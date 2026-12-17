@@ -199,9 +199,7 @@ export function SettingsPage() {
                 {preferences ? (
                   <TranslationPreferences
                     value={preferences.pipeline.translator ?? {}}
-                    agent={preferences.agent}
                     defaults={defaultPreferences?.pipeline.translator ?? undefined}
-                    agentDefaults={defaultPreferences?.agent}
                     models={models}
                     modelsLoading={modelsQuery.isFetching}
                     onRefreshModels={() => void modelsQuery.refetch()}
@@ -211,7 +209,6 @@ export function SettingsPage() {
                         pipeline: { ...preferences.pipeline, translator },
                       })
                     }
-                    onAgentChange={(agent) => edit({ ...preferences, agent })}
                     onResetAll={() =>
                       edit({
                         ...preferences,
@@ -219,7 +216,6 @@ export function SettingsPage() {
                           ...preferences.pipeline,
                           translator: defaultPreferences?.pipeline.translator ?? {},
                         },
-                        agent: defaultPreferences?.agent ?? {},
                       })
                     }
                   />
