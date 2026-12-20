@@ -102,23 +102,42 @@ function receiveChapter(loading: Loading): void {
 }
 
 /** Coalesces rapid background `projectKey` refetches (e.g. a multi-page pipeline
- * committing 6-8 pages in a loop) into one IPC round-trip. */
+ * committing pages continuously) into fewer IPC round-trips. */
 const PROJECT_REFRESH_DEBOUNCE_MS = 250
+const PROJECT_REFRESH_BUSY_DEBOUNCE_MS = 500
 let pendingProjectRefresh: ReturnType<typeof setTimeout> | null = null
+let projectRefreshInFlight = false
+let projectRefreshQueued = false
 
 function clearPendingProjectRefresh(): void {
   if (pendingProjectRefresh !== null) {
     clearTimeout(pendingProjectRefresh)
     pendingProjectRefresh = null
   }
+  projectRefreshQueued = false
 }
 
 function scheduleProjectRefresh(): void {
   if (pendingProjectRefresh !== null) return
+  if (projectRefreshInFlight) {
+    projectRefreshQueued = true
+    return
+  }
+  const busy = Object.values(useKoharuStore.getState().jobs).some((job) => job.state === 'running')
+  const delay = busy ? PROJECT_REFRESH_BUSY_DEBOUNCE_MS : PROJECT_REFRESH_DEBOUNCE_MS
   pendingProjectRefresh = setTimeout(() => {
     pendingProjectRefresh = null
-    void refresh(projectKey).catch(() => undefined)
-  }, PROJECT_REFRESH_DEBOUNCE_MS)
+    projectRefreshInFlight = true
+    void refresh(projectKey)
+      .catch(() => undefined)
+      .finally(() => {
+        projectRefreshInFlight = false
+        if (projectRefreshQueued) {
+          projectRefreshQueued = false
+          scheduleProjectRefresh()
+        }
+      })
+  }, delay)
 }
 
 /** The managed projects folder changed on disk or in another window. */

@@ -46,7 +46,9 @@ fn main() {
                     .with_default_directive(tracing::Level::INFO.into())
                     .from_env_lossy()
                     // The `cef` crate's texture importer logs every frame.
-                    .add_directive("cef=warn".parse().expect("the directive parses")),
+                    .add_directive("cef=warn".parse().expect("the directive parses"))
+                    // Tauri logs every `app::emit` call at INFO, flooding disk I/O during runs.
+                    .add_directive("tauri::manager=warn".parse().expect("the directive parses")),
             )
             .with(
                 tracing_subscriber::fmt::layer()
@@ -55,7 +57,23 @@ fn main() {
             ),
     )
     .expect("failed to set the global tracing subscriber");
+
+    // Bound Rayon and Tokio worker pools to performance cores so background
+    // pipeline stages leave headroom for the UI, CEF, and Metal/GPU driver
+    // instead of saturating every core and triggering thermal throttling.
+    let perf_cores = koharu_runtime::performance_cores();
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        #[cfg(target_os = "macos")]
+        let rayon_threads = perf_cores.saturating_sub(1).clamp(2, 8);
+        #[cfg(not(target_os = "macos"))]
+        let rayon_threads = (perf_cores / 2).clamp(2, 8);
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon_threads)
+            .build_global();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(perf_cores.clamp(2, 6))
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("failed to start the async runtime");

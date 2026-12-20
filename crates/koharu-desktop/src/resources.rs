@@ -5,7 +5,7 @@
 
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -36,7 +36,7 @@ pub struct DeviceResources {
     pub tiler_utilization_percent: Option<f32>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Type)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Type)]
 pub struct LoadedModelInfo {
     pub stage: String,
     pub name: String,
@@ -78,6 +78,27 @@ impl SystemResources {
             vram_bytes: primary_vram,
         }
     }
+
+    /// Whether two snapshots display the same coarse metrics in the UI,
+    /// avoiding redundant idle IPC/CEF repaints when nothing visible changed.
+    pub fn visually_equal(&self, other: &Self) -> bool {
+        const MB16: u64 = 16 * 1024 * 1024;
+        self.process_cpu_percent.round() as i32 == other.process_cpu_percent.round() as i32
+            && self.system_cpu_percent.round() as i32 == other.system_cpu_percent.round() as i32
+            && self.process_memory_bytes / MB16 == other.process_memory_bytes / MB16
+            && self.helper_process_count == other.helper_process_count
+            && self.loaded_models == other.loaded_models
+            && self.devices.len() == other.devices.len()
+            && self.devices.iter().zip(&other.devices).all(|(a, b)| {
+                a.name == b.name
+                    && a.utilization_percent.map(|v| v.round() as i32)
+                        == b.utilization_percent.map(|v| v.round() as i32)
+                    && a.memory_used_bytes.map(|v| v / MB16)
+                        == b.memory_used_bytes.map(|v| v / MB16)
+                    && a.process_memory_used_bytes.map(|v| v / MB16)
+                        == b.process_memory_used_bytes.map(|v| v / MB16)
+            })
+    }
 }
 
 /// Thread-safe holder for the latest sampled [`SystemResources`], paired with
@@ -107,9 +128,9 @@ impl ResourceMonitor {
     }
 }
 
-/// How often to scan the full OS process table to discover new helper
-/// children; between scans only the known Koharu process tree is refreshed.
-const TREE_SCAN_INTERVAL: Duration = Duration::from_secs(15);
+/// How often to scan the OS process table to discover new helper children;
+/// between scans only the known Koharu process tree is refreshed.
+const TREE_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Collector {
     system: System,
@@ -148,10 +169,13 @@ impl Collector {
             .last_tree_scan
             .is_none_or(|at| at.elapsed() >= TREE_SCAN_INTERVAL);
         if rescan {
+            // Discover child PIDs using minimal process metadata (no CPU or
+            // memory Mach/proc syscalls on hundreds of unrelated OS processes),
+            // then refresh CPU and memory strictly for Koharu's own tree.
             self.system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                ProcessRefreshKind::nothing(),
             );
             // Collect self + all descendant processes (CEF renderer/GPU/utility helpers).
             let mut tree = HashSet::new();
@@ -170,15 +194,14 @@ impl Collector {
             }
             self.tracked_pids = tree.into_iter().collect();
             self.last_tree_scan = Some(Instant::now());
-        } else {
-            self.system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&self.tracked_pids),
-                true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
-            );
-            self.tracked_pids
-                .retain(|pid| *pid == self.self_pid || self.system.process(*pid).is_some());
         }
+        self.system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&self.tracked_pids),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        self.tracked_pids
+            .retain(|pid| *pid == self.self_pid || self.system.process(*pid).is_some());
 
         let cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
@@ -270,13 +293,32 @@ fn macos_phys_footprint() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
+struct CachedMetalDevice(
+    objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>,
+);
+
+// SAFETY: Apple documents `MTLDevice` as thread-safe across queues and threads.
+#[cfg(target_os = "macos")]
+unsafe impl Send for CachedMetalDevice {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for CachedMetalDevice {}
+
+#[cfg(target_os = "macos")]
+fn default_metal_device() -> Option<&'static CachedMetalDevice> {
+    static DEVICE: OnceLock<Option<CachedMetalDevice>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| objc2_metal::MTLCreateSystemDefaultDevice().map(CachedMetalDevice))
+        .as_ref()
+}
+
+#[cfg(target_os = "macos")]
 fn collect_gpu_devices() -> Vec<DeviceResources> {
-    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+    use objc2_metal::MTLDevice as _;
 
     let mut devices = Vec::new();
     let iokit = read_iokit_accelerator_stats();
 
-    if let Some(device) = MTLCreateSystemDefaultDevice() {
+    if let Some(CachedMetalDevice(device)) = default_metal_device() {
         let name = device.name().to_string();
         let budget = device.recommendedMaxWorkingSetSize();
         let process_used = device.currentAllocatedSize() as u64;
@@ -630,4 +672,19 @@ fn collect_nvml_devices() -> Vec<DeviceResources> {
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn collect_gpu_devices() -> Vec<DeviceResources> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collector_samples_self_process_without_scanning_unrelated_metrics() {
+        let mut collector = Collector::new();
+        let snap = collector.collect(Vec::new());
+        assert!(snap.cpu_cores >= 1);
+        assert!(snap.system_memory_total_bytes > 0);
+        assert!(snap.process_memory_bytes > 0);
+        assert!(snap.visually_equal(&snap));
+    }
 }

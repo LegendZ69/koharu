@@ -21,14 +21,14 @@ const GLASS_SURFACE_SELECTOR = [
   '[data-slot="toast"]',
 ].join(', ')
 
-function isVisibleSurface(element: Element): boolean {
+function visibleCornerRadius(element: Element): number | null {
   const style = getComputedStyle(element)
   if (
     style.display === 'none' ||
     style.visibility === 'hidden' ||
     Number.parseFloat(style.opacity) <= 0.01
   ) {
-    return false
+    return null
   }
   let parent = element.parentElement
   for (let depth = 0; depth < 3 && parent; depth += 1) {
@@ -38,25 +38,24 @@ function isVisibleSurface(element: Element): boolean {
       parentStyle.visibility === 'hidden' ||
       Number.parseFloat(parentStyle.opacity) <= 0.01
     ) {
-      return false
+      return null
     }
     parent = parent.parentElement
   }
-  return true
+  return Number.parseFloat(style.borderTopLeftRadius) || 12
 }
 
 function roundHalf(value: number): number {
   return Math.round(value * 2) / 2
 }
 
-function measureGlassRegions(): GlassRegion[] {
-  const nodes = document.querySelectorAll(GLASS_SURFACE_SELECTOR)
+function measureGlassRegions(nodes: Iterable<Element>): GlassRegion[] {
   const regions: GlassRegion[] = []
   for (const node of nodes) {
-    if (!isVisibleSurface(node)) continue
+    const radius = visibleCornerRadius(node)
+    if (radius === null) continue
     const rect = node.getBoundingClientRect()
     if (rect.width < 2 || rect.height < 2) continue
-    const radius = Number.parseFloat(getComputedStyle(node).borderTopLeftRadius) || 12
     regions.push({
       x: roundHalf(rect.left),
       y: roundHalf(rect.top),
@@ -123,35 +122,66 @@ export function LiquidGlassBridge() {
     const observed = new Set<Element>()
     const resizeObserver = new ResizeObserver(() => schedule())
 
-    const refreshObserved = () => {
-      const current = new Set(document.querySelectorAll(GLASS_SURFACE_SELECTOR))
+    const refreshObserved = (): Element[] => {
+      const nodes = Array.from(document.querySelectorAll(GLASS_SURFACE_SELECTOR))
+      const current = new Set(nodes)
       for (const element of observed) {
         if (!current.has(element)) {
           resizeObserver.unobserve(element)
           observed.delete(element)
         }
       }
-      for (const element of current) {
+      for (const element of nodes) {
         if (!observed.has(element)) {
           resizeObserver.observe(element)
           observed.add(element)
         }
       }
+      return nodes
     }
 
     const flush = () => {
       raf = 0
-      refreshObserved()
-      syncRegions(measureGlassRegions())
+      const nodes = refreshObserved()
+      syncRegions(measureGlassRegions(nodes))
     }
 
     const schedule = () => {
       if (raf === 0) raf = window.requestAnimationFrame(flush)
     }
 
+    const affectsGlassSurface = (records: MutationRecord[]): boolean => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          const target = record.target
+          if (!(target instanceof Element)) continue
+          if (observed.has(target) || target.matches(GLASS_SURFACE_SELECTOR)) return true
+          for (const element of observed) {
+            if (target.contains(element)) return true
+          }
+          continue
+        }
+        for (const list of [record.addedNodes, record.removedNodes]) {
+          for (const node of list) {
+            if (!(node instanceof Element)) continue
+            if (
+              observed.has(node) ||
+              node.matches(GLASS_SURFACE_SELECTOR) ||
+              node.querySelector(GLASS_SURFACE_SELECTOR) !== null
+            ) {
+              return true
+            }
+          }
+        }
+      }
+      return false
+    }
+
     flush()
 
-    const mutationObserver = new MutationObserver(schedule)
+    const mutationObserver = new MutationObserver((records) => {
+      if (affectsGlassSurface(records)) schedule()
+    })
     mutationObserver.observe(document.body, {
       childList: true,
       subtree: true,

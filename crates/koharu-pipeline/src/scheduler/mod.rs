@@ -24,7 +24,7 @@ use petgraph::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     task::{self, JoinError, JoinSet},
     time::{self, Instant},
 };
@@ -47,16 +47,11 @@ use crate::{
 /// `skip_completed` runs do not duplicate in-flight work.
 pub(crate) type ActiveSteps = Arc<Mutex<HashMap<ProjectId, HashMap<(PageId, Stage), usize>>>>;
 
-/// Pages admitted and not yet written for a single active project: one reading
-/// its input, one on the GPU, one writing its result, so the CPU works beside
-/// the GPU without pegging every core and ballooning memory.
+/// Pages admitted and not yet written globally across all local-GPU stages:
+/// one reading its input, one on the GPU, one writing its result, so the CPU
+/// works beside the GPU while memory, threads, and thermals stay bounded (matching
+/// upstream koharu-rs/koharu's `AHEAD = 3`).
 const AHEAD: usize = 3;
-/// Per-project local-stage concurrency when multiple projects run at once so
-/// every open window overlaps CPU read/write with fair GPU turns.
-const SHARED_AHEAD: usize = 2;
-/// Soft global cap on extra local-stage slots across many concurrent projects
-/// (every active project is still guaranteed at least one slot).
-const MAX_AHEAD: usize = 8;
 /// The most pages one recognition call reads.
 const RECOGNIZE_PAGES: usize = 8;
 /// How long a model no setting uses, one a run brought as Generative Fill's
@@ -101,13 +96,12 @@ enum SlotKind {
     Interactive,
 }
 
-/// Tracks local-GPU tasks currently admitted per project (and interactive
-/// tasks independently) so every open project makes concurrent progress
-/// without starving other windows or pegging CPU/RAM.
+/// Tracks local-GPU tasks currently admitted globally (capped at `AHEAD`) and
+/// per project so multiple open projects share the `AHEAD` slots fairly without
+/// ever exceeding upstream's bounded pages-in-flight envelope.
 #[derive(Default)]
 struct InFlight {
     state: Mutex<InFlightState>,
-    wake: Notify,
 }
 
 #[derive(Default)]
@@ -121,8 +115,9 @@ impl InFlight {
         self.state.lock().batch.clone()
     }
 
-    fn interactive(&self) -> usize {
-        self.state.lock().interactive
+    fn total(&self) -> usize {
+        let state = self.state.lock();
+        state.interactive + state.batch.values().sum::<usize>()
     }
 
     fn acquire_batch(self: &Arc<Self>, project: ProjectId) -> Slot {
@@ -142,8 +137,7 @@ impl InFlight {
     }
 }
 
-/// RAII local-stage admission slot; dropping it decrements its counter and
-/// immediately wakes the scheduler.
+/// RAII local-stage admission slot held for the lifetime of a local task.
 pub(crate) struct Slot {
     in_flight: Arc<InFlight>,
     kind: SlotKind,
@@ -151,24 +145,21 @@ pub(crate) struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        {
-            let mut state = self.in_flight.state.lock();
-            match self.kind {
-                SlotKind::Batch(project) => {
-                    if let Some(count) = state.batch.get_mut(&project) {
-                        if *count <= 1 {
-                            state.batch.remove(&project);
-                        } else {
-                            *count -= 1;
-                        }
+        let mut state = self.in_flight.state.lock();
+        match self.kind {
+            SlotKind::Batch(project) => {
+                if let Some(count) = state.batch.get_mut(&project) {
+                    if *count <= 1 {
+                        state.batch.remove(&project);
+                    } else {
+                        *count -= 1;
                     }
                 }
-                SlotKind::Interactive => {
-                    state.interactive = state.interactive.saturating_sub(1);
-                }
+            }
+            SlotKind::Interactive => {
+                state.interactive = state.interactive.saturating_sub(1);
             }
         }
-        self.in_flight.wake.notify_one();
     }
 }
 
@@ -227,7 +218,7 @@ pub(crate) struct Scheduler {
     next: Arc<AtomicU64>,
     /// In the order they were asked for.
     runs: Vec<Run>,
-    /// Tracks admitted local-GPU tasks per project and wakes on early release.
+    /// Tracks admitted local-GPU tasks per project within the global `AHEAD` cap.
     in_flight: Arc<InFlight>,
     /// Round-robin admission order across open projects.
     last_admitted: HashMap<ProjectId, u64>,
@@ -286,7 +277,6 @@ impl Scheduler {
                 },
                 Some(step) = self.progress_rx.recv() => self.complete_step(step),
                 Some(joined) = self.tasks.join_next_with_id() => self.done(joined),
-                () = self.in_flight.wake.notified() => {}
                 () = time::sleep_until(self.idle.unwrap_or_else(Instant::now)),
                     if self.idle.is_some() =>
                 {
@@ -1011,7 +1001,7 @@ impl Scheduler {
     /// Whether another active run on the same project still holds a
     /// prerequisite stage (`Detect` or `Recognize`) for `(page, stage)`.
     fn blocked_by_other_run(&self, run_idx: usize, page: PageId, stage: Stage) -> bool {
-        if stage == Stage::Detect {
+        if stage == Stage::Detect || self.runs.len() <= 1 {
             return false;
         }
         let project = self.runs[run_idx].project;
@@ -1150,17 +1140,21 @@ impl Scheduler {
     /// stages (`Detect`, `Recognize`, `Inpaint`) run freely in parallel without
     /// waiting for `Translate`.
     fn ready(&self) -> Vec<Candidate> {
+        let pending_ocr_projects: HashSet<ProjectId> = self
+            .runs
+            .iter()
+            .filter(|run| {
+                run.graph
+                    .node_weights()
+                    .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
+            })
+            .map(|run| run.project)
+            .collect();
         self.runs
             .iter()
             .enumerate()
             .flat_map(|(at, run)| {
-                let pending_ocr = self.runs.iter().any(|other| {
-                    other.project == run.project
-                        && other
-                            .graph
-                            .node_weights()
-                            .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
-                });
+                let pending_ocr = pending_ocr_projects.contains(&run.project);
                 run.graph.externals(Incoming).filter_map(move |job| {
                     let node = &run.graph[job];
                     let blocked = self.blocked_by_other_run(at, node.page, node.stage);
@@ -1184,44 +1178,19 @@ impl Scheduler {
     }
 
     /// Selects the next ready local `Mode::Batch` candidate fairly across all
-    /// open projects: a single project pipelines up to `AHEAD` tasks, while
-    /// multiple concurrent projects each get up to `SHARED_AHEAD` (always at
-    /// least 1 per active project) and rotate in round-robin order.
+    /// open projects while strictly honoring the global `AHEAD` cap: projects
+    /// with fewer in-flight tasks go first, breaking ties in round-robin order.
     fn next_batch_candidate(&self, ready: &[Candidate]) -> Option<Candidate> {
-        let batch_ready: Vec<&Candidate> = ready
-            .iter()
-            .filter(|candidate| candidate.priority.mode == Mode::Batch)
-            .collect();
-        if batch_ready.is_empty() {
+        if self.in_flight.total() >= AHEAD {
             return None;
         }
         let in_flight = self.in_flight.batch_counts();
-        let total_in_flight: usize = in_flight.values().sum();
-        let mut active_projects: HashSet<ProjectId> = in_flight.keys().copied().collect();
-        for candidate in &batch_ready {
-            active_projects.insert(self.runs[candidate.run].project);
-        }
-        let project_count = active_projects.len();
-        let (per_project_cap, global_cap) = if project_count <= 1 {
-            (AHEAD, AHEAD)
-        } else {
-            (
-                SHARED_AHEAD,
-                (project_count * SHARED_AHEAD)
-                    .min(MAX_AHEAD)
-                    .max(project_count),
-            )
-        };
-
         let mut best_per_project: HashMap<ProjectId, Candidate> = HashMap::new();
-        for &&candidate in &batch_ready {
+        for &candidate in ready
+            .iter()
+            .filter(|candidate| candidate.priority.mode == Mode::Batch)
+        {
             let project = self.runs[candidate.run].project;
-            let current = in_flight.get(&project).copied().unwrap_or(0);
-            let eligible =
-                current == 0 || (current < per_project_cap && total_in_flight < global_cap);
-            if !eligible {
-                continue;
-            }
             best_per_project
                 .entry(project)
                 .and_modify(|existing| {
@@ -1293,13 +1262,16 @@ impl Scheduler {
                 continue;
             }
 
-            // Interactive local work bypasses batch caps so canvas editing
-            // remains immediate while batch projects run across windows.
-            if self.in_flight.interactive() < AHEAD
-                && let Some(&first) = ready
-                    .iter()
-                    .filter(|candidate| candidate.priority.mode == Mode::Interactive)
-                    .min_by_key(|candidate| candidate.priority)
+            if self.in_flight.total() >= AHEAD {
+                return;
+            }
+
+            // Interactive local work goes ahead of batch work whenever a global
+            // `AHEAD` slot is free, matching upstream koharu-rs/koharu.
+            if let Some(&first) = ready
+                .iter()
+                .filter(|candidate| candidate.priority.mode == Mode::Interactive)
+                .min_by_key(|candidate| candidate.priority)
             {
                 let slot = self.in_flight.acquire_interactive();
                 let chosen = self.group_candidates(first, &ready);
@@ -1377,11 +1349,12 @@ impl Scheduler {
             gpu: self.gpu.clone(),
             events: self.events.clone(),
             progress: self.progress_tx.clone(),
-            permit: Mutex::new(permit),
         };
-        let handle = self
-            .tasks
-            .spawn(async move { stages::run(task, inputs).await });
+        let handle = self.tasks.spawn(async move {
+            // The page leaves the flight when its task ends, however it ends.
+            let _permit = permit;
+            stages::run(task, inputs).await
+        });
         self.running.insert(handle.id(), running);
     }
 }
@@ -2125,8 +2098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_admission_interleaves_projects_without_starving_newer_windows()
-    -> anyhow::Result<()> {
+    async fn batch_admission_interleaves_projects_within_global_ahead_cap() -> anyhow::Result<()> {
         let (_dir_a, run_a) = make_test_run(RunId(0), 20, &[Stage::Detect])?;
         let (_dir_b, run_b) = make_test_run(RunId(1), 10, &[Stage::Detect])?;
         let project_a = run_a.project;
@@ -2134,22 +2106,24 @@ mod tests {
 
         let (mut scheduler, gpu, _) = test_scheduler(vec![run_a, run_b]);
 
-        // Even if Project A already holds all 3 single-project slots when Project B starts,
-        // Project B is immediately admitted rather than waiting for Project A's 20 pages.
+        // While Project A holds all AHEAD (3) slots, global cap prevents over-admission;
+        // the instant one slot frees, Project B (with 0 in-flight) takes it ahead of A.
         let slot_a1 = scheduler.in_flight.acquire_batch(project_a);
         let slot_a2 = scheduler.in_flight.acquire_batch(project_a);
         let slot_a3 = scheduler.in_flight.acquire_batch(project_a);
         let ready = scheduler.ready();
+        assert!(scheduler.next_batch_candidate(&ready).is_none());
+        drop(slot_a3);
         let picked = scheduler
             .next_batch_candidate(&ready)
-            .expect("project B must admit immediately");
+            .expect("project B must take the freed slot immediately");
         assert_eq!(scheduler.runs[picked.run].project, project_b);
 
-        // Once Project A drops back down, both projects alternate fairly up to SHARED_AHEAD each.
-        drop((slot_a1, slot_a2, slot_a3));
+        // From idle, both projects alternate fairly up to the global AHEAD (3) cap.
+        drop((slot_a1, slot_a2));
         let mut slots = Vec::new();
         let mut admitted_projects = Vec::new();
-        for _ in 0..(SHARED_AHEAD * 2) {
+        for _ in 0..AHEAD {
             let ready = scheduler.ready();
             let candidate = scheduler
                 .next_batch_candidate(&ready)
@@ -2161,11 +2135,8 @@ mod tests {
             slots.push(scheduler.in_flight.acquire_batch(project));
             admitted_projects.push(project);
         }
-        assert_eq!(
-            admitted_projects,
-            vec![project_a, project_b, project_a, project_b]
-        );
-        // Both projects are at SHARED_AHEAD (2 each = 4 total), so no 5th task admits yet.
+        assert_eq!(admitted_projects, vec![project_a, project_b, project_a]);
+        // Global AHEAD cap is reached, so no 4th local task admits until one finishes.
         let ready = scheduler.ready();
         assert!(scheduler.next_batch_candidate(&ready).is_none());
 
@@ -2175,7 +2146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_open_project_gets_at_least_one_slot_beyond_max_ahead() -> anyhow::Result<()> {
+    async fn many_open_projects_rotate_fairly_without_exceeding_ahead_cap() -> anyhow::Result<()> {
         let mut dirs = Vec::new();
         let mut runs = Vec::new();
         let mut projects = Vec::new();
@@ -2187,20 +2158,37 @@ mod tests {
         }
         let (mut scheduler, gpu, _) = test_scheduler(runs);
         let mut slots = Vec::new();
-        let mut first_six = Vec::new();
-        for _ in 0..6 {
+        let mut admitted = Vec::new();
+        for _ in 0..AHEAD {
             let ready = scheduler.ready();
             let candidate = scheduler
                 .next_batch_candidate(&ready)
-                .expect("every active project gets an initial slot");
+                .expect("global AHEAD slot available");
             let project = scheduler.runs[candidate.run].project;
             scheduler.runs[candidate.run].graph[candidate.job].running = true;
             scheduler.admit_seq += 1;
             scheduler.last_admitted.insert(project, scheduler.admit_seq);
             slots.push(scheduler.in_flight.acquire_batch(project));
-            first_six.push(project);
+            admitted.push(project);
         }
-        assert_eq!(first_six, projects);
+        // Global cap holds at AHEAD (3), never oversubscribing CPU/RAM across 6 projects.
+        assert_eq!(admitted, projects[..AHEAD]);
+        assert!(scheduler.next_batch_candidate(&scheduler.ready()).is_none());
+
+        // As each slot finishes, the remaining projects (3, 4, 5) rotate in next.
+        for expected in &projects[AHEAD..] {
+            slots.remove(0);
+            let ready = scheduler.ready();
+            let candidate = scheduler
+                .next_batch_candidate(&ready)
+                .expect("next waiting project admits");
+            let project = scheduler.runs[candidate.run].project;
+            assert_eq!(project, *expected);
+            scheduler.runs[candidate.run].graph[candidate.job].running = true;
+            scheduler.admit_seq += 1;
+            scheduler.last_admitted.insert(project, scheduler.admit_seq);
+            slots.push(scheduler.in_flight.acquire_batch(project));
+        }
         drop(slots);
         drop(dirs);
         gpu.shutdown();

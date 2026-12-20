@@ -59,8 +59,11 @@ pub struct Painted {
     /// frames, in place of `view` and `popup`.
     pub view_frame: Option<wgpu::Texture>,
     pub popup_frame: Option<wgpu::Texture>,
-    /// The page's transparency, where CEF shares its frames.
+    /// The page's transparency, computed lazily on pointer hit-testing over the
+    /// canvas where CEF shares its frames.
     pub mask: Option<Mask>,
+    /// Which `frame` `mask` was read from; `0` when no mask has been read yet.
+    pub mask_frame: u64,
     /// Which of the page's frames shows, counted from the first CEF
     /// painted.
     pub frame: u64,

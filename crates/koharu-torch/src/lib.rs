@@ -3,7 +3,7 @@ pub use error::Error;
 pub type Result<T> = std::result::Result<T, error::Error>;
 
 pub(crate) mod wrappers;
-pub use wrappers::device::{AllocatorMemory, Cuda, Device, empty_cache};
+pub use wrappers::device::{AllocatorMemory, Cuda, Device, empty_cache, set_num_threads};
 pub use wrappers::generator::Generator;
 pub use wrappers::kind::{self, Kind};
 pub use wrappers::layout::{Layout, MemoryFormat, QScheme};

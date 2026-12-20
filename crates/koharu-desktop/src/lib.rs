@@ -128,6 +128,8 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
         .plugin(
             tauri_plugin_log::Builder::new()
                 .level(LevelFilter::Info)
+                .level_for("tauri::manager", LevelFilter::Warn)
+                .level_for("cef", LevelFilter::Warn)
                 .max_file_size(1_000_000)
                 .targets([Target::new(TargetKind::LogDir { file_name: None })])
                 .build(),

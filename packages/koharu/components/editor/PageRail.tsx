@@ -848,8 +848,13 @@ function PageActions({
 function PageThumbnail({ page, version, label }: { page: string; version: string; label: string }) {
   const { t } = useTranslation()
   const [source, setSource] = useState<string | null>(null)
-  // Read once the page settles, not on every change of a stroke or a drag.
-  const [settled] = useDebounce(version, 100)
+  const hasRunningJob = useKoharuStore((state) =>
+    Object.values(state.jobs).some((job) => job.state === 'running'),
+  )
+  // Coalesce thumbnail rasterization more aggressively while a pipeline run is
+  // active so visible thumbnails don't contend with ML models for the GPU on
+  // every intermediate Detect/Recognize/Inpaint/Translate commit.
+  const [settled] = useDebounce(version, hasRunningJob ? 1500 : 100)
 
   const thumbnail = useQuery({
     queryKey: [...thumbnailKey, page, settled],

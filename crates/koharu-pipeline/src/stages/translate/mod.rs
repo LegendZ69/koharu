@@ -209,19 +209,17 @@ pub(crate) async fn translate(
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
-        // its engine runs on a thread of its own, so release the local GPU
-        // admission permit right away so Detect/Recognize/Inpaint can overlap.
+        // its engine runs on a thread of its own, so the turn waits off the
+        // GPU thread while still counting toward the global `AHEAD` cap
+        // (matching upstream koharu-rs/koharu).
         Some(key) => {
             let (reference, images) = (translator.model.clone(), translator.vision);
             let first_ref = [&loaded[0].0];
-            let loaded_model = task
-                .inference(&first_ref, move |models| {
-                    let model = models.get(&key, |_| model::load(&reference, images))?;
-                    Ok(DynModel::clone(model))
-                })
-                .await?;
-            task.release_permit();
-            loaded_model
+            task.inference(&first_ref, move |models| {
+                let model = models.get(&key, |_| model::load(&reference, images))?;
+                Ok(DynModel::clone(model))
+            })
+            .await?
         }
         None => conversation.hosted(&translator).await?,
     };

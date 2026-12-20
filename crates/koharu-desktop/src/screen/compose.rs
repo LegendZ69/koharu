@@ -90,6 +90,24 @@ fn vertex(@builtin(vertex_index) index: u32) -> GlassVertex {
     return GlassVertex(vec4<f32>(ndc, 0.0, 1.0), vec2<f32>(px, py));
 }
 
+// Precomputed 13-tap normalized Vogel disk Gaussian kernel: (dx, dy, weight).
+// Eliminates per-fragment sin/cos/sqrt/exp calls and halves texture bandwidth.
+const VOGEL_13: array<vec3<f32>, 13> = array<vec3<f32>, 13>(
+    vec3<f32>( 0.071068,  0.182787, 0.175086),
+    vec3<f32>(-0.304622, -0.150300, 0.147828),
+    vec3<f32>( 0.421051, -0.122571, 0.124813),
+    vec3<f32>(-0.269389,  0.443464, 0.105381),
+    vec3<f32>(-0.114429, -0.577113, 0.088975),
+    vec3<f32>( 0.524260,  0.385004, 0.075123),
+    vec3<f32>(-0.702972,  0.076361, 0.063427),
+    vec3<f32>( 0.501389, -0.570554, 0.053552),
+    vec3<f32>( 0.016709,  0.808435, 0.045215),
+    vec3<f32>(-0.590345, -0.618274, 0.038176),
+    vec3<f32>( 0.896708,  0.060055, 0.032232),
+    vec3<f32>(-0.734429,  0.587562, 0.027214),
+    vec3<f32>( 0.150811, -0.968914, 0.022977),
+);
+
 fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let q = abs(p) - (half_size - vec2<f32>(radius));
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
@@ -124,22 +142,14 @@ fn fragment(v: GlassVertex) -> @location(0) vec4<f32> {
     let base_uv = (v.pixel - u.canvas.xy) * px_to_uv;
     let refracted_uv = base_uv - n * (u.params.y * curve) * px_to_uv;
 
-    // 25-tap Vogel disk Gaussian blur over the refracted canvas pixels.
-    let blur_radius = u.params.x;
-    var acc = vec3<f32>(0.0);
-    var weight_sum = 0.0;
-    let golden_angle = 2.39996323;
-    for (var i: i32 = 0; i < 25; i = i + 1) {
-        let fi = f32(i) + 0.5;
-        let r_norm = sqrt(fi / 25.0);
-        let theta = fi * golden_angle;
-        let offset = vec2<f32>(cos(theta), sin(theta)) * (r_norm * blur_radius) * px_to_uv;
-        let sample_uv = clamp(refracted_uv + offset, vec2<f32>(0.001), vec2<f32>(0.999));
-        let w = exp(-2.2 * r_norm * r_norm);
-        acc += textureSampleLevel(source, linear_sampler, sample_uv, 0.0).rgb * w;
-        weight_sum += w;
+    // 13-tap precomputed Vogel disk Gaussian blur over the refracted canvas pixels.
+    let blur_uv = u.params.x * px_to_uv;
+    var rgb = vec3<f32>(0.0);
+    for (var i: i32 = 0; i < 13; i = i + 1) {
+        let tap = VOGEL_13[i];
+        let sample_uv = clamp(refracted_uv + tap.xy * blur_uv, vec2<f32>(0.001), vec2<f32>(0.999));
+        rgb += textureSampleLevel(source, linear_sampler, sample_uv, 0.0).rgb * tap.z;
     }
-    var rgb = acc / max(weight_sum, 1e-4);
 
     // Subtle crystal chromatic dispersion right along the curved lens rim.
     if curve > 0.02 && u.optics.y > 0.0 {
@@ -203,6 +213,7 @@ pub struct Compositor {
     glass_layout: wgpu::BindGroupLayout,
     glass_sampler: wgpu::Sampler,
     glass_uniforms: wgpu::Buffer,
+    glass_uniform_cache: Vec<u8>,
     glass_source: Option<GlassSource>,
     glass_count: usize,
     glass_style: GlassStyle,
@@ -482,6 +493,7 @@ impl Compositor {
             glass_layout,
             glass_sampler,
             glass_uniforms,
+            glass_uniform_cache: Vec::new(),
             glass_source: None,
             glass_count: 0,
             glass_style: GlassStyle::Off,
@@ -712,11 +724,12 @@ impl Compositor {
             count += 1;
         }
         if count > 0 {
-            gpu.queue.write_buffer(
-                &self.glass_uniforms,
-                0,
-                &staged[..count * GLASS_UNIFORM_STRIDE],
-            );
+            let bytes = &staged[..count * GLASS_UNIFORM_STRIDE];
+            if self.glass_uniform_cache.as_slice() != bytes {
+                gpu.queue.write_buffer(&self.glass_uniforms, 0, bytes);
+                self.glass_uniform_cache.clear();
+                self.glass_uniform_cache.extend_from_slice(bytes);
+            }
         }
         self.glass_count = count;
     }

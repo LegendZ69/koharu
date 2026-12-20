@@ -452,12 +452,12 @@ pub fn pointer(app: &Arc<App>, label: &str, window: &dyn Window, pointer: Pointe
             }
             // The drag over, the pointer belongs to the side it's over.
             let over = with(label, |main| {
-                let input = &main.input;
-                input
+                let position = main.input.position;
+                main.input
                     .drag
                     .side()
                     .is_none()
-                    .then(|| main.under(input.position))
+                    .then(|| main.under(position))
             });
             if let Some(side) = over.flatten() {
                 hover(app, label, window, side);
@@ -660,22 +660,28 @@ fn canvas(app: &Arc<App>, label: &str, window: &dyn Window, event: PointerEvent)
 impl Main {
     /// The side the pointer goes to: the one a drag holds, or the one under
     /// it.
-    fn pointed(&self) -> Side {
-        self.input
-            .drag
-            .side()
-            .unwrap_or_else(|| self.under(self.input.position))
+    fn pointed(&mut self) -> Side {
+        if let Some(side) = self.input.drag.side() {
+            return side;
+        }
+        let position = self.input.position;
+        self.under(position)
     }
 
     /// The side under a pointer at `at`.
-    fn under(&self, at: Point) -> Side {
+    fn under(&mut self, at: Point) -> Side {
         if self.canvas.is_none() {
             return Side::Web;
         }
+        let viewport = self.physical_viewport();
+        if !viewport.contains(at) {
+            return Side::Web;
+        }
+        self.ensure_mask();
         let alpha = self
             .painted
             .alpha(at.x.max(0.0) as u32, at.y.max(0.0) as u32);
-        route(at, self.physical_viewport(), alpha)
+        route(at, viewport, alpha)
     }
 
     /// A CEF mouse event at the pointer, in the view's DIPs.

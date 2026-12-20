@@ -34,7 +34,7 @@ use crate::{
     Event, PipelineConfig, ResourceSample, RunId, Stage, TokenUsage,
     event::{Events, now_ms},
     gpu::{Gpu, Key, Models, Turn},
-    scheduler::{Priority, Slot, StepDone},
+    scheduler::{Priority, StepDone},
 };
 
 static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
@@ -234,9 +234,6 @@ pub(crate) struct Task {
     /// Reports individual completed or failed members back to the scheduler
     /// before a multi-chunk task finishes.
     pub(crate) progress: mpsc::UnboundedSender<StepDone>,
-    /// Optional local-stage admission slot that can be released early once off
-    /// the GPU thread (dropping it notifies the scheduler immediately).
-    pub(crate) permit: Mutex<Option<Slot>>,
 }
 
 /// A stage's failure on one page alone, which its run goes past.
@@ -250,13 +247,6 @@ pub(crate) struct Failed(pub(crate) anyhow::Error);
 pub(crate) struct Stopped;
 
 impl Task {
-    /// Drops this task's local-GPU admission slot early (e.g. after a local
-    /// LLM has cloned its engine handle and moved off the GPU thread), waking
-    /// the scheduler immediately so waiting local stages admit.
-    pub(crate) fn release_permit(&self) {
-        self.permit.lock().take();
-    }
-
     /// Marks `member` finished (or failed with `reason`) immediately in the
     /// scheduler so UI progress updates and dependent stages (such as inpaint)
     /// can start before the rest of a multi-chunk task completes.

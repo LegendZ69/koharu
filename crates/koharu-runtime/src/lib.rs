@@ -83,3 +83,56 @@ pub async fn hardware() -> Vec<Gpu> {
     }
     gpus
 }
+
+/// Physical performance CPU cores on this machine: `hw.perflevel0.physicalcpu`
+/// on Apple Silicon Macs (excluding efficiency cores, which add heat and
+/// degrade throughput when mixed with P-cores in parallel pools), falling back
+/// to physical or logical CPU count elsewhere.
+pub fn performance_cores() -> usize {
+    static CORES: LazyLock<usize> = LazyLock::new(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(count) = macos_sysctl_u32(c"hw.perflevel0.physicalcpu")
+                .or_else(|| macos_sysctl_u32(c"hw.physicalcpu"))
+                .filter(|&n| n > 0)
+            {
+                return count as usize;
+            }
+        }
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    });
+    *CORES
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `sysctlbyname` writes at most `size` bytes into `value`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn performance_cores_is_positive_and_bounded() {
+        let perf = performance_cores();
+        let total = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        assert!(perf >= 1 && perf <= total);
+    }
+}

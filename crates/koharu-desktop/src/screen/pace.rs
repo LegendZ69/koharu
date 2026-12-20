@@ -15,7 +15,7 @@ use std::{
 
 use tauri_runtime_cef::OffscreenView;
 
-use super::paint::{Mask, Painted};
+use super::paint::Painted;
 
 /// The frame periods of quiet after which a frame is shown at once.
 const PAUSE: u64 = 3;
@@ -38,7 +38,6 @@ pub struct Pacer {
 
 struct Paced {
     texture: wgpu::Texture,
-    mask: Mask,
     frame: u64,
     due: Instant,
 }
@@ -70,13 +69,12 @@ impl Pacer {
         }
     }
 
-    /// Takes the `frame`th frame, `texture` with its `mask`, captured at
-    /// `timestamp` microseconds by CEF rendering `frame_rate` frames a
-    /// second, at least one, and wakes `view`'s window when it's due.
+    /// Takes the `frame`th frame `texture`, captured at `timestamp` microseconds
+    /// by CEF rendering `frame_rate` frames a second, at least one, and wakes
+    /// `view`'s window when it's due.
     pub fn arrive(
         &mut self,
         texture: wgpu::Texture,
-        mask: Mask,
         frame: u64,
         timestamp: u64,
         frame_rate: i32,
@@ -109,7 +107,6 @@ impl Pacer {
         };
         self.pending.push_back(Paced {
             texture,
-            mask,
             frame,
             due,
         });
@@ -128,7 +125,6 @@ impl Pacer {
         }
         let Some(paced) = shown else { return };
         painted.view_frame = Some(paced.texture);
-        painted.mask = Some(paced.mask);
         painted.frame = paced.frame;
     }
 

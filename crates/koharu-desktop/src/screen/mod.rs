@@ -782,7 +782,10 @@ impl Main {
         self.browser.as_ref().and_then(|browser| browser.host())
     }
 
-    /// Takes a frame CEF shared: the page's with its mask, or the popup's.
+    /// Takes a frame CEF shared: the page's, or the popup's. The transparency
+    /// mask is read back lazily in `ensure_mask` only when pointer hit-testing
+    /// actually queries over the canvas viewport, avoiding main-thread Metal
+    /// readback stalls during background repaints.
     fn take_shared(&mut self, type_: PaintElementType, info: &AcceleratedPaintInfo) -> Result<()> {
         // On a lost GPU, frames wait for the window to move to a new one.
         let Some(shared) = self.shared.as_mut().filter(|_| !self.gpu.lost()) else {
@@ -793,12 +796,10 @@ impl Main {
             self.painted.popup_frame = Some(frame);
             return Ok(());
         }
-        let mask = shared.importer.mask(&self.gpu, &frame)?;
         let number = self.lockstep.arrive();
         if let Some(view) = &self.view {
             shared.pacer.arrive(
                 frame,
-                mask,
                 number,
                 info.extra.timestamp,
                 self.frame_rate,
@@ -806,6 +807,27 @@ impl Main {
             );
         }
         Ok(())
+    }
+
+    /// Reads back the displayed shared frame's transparency mask if it is out
+    /// of date. Called lazily only when pointer routing actually inspects a
+    /// point inside the canvas viewport.
+    fn ensure_mask(&mut self) {
+        if self.painted.mask_frame == self.painted.frame || self.gpu.lost() {
+            return;
+        }
+        let (Some(shared), Some(frame)) = (&mut self.shared, &self.painted.view_frame) else {
+            return;
+        };
+        match shared.importer.mask(&self.gpu, frame) {
+            Ok(mask) => {
+                self.painted.mask = Some(mask);
+                self.painted.mask_frame = self.painted.frame;
+            }
+            Err(error) => {
+                tracing::warn!("failed to read shared frame transparency mask: {error:#}");
+            }
+        }
     }
 
     /// Follows the window to the monitor it's on now, rendering at that
@@ -887,6 +909,8 @@ impl Main {
             self.compositor = None;
             self.painted.view_frame = None;
             self.painted.popup_frame = None;
+            self.painted.mask = None;
+            self.painted.mask_frame = 0;
             self.lockstep.lose();
             if let Some(shared) = &mut self.shared {
                 *shared = Shared::new(&self.gpu);

@@ -1,8 +1,8 @@
 //! Devices on which tensor computations are run.
 
 use koharu_torch_sys::{
-    ATEN_CUDNN_BENCHMARK, ATEN_CUDNN_ENABLED, ATEN_HAS_CUDNN, AtenMemoryStats, AtenSetting,
-    aten_accelerator, aten_empty_cache, aten_has, aten_memory_stats, aten_set_device,
+    ATEN_CUDNN_BENCHMARK, ATEN_CUDNN_ENABLED, ATEN_HAS_CUDNN, ATEN_NUM_THREADS, AtenMemoryStats,
+    AtenSetting, aten_accelerator, aten_empty_cache, aten_has, aten_memory_stats, aten_set_device,
     aten_set_setting, aten_setting, aten_synchronize,
 };
 
@@ -99,6 +99,11 @@ impl Cuda {
     pub fn cudnn_set_benchmark(b: bool) {
         set_setting(ATEN_CUDNN_BENCHMARK, i64::from(b))
     }
+}
+
+/// Sets the number of intra-op CPU threads libtorch uses.
+pub fn set_num_threads(threads: usize) {
+    set_setting(ATEN_NUM_THREADS, threads.max(1) as i64);
 }
 
 /// Returns the unused memory libtorch's caching allocator holds to its

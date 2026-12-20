@@ -231,8 +231,8 @@ impl Importer {
             },
             texture.size(),
         );
-        gpu.queue.submit([encoder.finish()]);
-        read_mask(gpu, buffer, size, padded)
+        let submission = gpu.queue.submit([encoder.finish()]);
+        read_mask(gpu, buffer, size, padded, submission)
     }
 
     /// Makes the mask's texture and readback buffer for a mask of `size`,
@@ -275,12 +275,13 @@ fn read_mask(
     buffer: &wgpu::Buffer,
     (width, height): (u32, u32),
     padded: u32,
+    submission: wgpu::SubmissionIndex,
 ) -> Result<Mask> {
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
     gpu.device
         .poll(wgpu::PollType::Wait {
-            submission_index: None,
+            submission_index: Some(submission),
             timeout: None,
         })
         .context("the GPU didn't map the mask")?;

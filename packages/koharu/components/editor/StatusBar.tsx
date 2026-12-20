@@ -1,10 +1,10 @@
 'use client'
 
-import { Check, ChevronDown, LoaderCircle } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { Check, ChevronDown } from 'lucide-react'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { formatDuration } from '@/components/editor/ActivityCenter'
+import { formatDuration, useRunningClock } from '@/components/editor/ActivityCenter'
 import { send, usePage, useProject } from '@/lib/queries'
 import { effectiveJobTotal, estimateJobEtaMs, useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
@@ -34,14 +34,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
     (state) => Object.values(state.jobs).find((job) => job.state === 'running') ?? null,
   )
   const activeJobId = activeJob?.id ?? null
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (activeJobId === null) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [activeJobId])
+  const now = useRunningClock(activeJobId !== null)
 
   const pages = project?.pages
   const { totalTexts, translatedTexts } = useMemo(() => {
@@ -104,7 +97,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
       <div className='flex-1' />
       {activeJob && (
         <span className='inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-primary tabular-nums'>
-          <LoaderCircle className='size-2.5 shrink-0 animate-spin' aria-hidden='true' />
+          <span className='size-1.5 shrink-0 rounded-full bg-primary' aria-hidden='true' />
           <span>
             {activeJob.completed}/{effectiveJobTotal(activeJob)}
           </span>

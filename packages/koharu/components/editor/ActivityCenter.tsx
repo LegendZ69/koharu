@@ -57,6 +57,35 @@ const TURN = 6000
 
 type TelemetryTab = 'stages' | 'batches' | 'pages'
 
+/** Shared 1-second clock so StatusBar and ActivityCenter update in the same
+ * React commit and CEF frame while a run is active, with zero idle timers. */
+const clockListeners = new Set<(now: number) => void>()
+let clockTimer: ReturnType<typeof setInterval> | null = null
+
+export function useRunningClock(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const listener = (tick: number) => setNow(tick)
+    clockListeners.add(listener)
+    if (clockTimer === null) {
+      clockTimer = setInterval(() => {
+        const tick = Date.now()
+        for (const notify of clockListeners) notify(tick)
+      }, 1000)
+    }
+    return () => {
+      clockListeners.delete(listener)
+      if (clockListeners.size === 0 && clockTimer !== null) {
+        clearInterval(clockTimer)
+        clockTimer = null
+      }
+    }
+  }, [active])
+  return now
+}
+
 export function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '0ms'
   if (ms < 1000) return `${Math.round(ms)}ms`
@@ -171,10 +200,7 @@ export function ActivityCenter() {
           {t('activity.title')}
         </span>
         {!open && running && (
-          <LoaderCircle
-            className='size-3 animate-spin text-primary motion-reduce:animate-none'
-            aria-hidden='true'
-          />
+          <span className='size-1.5 shrink-0 rounded-full bg-primary' aria-hidden='true' />
         )}
         {!open && failing && <CircleAlert className='size-3 text-destructive' aria-hidden='true' />}
         <ChevronDown
@@ -377,14 +403,7 @@ function JobItem({
   const dismiss = useKoharuStore((state) => state.dismissJob)
   const selectPages = useKoharuStore((state) => state.selectPages)
   const selectLayers = useKoharuStore((state) => state.selectLayers)
-  const [now, setNow] = useState(() => Date.now())
-
-  useEffect(() => {
-    if (job.state !== 'running') return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [job.state])
+  const now = useRunningClock(job.state === 'running')
 
   // Numbered by position in the rail, so the row says where in the run this is.
   const pages = usePages(
@@ -733,7 +752,7 @@ function JobTelemetryPanel({
                   <div className='flex items-center justify-between gap-2'>
                     <span className='flex items-center gap-1.5 font-medium text-foreground'>
                       {stat.active > 0 && job.state === 'running' && (
-                        <span className='size-1.5 animate-pulse rounded-full bg-primary' />
+                        <span className='size-1.5 rounded-full bg-primary' />
                       )}
                       {t(`phase.${stage}`, { defaultValue: stage })}
                       {stat.halted && (
@@ -976,7 +995,7 @@ const PagesList = memo(function PagesList({
                         )}
                       >
                         {step.state === 'running' && (
-                          <LoaderCircle className='size-2 animate-spin' />
+                          <span className='size-1.5 shrink-0 rounded-full bg-primary' />
                         )}
                         {t(`phase.${stage}`, { defaultValue: stage })}
                         {step.state === 'skipped'

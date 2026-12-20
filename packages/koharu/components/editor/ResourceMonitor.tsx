@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { send } from '@/lib/queries'
-import { useKoharuStore } from '@/lib/store'
+import { receiveResources, useKoharuStore } from '@/lib/store'
 import { commands } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
@@ -41,7 +41,18 @@ export function ResourceMonitor() {
     }
     document.addEventListener('pointerdown', onOutsidePointerDown, true)
     window.addEventListener('blur', close)
+    // Refresh live telemetry promptly while the popover is open without
+    // forcing rapid background polling while closed.
+    const poll = () => {
+      void commands
+        .getSystemResources()
+        .then(receiveResources)
+        .catch(() => undefined)
+    }
+    poll()
+    const timer = setInterval(poll, 2000)
     return () => {
+      clearInterval(timer)
       document.removeEventListener('pointerdown', onOutsidePointerDown, true)
       window.removeEventListener('blur', close)
     }

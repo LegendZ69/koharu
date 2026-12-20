@@ -227,7 +227,10 @@ pub(super) fn batch_size(size: Size) -> usize {
 /// (`hw.perflevel0.physicalcpu`).
 fn context_params(size: Size, context: Option<u32>, n_ubatch: Option<usize>) -> LlamaContextParams {
     let n_batch = batch_size(size);
-    let threads = num_cpus::get_physical().min(8) as i32;
+    #[cfg(target_os = "macos")]
+    let threads = koharu_runtime::performance_cores().clamp(1, 8) as i32;
+    #[cfg(not(target_os = "macos"))]
+    let threads = num_cpus::get_physical().clamp(1, 8) as i32;
     LlamaContextParams::default()
         .with_n_ctx(context.and_then(NonZeroU32::new))
         .with_n_seq_max(size.sequences)

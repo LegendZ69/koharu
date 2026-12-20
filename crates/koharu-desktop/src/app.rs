@@ -85,6 +85,9 @@ pub struct App {
     clipboard: Mutex<Option<arboard::Clipboard>>,
     /// Signals that the projects folder or open-project metadata changed.
     projects_dirty: Arc<Notify>,
+    /// Wakes the background resource sampler on demand (e.g. when a run starts
+    /// or the Resource Monitor popover opens).
+    resources_wake: Arc<Notify>,
     /// Live OS watcher on `library.root()`, kept alive until shutdown.
     projects_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
@@ -152,6 +155,7 @@ impl App {
             mcp: OnceLock::new(),
             clipboard: Mutex::new(None),
             projects_dirty: Arc::new(Notify::new()),
+            resources_wake: Arc::new(Notify::new()),
             projects_watcher: Mutex::new(None),
         }
     }
@@ -230,9 +234,18 @@ impl App {
     }
 
     /// Current system resource snapshot (CPU, RAM, GPU/VRAM, loaded models).
+    /// Wakes the background sampler when the cached reading is stale so opening
+    /// the Resource Monitor gets fresh metrics promptly without polling rapidly
+    /// while idle.
     pub fn system_resources(&self) -> SystemResources {
         let mut snapshot = self.resources.snapshot();
         snapshot.loaded_models = self.loaded_models();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if now_ms.saturating_sub(snapshot.updated_at_ms) >= 1_500 {
+            self.resources_wake.notify_one();
+        }
         snapshot
     }
 
@@ -278,7 +291,9 @@ impl App {
                     Ok(event) => {
                         match &event {
                             PipelineEvent::Queued { .. } => {
-                                active_runs.fetch_add(1, Ordering::Relaxed);
+                                if active_runs.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    app.resources_wake.notify_one();
+                                }
                             }
                             PipelineEvent::Ended { .. } => {
                                 let _ = active_runs.try_update(
@@ -300,8 +315,11 @@ impl App {
             }
         });
         let app = Arc::clone(self);
+        let resources_wake = Arc::clone(&self.resources_wake);
         tauri::async_runtime::spawn(async move {
             let collector = Arc::new(Mutex::new(Collector::new()));
+            let mut last_emitted: Option<SystemResources> = None;
+            let mut forced_refresh = true;
             loop {
                 let busy = active_runs_poll.load(Ordering::Relaxed) > 0;
                 let models = app.loaded_models();
@@ -310,14 +328,25 @@ impl App {
                     tokio::task::spawn_blocking(move || col.lock().collect(models)).await
                 {
                     app.resources.update(snapshot.clone());
-                    app.emit(events::RESOURCES, snapshot);
+                    let should_emit = forced_refresh
+                        || busy
+                        || last_emitted
+                            .as_ref()
+                            .is_none_or(|prev| !prev.visually_equal(&snapshot));
+                    if should_emit {
+                        last_emitted = Some(snapshot.clone());
+                        app.emit(events::RESOURCES, snapshot);
+                    }
                 }
                 let interval = if busy {
-                    std::time::Duration::from_millis(2000)
+                    std::time::Duration::from_millis(3000)
                 } else {
-                    std::time::Duration::from_millis(5000)
+                    std::time::Duration::from_millis(15000)
                 };
-                tokio::time::sleep(interval).await;
+                forced_refresh = tokio::select! {
+                    () = tokio::time::sleep(interval) => false,
+                    () = resources_wake.notified() => true,
+                };
             }
         });
         let app = Arc::clone(self);
@@ -337,8 +366,13 @@ impl App {
             }
         });
         let app = Arc::clone(self);
+        let watch_app = Arc::clone(self);
         let dirty = Arc::clone(&self.projects_dirty);
-        match self.library.watch(move || dirty.notify_one()) {
+        match self.library.watch(move || {
+            if watch_app.has_start_view_window() {
+                dirty.notify_one();
+            }
+        }) {
             Ok(watcher) => {
                 *self.projects_watcher.lock() = Some(watcher);
             }

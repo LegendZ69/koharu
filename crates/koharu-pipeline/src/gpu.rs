@@ -109,24 +109,23 @@ impl Gpu {
                     mirror,
                 };
                 let mut queue = FairQueue::default();
-                const CACHE_FLUSH_INTERVAL: u32 = 16;
                 const IDLE_RESET: Duration = Duration::from_secs(5);
-                let mut calls_since_flush: u32 = 0;
                 loop {
                     if models.shutdown.is_cancelled() {
                         break;
                     }
                     // Drain any calls already waiting in the channel before
-                    // declaring the GPU idle so fairness state and allocator
-                    // cache survive back-to-back calls across windows.
+                    // waiting so fairness state survives back-to-back calls
+                    // across windows. Like upstream koharu-rs/koharu, libtorch's
+                    // caching allocator is NOT flushed mid-run on momentary
+                    // queue gaps (flushing MPS/CUDA mid-run stalls the stream
+                    // and forces kernel heap reallocation on the very next call);
+                    // it is flushed only on load, unload, when all runs end
+                    // (`Scheduler::rest`), and on shutdown.
                     for (turn, work) in receiver.try_iter() {
                         queue.push(turn, work);
                     }
                     if queue.is_empty() {
-                        if calls_since_flush > 0 {
-                            models.empty_cache();
-                            calls_since_flush = 0;
-                        }
                         let idle_since = Instant::now();
                         match receiver.recv() {
                             Ok((turn, work)) => {
@@ -151,18 +150,10 @@ impl Gpu {
                             }
                             _ => None,
                         };
-                        let is_stage = matches!(call.turn, Turn::Stage { .. });
                         let started = Instant::now();
                         (call.work)(&mut models);
                         if let Some(project) = batch_project {
                             queue.record_batch(project, started.elapsed().as_micros() as u64);
-                        }
-                        if is_stage {
-                            calls_since_flush += 1;
-                            if calls_since_flush >= CACHE_FLUSH_INTERVAL {
-                                models.empty_cache();
-                                calls_since_flush = 0;
-                            }
                         }
                     }
                 }
@@ -173,7 +164,7 @@ impl Gpu {
                     models.loaded.clear();
                     models.empty_cache();
                     models.sync_mirror();
-                } else if calls_since_flush > 0 {
+                } else {
                     models.empty_cache();
                 }
             })
@@ -496,11 +487,25 @@ where
             source,
         })?;
     let cuda = Cuda::device_count() > 0;
+    configure_torch_threads();
     koharu_torch::empty_cache().map_err(|source| failure(key, device, cuda, source.into()))?;
     let model = load(device)
         .await
         .map_err(|source| failure(key, device, cuda, source))?;
     Ok((model, device))
+}
+
+/// Bounds libtorch's intra-op CPU thread pool to performance cores once
+/// libtorch is loaded, preventing fallback CPU kernels from oversubscribing
+/// efficiency cores alongside Rayon and the UI.
+fn configure_torch_threads() {
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(|| {
+        if std::env::var_os("OMP_NUM_THREADS").is_none() {
+            let threads = koharu_runtime::performance_cores().clamp(1, 8);
+            koharu_torch::set_num_threads(threads);
+        }
+    });
 }
 
 /// The load failure, with the memory free on `device` and libtorch's.
