@@ -18,6 +18,7 @@ import {
   Library,
   LocateFixed,
   Minus,
+  PackageCheck,
   Pencil,
   Plus,
   Settings,
@@ -29,6 +30,7 @@ import { useTranslation } from 'react-i18next'
 import { Choice } from '@/components/controls/Choice'
 import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ListSearch } from '@/components/controls/PickerSearch'
+import { ExtensionChecker } from '@/components/start/ExtensionChecker'
 import { Gallery } from '@/components/start/Gallery'
 import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
@@ -138,6 +140,7 @@ export function StartView() {
   const list = useProjects()
   const projects = list.data ?? emptyProjects
   const [query, setQuery] = useState('')
+  const [extensionsOpen, setExtensionsOpen] = useState(false)
   const [statusFilter, setStatusFilter] = useState<ProjectFilter>('all')
   const [sort, setSort] = useState<ProjectSort>('recent')
   const filter = useComboboxFilter()
@@ -196,7 +199,7 @@ export function StartView() {
   })
   const { dragging, count: dropCount } = useFileDrop((paths) => {
     if (!dropping.isPending) dropping.mutate(paths)
-  }, !galleryOpen)
+  }, !galleryOpen && !extensionsOpen)
   const creation = useMutation({
     mutationFn: (projectName: string) => commands.create(projectName),
     onMutate: () => setReading(false),
@@ -335,8 +338,12 @@ export function StartView() {
             </div>
             <div className='flex shrink-0 items-center gap-2'>
               <ToggleGroup
-                value={[galleryOpen ? 'gallery' : 'projects']}
-                onValueChange={([next]) => next && setGalleryOpen(next === 'gallery')}
+                value={[extensionsOpen ? 'extensions' : galleryOpen ? 'gallery' : 'projects']}
+                onValueChange={([next]) => {
+                  if (!next) return
+                  setExtensionsOpen(next === 'extensions')
+                  setGalleryOpen(next === 'gallery')
+                }}
                 aria-label={t('start.views')}
                 className='rounded-lg border border-input bg-background p-0.5'
               >
@@ -351,6 +358,12 @@ export function StartView() {
                   className='h-7 gap-1.5 px-2.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
                 >
                   <Library className='size-3' /> {t('gallery.title')}
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value='extensions'
+                  className='h-7 gap-1.5 px-2.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                >
+                  <PackageCheck className='size-3' /> {t('start.extensions')}
                 </ToggleGroupItem>
               </ToggleGroup>
               <Tooltip>
@@ -375,9 +388,9 @@ export function StartView() {
 
           {/* A 0 px basis, not flex-1's 0 %, which a column of no set height reads as the
               panel's content, so the panel takes the window's height and its list scrolls. */}
-          {galleryOpen && <Gallery />}
+          {extensionsOpen ? <ExtensionChecker /> : galleryOpen && <Gallery />}
           <div
-            hidden={galleryOpen}
+            hidden={galleryOpen || extensionsOpen}
             className='liquid-glass-card mt-7 grid min-h-[390px] grow basis-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)] md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]'
           >
             <aside className='flex flex-col border-b border-border/80 bg-[var(--surface-titlebar)]/55 p-6 md:border-r md:border-b-0'>

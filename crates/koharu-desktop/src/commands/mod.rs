@@ -5,6 +5,7 @@ mod canvas;
 #[cfg(debug_assertions)]
 mod debug;
 mod export;
+mod extension_checker;
 mod fonts;
 mod gallery;
 mod hardware;
@@ -150,6 +151,12 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         updates::load_more_commits,
         updates::sync_local_repo,
         updates::rebuild_local_app,
+        extension_checker::get_extension_checker_history,
+        extension_checker::check_extensions,
+        extension_checker::get_extension_upstream_commits,
+        extension_checker::get_fmhy_commit_manga_diff,
+        extension_checker::run_anymex_extension_action,
+        extension_checker::update_koharu_builtin_extensions,
         resources::get_system_resources,
         #[cfg(debug_assertions)]
         debug::debug_pointer,
@@ -252,6 +259,12 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         updates::load_more_commits,
         updates::sync_local_repo,
         updates::rebuild_local_app,
+        extension_checker::get_extension_checker_history,
+        extension_checker::check_extensions,
+        extension_checker::get_extension_upstream_commits,
+        extension_checker::get_fmhy_commit_manga_diff,
+        extension_checker::run_anymex_extension_action,
+        extension_checker::update_koharu_builtin_extensions,
         resources::get_system_resources,
     ](types)
 }

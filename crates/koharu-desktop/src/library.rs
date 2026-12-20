@@ -48,6 +48,10 @@ impl Library {
         })
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).to_path_buf()
+    }
+
     /// Lists managed projects with modification time, translation progress,
     /// and export status. Closed files are inspected without loading tiles or
     /// blobs and cached by `(mtime, size)`; open projects read in-memory stats

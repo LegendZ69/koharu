@@ -1,7 +1,7 @@
 'use client'
 
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { CircleCheck, LoaderCircle, LogIn, LogOut } from 'lucide-react'
+import { CircleCheck, LoaderCircle, LogIn, LogOut, PackageCheck } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -9,6 +9,7 @@ import {
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
+import { openExtensionChecker } from '@/components/start/ExtensionChecker'
 import { queryClient, refresh } from '@/lib/queries'
 import { commands, type Site } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -24,6 +25,22 @@ export function GalleryPreferences() {
       title={t('settings.gallery.title')}
       description={t('settings.gallery.description')}
     >
+      <PreferenceSection title={t('settings.gallery.checkerSection')}>
+        <PreferenceRow
+          title={t('settings.gallery.checkerTitle')}
+          description={t('settings.gallery.checkerDescription')}
+        >
+          <Button
+            size='sm'
+            variant='outline'
+            className='h-8 shrink-0 gap-1.5 text-[11px]'
+            onClick={() => openExtensionChecker()}
+          >
+            <PackageCheck className='size-3.5' />
+            {t('settings.gallery.openChecker')}
+          </Button>
+        </PreferenceRow>
+      </PreferenceSection>
       <PreferenceSection title={t('settings.gallery.accounts')}>
         {sites.map((site) => (
           <SiteRow key={site.id} site={site} />

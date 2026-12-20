@@ -5,6 +5,7 @@ mod app;
 mod commands;
 mod decoders;
 mod events;
+mod extension_checker;
 mod gallery;
 mod library;
 mod profile;

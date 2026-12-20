@@ -106,6 +106,7 @@ fn main() {
         &["rev-parse", "--show-toplevel"],
     );
     let cef_version = read_workspace_cef_version(&manifest_dir).unwrap_or_default();
+    let extensions_rev = read_workspace_extensions_rev(&manifest_dir).unwrap_or_default();
 
     println!("cargo:rustc-env=KOHARU_GIT_COMMIT={commit}");
     println!("cargo:rustc-env=KOHARU_GIT_SHORT_COMMIT={short_commit}");
@@ -116,6 +117,7 @@ fn main() {
     println!("cargo:rustc-env=KOHARU_GIT_DIRTY={dirty}");
     println!("cargo:rustc-env=KOHARU_WORKSPACE_DIR={workspace_dir}");
     println!("cargo:rustc-env=KOHARU_CEF_VERSION={cef_version}");
+    println!("cargo:rustc-env=KOHARU_EXTENSIONS_REV={extensions_rev}");
 }
 
 fn read_workspace_cef_version(manifest_dir: &Path) -> Option<String> {
@@ -140,6 +142,26 @@ fn read_workspace_cef_version(manifest_dir: &Path) -> Option<String> {
         let start = rest.find('"')? + 1;
         let end = rest[start..].find('"')? + start;
         let raw = rest[start..end].trim().trim_start_matches(['=', '^', '~']);
+        if !raw.is_empty() {
+            return Some(raw.to_owned());
+        }
+    }
+    None
+}
+
+fn read_workspace_extensions_rev(manifest_dir: &Path) -> Option<String> {
+    let workspace_toml = manifest_dir.parent()?.parent()?.join("Cargo.toml");
+    let content = std::fs::read_to_string(&workspace_toml).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("koharu-extensions") {
+            continue;
+        }
+        let rev_idx = trimmed.find("rev")?;
+        let rest = &trimmed[rev_idx + "rev".len()..];
+        let start = rest.find('"')? + 1;
+        let end = rest[start..].find('"')? + start;
+        let raw = rest[start..end].trim();
         if !raw.is_empty() {
             return Some(raw.to_owned());
         }

@@ -26,6 +26,7 @@ import {
 import { useMacOS, WindowControls } from '@/components/app/WindowChrome'
 import { Choice } from '@/components/controls/Choice'
 import { zoomStep } from '@/components/editor/CanvasWorkspace'
+import { openExtensionChecker } from '@/components/start/ExtensionChecker'
 import { allLayers, removableLayers } from '@/lib/document'
 import {
   retryPipelineRun,
@@ -653,6 +654,9 @@ export function TitleBar() {
               </MenubarItem>
               <MenubarItem onClick={() => openVersionHistory()}>
                 {t('menu.versionHistory')}
+              </MenubarItem>
+              <MenubarItem onClick={() => openExtensionChecker()}>
+                {t('menu.extensionChecker')}
               </MenubarItem>
               <MenubarItem onClick={() => setAboutOpen(true)}>{t('menu.about')}</MenubarItem>
             </MenubarContent>

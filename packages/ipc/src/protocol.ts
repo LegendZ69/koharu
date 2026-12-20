@@ -205,6 +205,30 @@ export type BuildInfo = {
   localAheadOfBuild: boolean
 }
 
+export type BuiltinExtensionsStatus = {
+  pinnedRev: string
+  latestRev: string | null
+  latestDate: string | null
+  latestMessage: string | null
+  behindCount: number
+  canUpdateLocalWorkspace: boolean
+  builtinSites: BuiltinSiteInfo[]
+  recentCommits: ExtensionUpstreamCommit[]
+}
+
+export type BuiltinSiteInfo = {
+  id: string
+  name: string
+  matchedCuratedNames: string[]
+}
+
+export type BuiltinUpdateResult = {
+  updated: boolean
+  previousRev: string
+  newRev: string
+  message: string
+}
+
 /**
  *  Where the page shows, for the interface over the canvas: a page point `p`
  *  sits at `p * zoom + (x, y)` in device-independent pixels from the
@@ -302,6 +326,16 @@ export type CharStyle = {
   tracking?: number | null
 }
 
+export type CheckerHistorySnapshot = {
+  id: string
+  timestamp: string
+  trigger: string
+  summary: string
+  changes: HistoryChangeItem[]
+  sites?: SnapshotSiteRecord[]
+  extensions?: SnapshotExtensionRecord[]
+}
+
 /**  The app's theme colours the canvas draws with. */
 export type Colors = {
   /**  Around the page. */
@@ -378,6 +412,44 @@ export type Content =
 export type Created =
   | { kind: 'page'; id: PageId; label: string | null }
   | { kind: 'layer'; id: LayerId; label: string | null }
+
+export type CuratedMirrorLink = {
+  label: string
+  url: string
+  retired: boolean
+  isCommunity: boolean
+}
+
+export type CuratedSiteCheckResult = {
+  entry: CuratedSiteEntry
+  matches: MatchedExtensionRecord[]
+  isNewlyAddedToList: boolean
+  addedMirrors: string[]
+  removedMirrors: string[]
+  primaryUrlChangedFrom: string | null
+  supportedByKoharuGallery: boolean
+}
+
+export type CuratedSiteEntry = {
+  id: string
+  sourceId: CuratedSourceId
+  slug: string
+  name: string
+  primaryUrl: string
+  iconUrl: string | null
+  rank: number | null
+  isNew: boolean
+  isStarred: boolean
+  note: string | null
+  positives: string[]
+  negatives: string[]
+  mirrors: CuratedMirrorLink[]
+}
+
+export type CuratedSourceId =
+  | 'everythingMoeMangaRaws'
+  | 'everythingMoeManhwaRaws'
+  | 'fmhyMangaStars'
 
 /**
  *  Built-in prompt templates shown read-only in Settings so users can inspect
@@ -528,6 +600,49 @@ export type ExportFormat =
   | ({ psd: Labels } & { cbz?: never; images?: never })
   | ({ cbz: ImageFormat } & { images?: never; psd?: never })
   | 'pdf'
+
+export type ExtensionActionResult = {
+  ok: boolean
+  message: string
+  delegatedToAnymex: boolean
+}
+
+export type ExtensionCheckerReport = {
+  checkedAt: string
+  anymexDetected: boolean
+  anymexExtensionsDir: string | null
+  sourceErrors: SourceErrorItem[]
+  curatedResults: CuratedSiteCheckResult[]
+  updates: MatchedExtensionRecord[]
+  missingInstallable: CuratedSiteCheckResult[]
+  removed: RemovedExtensionRecord[]
+  mirrorResults: CuratedSiteCheckResult[]
+  unlisted: UnlistedExtensionRecord[]
+  builtinStatus: BuiltinExtensionsStatus
+  totalCuratedSites: number
+  totalMirrors: number
+  installedCuratedCount: number
+  missingExtensionCount: number
+  newSinceLastSnapshotCount: number
+}
+
+export type ExtensionCheckerState = {
+  report: ExtensionCheckerReport | null
+  history: CheckerHistorySnapshot[]
+}
+
+export type ExtensionUpstreamCommit = {
+  repoSlug: string
+  label: string
+  sha: string
+  shortSha: string
+  message: string
+  author: string
+  date: string
+  htmlUrl: string
+  isFmhy: boolean
+  isKoharuExtensions: boolean
+}
 
 /**
  *  The font a kernel's style sets for one script; each value it leaves out
@@ -699,6 +814,14 @@ export type History = {
    *  the steps after it can be redone.
    */
   current: number
+}
+
+export type HistoryChangeItem = {
+  kind: string
+  title: string
+  detail: string
+  url: string | null
+  sourceId: string | null
 }
 
 /**  An imported file, kept byte for byte. */
@@ -940,6 +1063,28 @@ export type Mask = {
 }
 
 export type MaskMode = 'add' | 'subtract' | 'intersect'
+
+export type MatchedExtensionRecord = {
+  stableKey: string
+  pkgName: string | null
+  sourceId: string | null
+  name: string
+  lang: string
+  baseUrl: string | null
+  iconUrl: string | null
+  repoUrl: string | null
+  installedVersion: string | null
+  latestVersion: string | null
+  isInstalled: boolean
+  hasUpdate: boolean
+  isRemovedFromRepo: boolean
+  isBuiltinKoharu: boolean
+  matchedVia: string
+  matchedUrl: string | null
+  domainDrifted: boolean
+  curatedSiteName: string | null
+  curatedSourceId: CuratedSourceId | null
+}
 
 /**  A device's memory, in bytes. */
 export type Memory = {
@@ -1500,6 +1645,22 @@ export type ReleaseEntry = {
   installMethod: InstallMethod | null
 }
 
+export type RemovedExtensionRecord = {
+  reason: RemovedReason
+  title: string
+  siteId: string | null
+  sourceId: CuratedSourceId | null
+  primaryUrl: string | null
+  lastSeenAt: string | null
+  mirrors: CuratedMirrorLink[]
+  extension: MatchedExtensionRecord | null
+}
+
+export type RemovedReason =
+  | 'droppedFromCuratedList'
+  | 'removedFromRepo'
+  | 'droppedAndRemovedFromRepo'
+
 export type RendererConfig = {
   /**
    *  The styles a new project starts with, and a file from before projects
@@ -1644,6 +1805,33 @@ export type Site = {
 export type Size = {
   width: number
   height: number
+}
+
+export type SnapshotExtensionRecord = {
+  key: string
+  pkgName: string | null
+  name: string
+  lang: string
+  version: string
+  latestVersion: string | null
+  baseUrl: string | null
+  repoUrl: string | null
+  inCuratedList: boolean
+}
+
+export type SnapshotSiteRecord = {
+  id: string
+  sourceId: CuratedSourceId
+  name: string
+  primaryUrl: string
+  activeMirrors: string[]
+  retiredMirrors: string[]
+  matchedExtKeys: string[]
+}
+
+export type SourceErrorItem = {
+  sourceId: CuratedSourceId
+  message: string
 }
 
 /**  A string with its character marks and its ruby. */
@@ -1912,6 +2100,10 @@ export type Typed = {
    *  the text or moves the caret closes it.
    */
   annotating: boolean
+}
+
+export type UnlistedExtensionRecord = {
+  extension: MatchedExtensionRecord
 }
 
 export type UpdateDownloadEvent =
@@ -2274,6 +2466,36 @@ export const commands = {
   rebuildLocalApp: (repo: RepoKind | null, onEvent: Channel<LocalRebuildEvent>) =>
     runner('rebuild_local_app', (options) =>
       invoke<boolean>('rebuild_local_app', { repo, onEvent }, options),
+    ),
+  /** Returns previously saved local extension checker snapshots without hitting the network. */
+  getExtensionCheckerHistory: () =>
+    runner('get_extension_checker_history', (options) =>
+      invoke<CheckerHistorySnapshot[]>('get_extension_checker_history', {}, options),
+    ),
+  /** Fetches EverythingMoe Manga/Manhwa Raws, FMHY #Manga stars, configured Mihon repos, local installed AnymeX extensions, and koharu-rs/extensions commits, recording a snapshot diff. */
+  checkExtensions: () =>
+    runner('check_extensions', (options) =>
+      invoke<ExtensionCheckerState>('check_extensions', {}, options),
+    ),
+  /** Fetches upstream GitHub commits for koharu-rs/extensions, fmhy/edit (docs/reading.md), and Mihon manga extension repositories. */
+  getExtensionUpstreamCommits: () =>
+    runner('get_extension_upstream_commits', (options) =>
+      invoke<ExtensionUpstreamCommit[]>('get_extension_upstream_commits', {}, options),
+    ),
+  /** Fetches the `# Manga` diff lines for an `fmhy/edit` commit touching `docs/reading.md`. */
+  getFmhyCommitMangaDiff: (sha: string) =>
+    runner('get_fmhy_commit_manga_diff', (options) =>
+      invoke<string>('get_fmhy_commit_manga_diff', { sha }, options),
+    ),
+  /** Runs an install, update, uninstall, update-all, or open action via Better AnymeX (or removes a local JAR on uninstall when Better AnymeX is unavailable). */
+  runAnymexExtensionAction: (action: string, pkgName: string | null) =>
+    runner('run_anymex_extension_action', (options) =>
+      invoke<ExtensionActionResult>('run_anymex_extension_action', { action, pkgName }, options),
+    ),
+  /** Updates the pinned `koharu-extensions` revision in the local Cargo.toml workspace to the latest `koharu-rs/extensions` commit so a local rebuild applies it. */
+  updateKoharuBuiltinExtensions: () =>
+    runner('update_koharu_builtin_extensions', (options) =>
+      invoke<BuiltinUpdateResult>('update_koharu_builtin_extensions', {}, options),
     ),
   /** Returns the latest sampled system resources snapshot (CPU, RAM, GPU/VRAM, loaded models). */
   getSystemResources: () =>
