@@ -258,13 +258,15 @@ pub async fn export(
     let app = Arc::clone(&app);
     tokio::task::spawn_blocking(move || {
         let session = app.session(&label)?;
-        write(
+        let written = write(
             &session,
             &app.renderer,
             pages.as_deref(),
             format,
             &destination,
-        )
+        )?;
+        app.notify_projects_changed();
+        anyhow::Ok(written)
     })
     .await??;
     Ok(())

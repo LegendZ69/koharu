@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { StartView } from '@/components/start/StartView'
-import { queryClient, useProject } from '@/lib/queries'
+import { projectsKey, queryClient, refresh, useProject } from '@/lib/queries'
 import { commands, type ProjectSummary } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
@@ -234,5 +234,29 @@ describe('StartView', () => {
     await user.click(screen.getByRole('button', { name: 'Import' }))
     await user.click(await screen.findByRole('menuitem', { name: 'Folder…' }))
     await waitFor(() => expect(createFromImport).toHaveBeenCalledWith('folder', null))
+  })
+
+  it('keeps inputs interactive while background project list refreshes run', async () => {
+    const pendingRefresh = Promise.withResolvers<ProjectSummary[]>()
+    vi.spyOn(commands, 'listProjects')
+      .mockResolvedValueOnce([makeSummary({ name: 'Existing Project' })])
+      .mockReturnValueOnce(pendingRefresh.promise)
+
+    renderStartView()
+    expect(await screen.findByText('Existing Project')).toBeInTheDocument()
+
+    const nameInput = screen.getByRole('textbox', { name: 'Project name' })
+    await waitFor(() => expect(nameInput).toBeEnabled())
+
+    const refreshPromise = refresh(projectsKey)
+    expect(nameInput).toBeEnabled()
+    expect(screen.getByText('Existing Project').closest('button')).toBeEnabled()
+
+    pendingRefresh.resolve([
+      makeSummary({ name: 'Sent From AnymeX' }),
+      makeSummary({ name: 'Existing Project' }),
+    ])
+    await refreshPromise
+    expect(await screen.findByText('Sent From AnymeX')).toBeInTheDocument()
   })
 })

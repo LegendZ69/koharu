@@ -2509,6 +2509,8 @@ export const events = {
     getCurrentWindow().listen<Change>('change', (event) => handler(event.payload)),
   project: (handler: (payload: string | null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<string | null>('project', (event) => handler(event.payload)),
+  projects: (handler: (payload: null) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().listen<null>('projects', (event) => handler(event.payload)),
   page: (handler: (payload: PageId | null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<PageId | null>('page', (event) => handler(event.payload)),
   selection: (handler: (payload: LayerId[]) => void): Promise<UnlistenFn> =>

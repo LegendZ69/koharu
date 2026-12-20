@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use koharu_renderer::RendererConfig;
 use koharu_scene::{EXTENSION, Meta, PageId, ProjectFileStats, Session};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use parking_lot::Mutex;
 use sanitize_filename::OptionsForCheck;
 use serde::Serialize;
@@ -29,7 +30,15 @@ pub struct ProjectSummary {
     pub exported_at_ms: Option<f64>,
 }
 
-type CachedStats = (Option<SystemTime>, u64, ProjectFileStats);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    wal_modified: Option<SystemTime>,
+    wal_len: u64,
+}
+
+type CachedStats = (FileStamp, ProjectFileStats);
 
 /// The projects folder.
 pub struct Library {
@@ -77,9 +86,11 @@ impl Library {
                 continue;
             };
             seen.insert(path.clone());
-            let metadata = entry.metadata().ok();
-            let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-            let file_len = metadata.as_ref().map_or(0, |meta| meta.len());
+            let stamp = file_stamp(&path, entry.metadata().ok());
+            let modified = match (stamp.modified, stamp.wal_modified) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             let stats = if let Some(live) = open_stats(&name) {
                 live
             } else {
@@ -87,16 +98,14 @@ impl Library {
                     .stats_cache
                     .lock()
                     .get(&path)
-                    .filter(|(m, len, _)| *m == modified && *len == file_len)
-                    .map(|(_, _, stats)| *stats);
+                    .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                    .map(|(_, stats)| *stats);
                 if let Some(stats) = cached {
                     stats
                 } else {
                     match Session::inspect(&path) {
                         Ok(stats) => {
-                            self.stats_cache
-                                .lock()
-                                .insert(path, (modified, file_len, stats));
+                            self.stats_cache.lock().insert(path, (stamp, stats));
                             stats
                         }
                         Err(error) => {
@@ -207,6 +216,29 @@ impl Library {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Watches the projects folder for created, modified, renamed, or deleted
+    /// `.khr` files (and their SQLite sidecars), invoking `on_change` on each
+    /// relevant filesystem event.
+    pub fn watch(&self, on_change: impl Fn() + Send + 'static) -> Result<RecommendedWatcher> {
+        fs_err::create_dir_all(&self.root)?;
+        let watched_root = fs_err::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut watcher = notify::recommended_watcher(
+            move |result: notify::Result<notify::Event>| match result {
+                Ok(event) => {
+                    if should_refresh_projects_event(&watched_root, &event) {
+                        on_change();
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!("projects folder watcher error: {error}");
+                    on_change();
+                }
+            },
+        )?;
+        watcher.watch(&self.root, RecursiveMode::NonRecursive)?;
+        Ok(watcher)
     }
 
     pub fn file_path(&self, name: &str) -> Result<PathBuf> {
@@ -379,6 +411,44 @@ impl Library {
     }
 }
 
+fn file_stamp(path: &Path, metadata: Option<std::fs::Metadata>) -> FileStamp {
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+    let wal_meta = std::fs::metadata(&wal_path).ok();
+    FileStamp {
+        modified: metadata.as_ref().and_then(|meta| meta.modified().ok()),
+        len: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+        wal_modified: wal_meta.as_ref().and_then(|meta| meta.modified().ok()),
+        wal_len: wal_meta.as_ref().map_or(0, std::fs::Metadata::len),
+    }
+}
+
+fn is_project_watch_path(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(&format!(".{EXTENSION}"))
+        || lower.ends_with(&format!(".{EXTENSION}-wal"))
+        || lower.ends_with(&format!(".{EXTENSION}-shm"))
+        || lower.ends_with(&format!(".{EXTENSION}-journal"))
+}
+
+fn should_refresh_projects_event(watched_root: &Path, event: &notify::Event) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .any(|path| path == watched_root || is_project_watch_path(path))
+}
+
 fn sanitized_project_name(raw_stem: &str) -> String {
     let trimmed = raw_stem.trim();
     let check = OptionsForCheck {
@@ -489,6 +559,43 @@ mod tests {
 
         library.delete("renamed")?;
         assert_eq!(library.last_page(&renamed_path), None);
+        Ok(())
+    }
+
+    #[test]
+    fn watch_notifies_on_external_project_file_and_ignores_reads_and_unrelated_files() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let library = Library::new(dir.path().join("projects"))?;
+        let root = fs_err::canonicalize(library.root())?;
+
+        // Unit filter checks: ignore Access events and unrelated files, accept .khr and sidecars.
+        let mut access = notify::Event::new(EventKind::Access(notify::event::AccessKind::Read));
+        access.paths.push(root.join("External.khr"));
+        assert!(!should_refresh_projects_event(&root, &access));
+
+        let mut ds_store = notify::Event::new(EventKind::Create(notify::event::CreateKind::File));
+        ds_store.paths.push(root.join(".DS_Store"));
+        assert!(!should_refresh_projects_event(&root, &ds_store));
+
+        let mut created = notify::Event::new(EventKind::Create(notify::event::CreateKind::File));
+        created.paths.push(root.join("External.khr"));
+        assert!(should_refresh_projects_event(&root, &created));
+
+        let mut wal = notify::Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )));
+        wal.paths.push(root.join("External.khr-wal"));
+        assert!(should_refresh_projects_event(&root, &wal));
+
+        // Live OS watcher check: creating a .khr file in the projects folder triggers the callback.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _watcher = library.watch(move || {
+            let _ = tx.send(());
+        })?;
+        drop(library.create("FromAnymeX")?);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("watcher should notify when a new .khr file is created");
         Ok(())
     }
 }

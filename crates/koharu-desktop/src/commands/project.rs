@@ -162,6 +162,7 @@ pub fn delete_project(app: State<'_, Arc<App>>, name: String) -> Result<()> {
         app.close(&owner);
     }
     app.library.delete(&name)?;
+    app.notify_projects_changed();
     let removed = delete_mangayomi_local_source_files(&name);
     if removed > 0 {
         tracing::info!(project = %name, removed, "deleted matching Mangayomi local source entries");
@@ -194,7 +195,9 @@ pub async fn rename_project(
             !app.is_project_open(&name),
             "close {name:?} before renaming it"
         );
-        app.library.rename(&name, &new_name)
+        app.library.rename(&name, &new_name)?;
+        app.notify_projects_changed();
+        anyhow::Ok(())
     })
     .await??)
 }
@@ -213,7 +216,9 @@ pub async fn duplicate_project(
             !app.is_project_open(&name),
             "close {name:?} before duplicating it"
         );
-        app.library.duplicate(&name, new_name.as_deref())
+        let created = app.library.duplicate(&name, new_name.as_deref())?;
+        app.notify_projects_changed();
+        anyhow::Ok(created)
     })
     .await??)
 }
@@ -261,6 +266,7 @@ pub fn open_in_mangayomi(
 ) -> Result<()> {
     let path = app.library.file_path(&name)?;
     app.library.touch(&name);
+    app.notify_projects_changed();
     let endpoint = match action {
         MangayomiAction::Locate => "mangayomi://koharu/locate",
         MangayomiAction::Read => "mangayomi://koharu/read",
@@ -320,6 +326,7 @@ pub fn open_in_anymex(
 ) -> Result<()> {
     let path = app.library.file_path(&name)?;
     app.library.touch(&name);
+    app.notify_projects_changed();
     let endpoint = match action {
         MangayomiAction::Locate => "anymex://koharu/locate",
         MangayomiAction::Read => "anymex://koharu/read",

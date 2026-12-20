@@ -43,6 +43,7 @@ krilla = { workspace = true }
 kurbo = { workspace = true }
 libloading = { workspace = true }
 moxcms = { workspace = true }
+notify = { workspace = true }
 parking_lot = { workspace = true }
 rars = { workspace = true }
 rayon = { workspace = true }

@@ -3,9 +3,16 @@ import { createElement, StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Providers from '@/app/providers'
-import { projectKey, queryClient, usePageStory, useProject } from '@/lib/queries'
+import { projectKey, queryClient, usePageStory, useProject, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, events, type Change, type Page, type Preferences } from '@koharu/ipc/protocol'
+import {
+  commands,
+  events,
+  type Change,
+  type Page,
+  type Preferences,
+  type ProjectSummary,
+} from '@koharu/ipc/protocol'
 
 vi.mock('@tauri-apps/api/core', () => ({
   Channel: class {},
@@ -214,6 +221,37 @@ describe('Tauri runtime', () => {
 
     expect(useKoharuStore.getState().selectedPages).toEqual(['p3'])
     expect(useKoharuStore.getState().selectedLayers).toEqual([])
+    view.unmount()
+  })
+
+  it('refreshes the mounted projects list when the desktop announces a projects change', async () => {
+    const summary = (name: string): ProjectSummary => ({
+      name,
+      modifiedMs: Date.now(),
+      pages: 0,
+      processedPages: 0,
+      completedPages: 0,
+      totalTexts: 0,
+      translatedTexts: 0,
+      exported: false,
+      exportedAtMs: null,
+    })
+    let items: ProjectSummary[] = [summary('Existing')]
+    const listProjects = vi.spyOn(commands, 'listProjects').mockImplementation(async () => items)
+    function ProjectsProbe() {
+      const projects = useProjects().data ?? []
+      return createElement('span', null, projects.map((project) => project.name).join(', '))
+    }
+    useKoharuStore.setState({ initialized: true })
+    const view = render(createElement(Providers, null, createElement(ProjectsProbe)))
+    expect(await screen.findByText('Existing')).toBeInTheDocument()
+    await waitFor(() => expect(commands.getPipelineEvents).toHaveBeenCalledTimes(1))
+
+    items = [summary('Sent From AnymeX'), summary('Existing')]
+    act(() => tell('projects', null))
+
+    expect(await screen.findByText('Sent From AnymeX, Existing')).toBeInTheDocument()
+    expect(listProjects).toHaveBeenCalledTimes(2)
     view.unmount()
   })
 })

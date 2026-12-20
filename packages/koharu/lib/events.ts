@@ -10,6 +10,7 @@ import {
   pageKey,
   pagesKey,
   projectKey,
+  projectsKey,
   queryClient,
   readerImageKey,
   refresh,
@@ -44,6 +45,7 @@ export function hear(active: () => boolean): Promise<void> {
   return Promise.all([
     listen(events.change, receiveChange),
     listen(events.project, receiveProject),
+    listen(events.projects, receiveProjects),
     listen(events.page, receivePage),
     listen(events.selection, receiveCanvasSelection),
     listen(events.camera, (camera) => useKoharuStore.setState({ camera })),
@@ -117,6 +119,11 @@ function scheduleProjectRefresh(): void {
     pendingProjectRefresh = null
     void refresh(projectKey).catch(() => undefined)
   }, PROJECT_REFRESH_DEBOUNCE_MS)
+}
+
+/** The managed projects folder changed on disk or in another window. */
+function receiveProjects(): void {
+  void refresh(projectsKey).catch(() => undefined)
 }
 
 /** Another project opened, or the open one closed: its selection and its conversation start empty,

@@ -54,6 +54,9 @@ impl<T: Serialize + Clone> Event<T> {
 pub const CHANGE: Event<Change> = Event::new("change");
 /// The open project's name, or none once it closes.
 pub const PROJECT: Event<Option<String>> = Event::new("project");
+/// The projects folder changed on disk or in another window, so the start
+/// screen's project list should refresh.
+pub const PROJECTS: Event<()> = Event::new("projects");
 /// The page the canvas shows.
 pub const PAGE: Event<Option<PageId>> = Event::new("page");
 /// The selection a canvas gesture made.
@@ -95,6 +98,7 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
     vec![
         CHANGE.binding(types),
         PROJECT.binding(types),
+        PROJECTS.binding(types),
         PAGE.binding(types),
         SELECTION.binding(types),
         SELECTION_BOUNDS.binding(types),

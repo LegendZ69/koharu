@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _};
 use tauri_runtime_cef::CefRuntime;
 use tokio::sync::{
+    Notify,
     broadcast::{
         Receiver,
         error::{RecvError, TryRecvError},
@@ -82,6 +83,10 @@ pub struct App {
     /// copied it, and that text goes with the handle unless a clipboard
     /// manager takes it.
     clipboard: Mutex<Option<arboard::Clipboard>>,
+    /// Signals that the projects folder or open-project metadata changed.
+    projects_dirty: Arc<Notify>,
+    /// Live OS watcher on `library.root()`, kept alive until shutdown.
+    projects_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
 /// The page facing the shown one in a two-page spread, and its side.
@@ -146,6 +151,8 @@ impl App {
             graphics: OnceLock::new(),
             mcp: OnceLock::new(),
             clipboard: Mutex::new(None),
+            projects_dirty: Arc::new(Notify::new()),
+            projects_watcher: Mutex::new(None),
         }
     }
 
@@ -207,6 +214,7 @@ impl App {
     /// Releases native resources and stops/joins ML worker threads before
     /// process exit tears down C++ static allocators (libtorch MPS / llama.cpp).
     pub fn shutdown(&self) {
+        self.projects_watcher.lock().take();
         self.let_go_of_clipboard();
         let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
         for ws in workspaces {
@@ -329,6 +337,39 @@ impl App {
             }
         });
         let app = Arc::clone(self);
+        let dirty = Arc::clone(&self.projects_dirty);
+        match self.library.watch(move || dirty.notify_one()) {
+            Ok(watcher) => {
+                *self.projects_watcher.lock() = Some(watcher);
+            }
+            Err(error) => {
+                tracing::warn!("couldn't watch projects folder: {error:#}");
+            }
+        }
+        let dirty = Arc::clone(&self.projects_dirty);
+        tauri::async_runtime::spawn(async move {
+            const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+            const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+            loop {
+                dirty.notified().await;
+                let deadline = tokio::time::Instant::now() + MAX_WAIT;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = DEBOUNCE.min(deadline - now);
+                    match tokio::time::timeout(wait, dirty.notified()).await {
+                        Ok(()) => continue,
+                        Err(_) => break,
+                    }
+                }
+                if app.has_start_view_window() {
+                    app.emit(events::PROJECTS, ());
+                }
+            }
+        });
+        let app = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             match McpServer::start(7878, agent::toolset()).await {
                 Ok(server) => {
@@ -351,10 +392,30 @@ impl App {
         server.open(project.as_ref().map(|project| self.tools(project)));
     }
 
+    /// Signals that the managed projects list should refresh in open start views.
+    pub fn notify_projects_changed(&self) {
+        self.projects_dirty.notify_one();
+    }
+
+    /// Whether any open window is currently showing the start screen (no open project).
+    pub fn has_start_view_window(&self) -> bool {
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces.into_iter().any(|ws| ws.project.lock().is_none())
+    }
+
     /// Called when window `label` gains focus.
     pub fn window_focused(&self, label: &str) {
         *self.focused.lock() = label.to_owned();
         self.sync_mcp();
+        let on_start_view = self
+            .workspaces
+            .lock()
+            .get(label)
+            .cloned()
+            .is_some_and(|ws| ws.project.lock().is_none());
+        if on_start_view {
+            self.emit_to(label, events::PROJECTS, ());
+        }
     }
 
     /// Called when window `label` is destroyed.
@@ -460,6 +521,7 @@ impl App {
             && let Some(owner) = self.find_project_window(name)
         {
             self.library.touch(name);
+            self.notify_projects_changed();
             self.focus_window(&owner);
             return Ok(owner);
         }
@@ -556,6 +618,7 @@ impl App {
         if let Some(path) = projects.last() {
             if let Some(owner) = self.find_project_path_window(path) {
                 Library::touch_path(path);
+                self.notify_projects_changed();
                 self.focus_window(&owner);
                 target = owner;
             } else {
@@ -583,6 +646,7 @@ impl App {
     pub fn open_managed(self: &Arc<Self>, label: &str, name: String) -> Result<()> {
         if let Some(owner) = self.find_project_window(&name) {
             self.library.touch(&name);
+            self.notify_projects_changed();
             self.focus_window(&owner);
             return Ok(());
         }
@@ -626,6 +690,7 @@ impl App {
             });
         }
         self.sync_mcp();
+        self.notify_projects_changed();
         self.emit_to(label, events::PROJECT, Some(name));
         self.emit_to(label, events::PAGE, page);
         self.refresh(label)
@@ -651,6 +716,7 @@ impl App {
             let project_id = project.id;
             self.pipeline.stop_project(project_id);
             self.pipeline.close(project_id);
+            self.notify_projects_changed();
             self.emit_to(label, events::PROJECT, None);
             self.emit_to(label, events::PAGE, None);
         }

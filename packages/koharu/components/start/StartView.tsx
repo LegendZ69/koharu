@@ -278,7 +278,7 @@ export function StartView() {
     renaming.mutate({ from: projectToRename, to: next })
   }
   const busy =
-    list.isFetching ||
+    list.isPending ||
     creation.isPending ||
     importing.isPending ||
     opening.isPending ||
@@ -525,7 +525,7 @@ export function StartView() {
               {/* Outside the scroll area, whose content takes only its children's
                   height, so these fill the space under the header; a bottom padding
                   as tall as the header centres them on the whole panel. */}
-              {list.isFetching && projects.length === 0 ? (
+              {list.isPending ? (
                 <p
                   className='grid flex-1 place-items-center pb-14 text-[11px] text-muted-foreground'
                   aria-busy
