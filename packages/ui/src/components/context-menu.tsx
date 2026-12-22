@@ -4,10 +4,24 @@ import { ContextMenu as ContextMenuPrimitive } from '@base-ui/react/context-menu
 import { ChevronRightIcon, CheckIcon } from 'lucide-react'
 import * as React from 'react'
 
+import {
+  usePopupContentRef,
+  usePopupDismissRoot,
+  usePopupTriggerRef,
+} from '@koharu/ui/lib/popup-dismiss'
 import { cn } from '@koharu/ui/lib/utils'
 
-function ContextMenu({ ...props }: ContextMenuPrimitive.Root.Props) {
-  return <ContextMenuPrimitive.Root data-slot='context-menu' {...props} />
+function ContextMenu({
+  actionsRef: externalActionsRef,
+  ...props
+}: ContextMenuPrimitive.Root.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+    exemptTrigger: false,
+  })
+  return wrap(
+    <ContextMenuPrimitive.Root data-slot='context-menu' actionsRef={actionsRef} {...props} />,
+  )
 }
 
 function ContextMenuPortal({ ...props }: ContextMenuPrimitive.Portal.Props) {
@@ -25,6 +39,7 @@ function ContextMenuTrigger({ className, ...props }: ContextMenuPrimitive.Trigge
 }
 
 function ContextMenuContent({
+  ref,
   className,
   align = 'start',
   alignOffset = 4,
@@ -33,6 +48,7 @@ function ContextMenuContent({
   ...props
 }: ContextMenuPrimitive.Popup.Props &
   Pick<ContextMenuPrimitive.Positioner.Props, 'align' | 'alignOffset' | 'side' | 'sideOffset'>) {
+  const mergedRef = usePopupContentRef(ref)
   return (
     <ContextMenuPrimitive.Portal>
       <ContextMenuPrimitive.Positioner
@@ -43,6 +59,7 @@ function ContextMenuContent({
         sideOffset={sideOffset}
       >
         <ContextMenuPrimitive.Popup
+          ref={mergedRef}
           data-slot='context-menu-content'
           className={cn(
             'z-50 max-h-(--available-height) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-xl border border-border/50 bg-popover p-1 text-popover-foreground shadow-sm duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
@@ -102,11 +119,24 @@ function ContextMenuItem({
   )
 }
 
-function ContextMenuSub({ ...props }: ContextMenuPrimitive.SubmenuRoot.Props) {
-  return <ContextMenuPrimitive.SubmenuRoot data-slot='context-menu-sub' {...props} />
+function ContextMenuSub({
+  actionsRef: externalActionsRef,
+  ...props
+}: ContextMenuPrimitive.SubmenuRoot.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+  })
+  return wrap(
+    <ContextMenuPrimitive.SubmenuRoot
+      data-slot='context-menu-sub'
+      actionsRef={actionsRef}
+      {...props}
+    />,
+  )
 }
 
 function ContextMenuSubTrigger({
+  ref,
   className,
   inset,
   children,
@@ -114,8 +144,10 @@ function ContextMenuSubTrigger({
 }: ContextMenuPrimitive.SubmenuTrigger.Props & {
   inset?: boolean
 }) {
+  const mergedRef = usePopupTriggerRef(ref)
   return (
     <ContextMenuPrimitive.SubmenuTrigger
+      ref={mergedRef}
       data-slot='context-menu-sub-trigger'
       data-inset={inset}
       className={cn(

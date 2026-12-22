@@ -5,14 +5,24 @@ import { XIcon } from 'lucide-react'
 import * as React from 'react'
 
 import { Button } from '@koharu/ui/components/button'
+import {
+  usePopupContentRef,
+  usePopupDismissRoot,
+  usePopupTriggerRef,
+} from '@koharu/ui/lib/popup-dismiss'
 import { cn } from '@koharu/ui/lib/utils'
 
-function Dialog({ ...props }: DialogPrimitive.Root.Props) {
-  return <DialogPrimitive.Root data-slot='dialog' {...props} />
+function Dialog({ actionsRef: externalActionsRef, ...props }: DialogPrimitive.Root.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+    dismissOnWindowBlur: false,
+  })
+  return wrap(<DialogPrimitive.Root data-slot='dialog' actionsRef={actionsRef} {...props} />)
 }
 
-function DialogTrigger({ ...props }: DialogPrimitive.Trigger.Props) {
-  return <DialogPrimitive.Trigger data-slot='dialog-trigger' {...props} />
+function DialogTrigger({ ref, ...props }: DialogPrimitive.Trigger.Props) {
+  const mergedRef = usePopupTriggerRef(ref)
+  return <DialogPrimitive.Trigger ref={mergedRef} data-slot='dialog-trigger' {...props} />
 }
 
 function DialogPortal({ ...props }: DialogPrimitive.Portal.Props) {
@@ -37,6 +47,7 @@ function DialogOverlay({ className, ...props }: DialogPrimitive.Backdrop.Props) 
 }
 
 function DialogContent({
+  ref,
   className,
   children,
   showCloseButton = true,
@@ -44,10 +55,12 @@ function DialogContent({
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean
 }) {
+  const mergedRef = usePopupContentRef(ref)
   return (
     <DialogPortal>
       <DialogOverlay />
       <DialogPrimitive.Popup
+        ref={mergedRef}
         data-slot='dialog-content'
         className={cn(
           'fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',

@@ -1,7 +1,7 @@
 'use client'
 
 import { Box, Cpu, Gauge, HardDrive, MemoryStick, Trash2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { send } from '@/lib/queries'
@@ -22,25 +22,9 @@ export function ResourceMonitor() {
   const resources = useKoharuStore((state) => state.resources)
   const [open, setOpen] = useState(false)
   const [tooltipOpen, setTooltipOpen] = useState(false)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  const contentRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     if (!open) return
-    const close = () => setOpen(false)
-    const onOutsidePointerDown = (event: PointerEvent) => {
-      const target = event.target
-      if (!(target instanceof Node)) {
-        setOpen(false)
-        return
-      }
-      if (triggerRef.current?.contains(target) || contentRef.current?.contains(target)) {
-        return
-      }
-      setOpen(false)
-    }
-    document.addEventListener('pointerdown', onOutsidePointerDown, true)
-    window.addEventListener('blur', close)
     // Refresh live telemetry promptly while the popover is open without
     // forcing rapid background polling while closed.
     const poll = () => {
@@ -53,8 +37,6 @@ export function ResourceMonitor() {
     const timer = setInterval(poll, 2000)
     return () => {
       clearInterval(timer)
-      document.removeEventListener('pointerdown', onOutsidePointerDown, true)
-      window.removeEventListener('blur', close)
     }
   }, [open])
 
@@ -94,7 +76,6 @@ export function ResourceMonitor() {
               <TooltipTrigger
                 render={
                   <button
-                    ref={triggerRef}
                     type='button'
                     aria-label={t('resources.summary', { ram, cpu })}
                     className='flex items-center gap-1 text-[10px] text-muted-foreground tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring/25'
@@ -117,7 +98,6 @@ export function ResourceMonitor() {
           </TooltipContent>
         </Tooltip>
         <PopoverContent
-          ref={contentRef}
           align='start'
           side='top'
           sideOffset={6}

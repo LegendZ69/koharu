@@ -5,21 +5,32 @@ import { ChevronRightIcon, CheckIcon } from 'lucide-react'
 import * as React from 'react'
 
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
+import {
+  usePopupContentRef,
+  usePopupDismissRoot,
+  usePopupTriggerRef,
+} from '@koharu/ui/lib/popup-dismiss'
 import { cn } from '@koharu/ui/lib/utils'
 
-function DropdownMenu({ ...props }: MenuPrimitive.Root.Props) {
-  return <MenuPrimitive.Root data-slot='dropdown-menu' {...props} />
+function DropdownMenu({ actionsRef: externalActionsRef, ...props }: MenuPrimitive.Root.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+    allowMenubarSwitch: true,
+  })
+  return wrap(<MenuPrimitive.Root data-slot='dropdown-menu' actionsRef={actionsRef} {...props} />)
 }
 
 function DropdownMenuPortal({ ...props }: MenuPrimitive.Portal.Props) {
   return <MenuPrimitive.Portal data-slot='dropdown-menu-portal' {...props} />
 }
 
-function DropdownMenuTrigger({ ...props }: MenuPrimitive.Trigger.Props) {
-  return <MenuPrimitive.Trigger data-slot='dropdown-menu-trigger' {...props} />
+function DropdownMenuTrigger({ ref, ...props }: MenuPrimitive.Trigger.Props) {
+  const mergedRef = usePopupTriggerRef(ref)
+  return <MenuPrimitive.Trigger ref={mergedRef} data-slot='dropdown-menu-trigger' {...props} />
 }
 
 function DropdownMenuContent({
+  ref,
   anchor,
   align = 'start',
   alignOffset = 0,
@@ -33,6 +44,7 @@ function DropdownMenuContent({
     MenuPrimitive.Positioner.Props,
     'anchor' | 'align' | 'alignOffset' | 'side' | 'sideOffset'
   >) {
+  const mergedRef = usePopupContentRef(ref)
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner
@@ -44,6 +56,7 @@ function DropdownMenuContent({
         sideOffset={sideOffset}
       >
         <MenuPrimitive.Popup
+          ref={mergedRef}
           data-slot='dropdown-menu-content'
           className={cn(
             'z-50 w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-hidden rounded-xl border border-border/50 bg-popover p-1 text-popover-foreground shadow-sm duration-100 outline-none data-[side=bottom]:slide-in-from-top-2 data-[side=inline-end]:slide-in-from-left-2 data-[side=inline-start]:slide-in-from-right-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95',
@@ -110,11 +123,21 @@ function DropdownMenuItem({
   )
 }
 
-function DropdownMenuSub({ ...props }: MenuPrimitive.SubmenuRoot.Props) {
-  return <MenuPrimitive.SubmenuRoot data-slot='dropdown-menu-sub' {...props} />
+function DropdownMenuSub({
+  actionsRef: externalActionsRef,
+  ...props
+}: MenuPrimitive.SubmenuRoot.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+    allowMenubarSwitch: true,
+  })
+  return wrap(
+    <MenuPrimitive.SubmenuRoot data-slot='dropdown-menu-sub' actionsRef={actionsRef} {...props} />,
+  )
 }
 
 function DropdownMenuSubTrigger({
+  ref,
   className,
   inset,
   children,
@@ -122,8 +145,10 @@ function DropdownMenuSubTrigger({
 }: MenuPrimitive.SubmenuTrigger.Props & {
   inset?: boolean
 }) {
+  const mergedRef = usePopupTriggerRef(ref)
   return (
     <MenuPrimitive.SubmenuTrigger
+      ref={mergedRef}
       data-slot='dropdown-menu-sub-trigger'
       data-inset={inset}
       className={cn(

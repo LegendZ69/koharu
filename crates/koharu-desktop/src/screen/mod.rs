@@ -1076,6 +1076,7 @@ fn blur(label: &str) {
                     target.dispatchEvent(new PointerEvent('pointerup', init));\
                     target.dispatchEvent(new MouseEvent('mouseup', init));\
                     target.dispatchEvent(new MouseEvent('click', init));\
+                    window.dispatchEvent(new CustomEvent('koharu:dismiss-popups'));\
                 })()",
             )),
             None,

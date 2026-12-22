@@ -4,9 +4,20 @@ import { Select as SelectPrimitive } from '@base-ui/react/select'
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from 'lucide-react'
 import * as React from 'react'
 
+import {
+  usePopupContentRef,
+  usePopupDismissRoot,
+  usePopupTriggerRef,
+} from '@koharu/ui/lib/popup-dismiss'
 import { cn } from '@koharu/ui/lib/utils'
 
-const Select = SelectPrimitive.Root
+function Select<Value, Multiple extends boolean | undefined = false>({
+  actionsRef: externalActionsRef,
+  ...props
+}: SelectPrimitive.Root.Props<Value, Multiple>) {
+  const { actionsRef, wrap } = usePopupDismissRoot({ actionsRef: externalActionsRef })
+  return wrap(<SelectPrimitive.Root actionsRef={actionsRef} {...props} />)
+}
 
 function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
   return (
@@ -29,6 +40,7 @@ function SelectValue({ className, ...props }: SelectPrimitive.Value.Props) {
 }
 
 function SelectTrigger({
+  ref,
   className,
   size = 'default',
   children,
@@ -36,8 +48,10 @@ function SelectTrigger({
 }: SelectPrimitive.Trigger.Props & {
   size?: 'sm' | 'default'
 }) {
+  const mergedRef = usePopupTriggerRef(ref)
   return (
     <SelectPrimitive.Trigger
+      ref={mergedRef}
       data-slot='select-trigger'
       data-size={size}
       className={cn(
@@ -55,6 +69,7 @@ function SelectTrigger({
 }
 
 function SelectContent({
+  ref,
   className,
   children,
   side = 'bottom',
@@ -68,6 +83,7 @@ function SelectContent({
     SelectPrimitive.Positioner.Props,
     'align' | 'alignOffset' | 'side' | 'sideOffset' | 'alignItemWithTrigger'
   >) {
+  const mergedRef = usePopupContentRef(ref)
   return (
     <SelectPrimitive.Portal>
       <SelectPrimitive.Positioner
@@ -79,6 +95,7 @@ function SelectContent({
         className='isolate z-50'
       >
         <SelectPrimitive.Popup
+          ref={mergedRef}
           data-slot='select-content'
           data-align-trigger={alignItemWithTrigger}
           className={cn(

@@ -4,14 +4,31 @@ import { AlertDialog as AlertDialogPrimitive } from '@base-ui/react/alert-dialog
 import * as React from 'react'
 
 import { Button } from '@koharu/ui/components/button'
+import {
+  usePopupContentRef,
+  usePopupDismissRoot,
+  usePopupTriggerRef,
+} from '@koharu/ui/lib/popup-dismiss'
 import { cn } from '@koharu/ui/lib/utils'
 
-function AlertDialog({ ...props }: AlertDialogPrimitive.Root.Props) {
-  return <AlertDialogPrimitive.Root data-slot='alert-dialog' {...props} />
+function AlertDialog({
+  actionsRef: externalActionsRef,
+  ...props
+}: AlertDialogPrimitive.Root.Props) {
+  const { actionsRef, wrap } = usePopupDismissRoot({
+    actionsRef: externalActionsRef,
+    dismissOnWindowBlur: false,
+  })
+  return wrap(
+    <AlertDialogPrimitive.Root data-slot='alert-dialog' actionsRef={actionsRef} {...props} />,
+  )
 }
 
-function AlertDialogTrigger({ ...props }: AlertDialogPrimitive.Trigger.Props) {
-  return <AlertDialogPrimitive.Trigger data-slot='alert-dialog-trigger' {...props} />
+function AlertDialogTrigger({ ref, ...props }: AlertDialogPrimitive.Trigger.Props) {
+  const mergedRef = usePopupTriggerRef(ref)
+  return (
+    <AlertDialogPrimitive.Trigger ref={mergedRef} data-slot='alert-dialog-trigger' {...props} />
+  )
 }
 
 function AlertDialogPortal({ ...props }: AlertDialogPrimitive.Portal.Props) {
@@ -32,16 +49,19 @@ function AlertDialogOverlay({ className, ...props }: AlertDialogPrimitive.Backdr
 }
 
 function AlertDialogContent({
+  ref,
   className,
   size = 'default',
   ...props
 }: AlertDialogPrimitive.Popup.Props & {
   size?: 'default' | 'sm'
 }) {
+  const mergedRef = usePopupContentRef(ref)
   return (
     <AlertDialogPortal>
       <AlertDialogOverlay />
       <AlertDialogPrimitive.Popup
+        ref={mergedRef}
         data-slot='alert-dialog-content'
         data-size={size}
         className={cn(
