@@ -225,4 +225,77 @@ describe('ExtensionChecker', () => {
       expect(screen.getAllByText(/Initial baseline captured/i).length).toBeGreaterThan(0)
     })
   })
+
+  it('shows Missing / Latest count matching missingInstallable sites when none are installable', async () => {
+    const state = makeState()
+    state.report!.updates = []
+    state.report!.missingExtensionCount = 0
+    state.report!.missingInstallable = [
+      {
+        entry: {
+          id: 'everythingmoe_manga_raws:mangaraw4u',
+          sourceId: 'everythingMoeMangaRaws',
+          slug: 'mangaraw4u',
+          name: 'MangaRaw4u',
+          primaryUrl: 'https://mangaraw4u.com/',
+          iconUrl: null,
+          rank: 64,
+          isNew: false,
+          isStarred: false,
+          note: null,
+          positives: [],
+          negatives: [],
+          mirrors: [],
+        },
+        matches: [],
+        isNewlyAddedToList: false,
+        addedMirrors: [],
+        removedMirrors: [],
+        primaryUrlChangedFrom: null,
+        supportedByKoharuGallery: false,
+      },
+      {
+        entry: {
+          id: 'fmhy_manga_stars:nyaa',
+          sourceId: 'fmhyMangaStars',
+          slug: 'nyaa',
+          name: 'Nyaa Manga / LNs',
+          primaryUrl: 'https://nyaa.si/?f=0&c=3_0&q=',
+          iconUrl: null,
+          rank: 8,
+          isNew: false,
+          isStarred: true,
+          note: 'Torrents',
+          positives: [],
+          negatives: [],
+          mirrors: [],
+        },
+        matches: [],
+        isNewlyAddedToList: false,
+        addedMirrors: [],
+        removedMirrors: [],
+        primaryUrlChangedFrom: null,
+        supportedByKoharuGallery: false,
+      },
+    ]
+
+    vi.spyOn(commands, 'getExtensionCheckerHistory').mockResolvedValue([])
+    vi.spyOn(commands, 'checkExtensions').mockResolvedValue(state)
+    vi.spyOn(commands, 'getExtensionUpstreamCommits').mockResolvedValue([])
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <ExtensionChecker />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    const missingTab = await screen.findByRole('button', { name: /Missing \/ Latest/i })
+    expect(missingTab).toHaveTextContent('Missing / Latest2')
+
+    fireEvent.click(missingTab)
+    expect(await screen.findByText(/#64 MangaRaw4u/i)).toBeInTheDocument()
+    expect(screen.getByText(/#8 Nyaa Manga \/ LNs/i)).toBeInTheDocument()
+  })
 })

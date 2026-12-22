@@ -402,7 +402,7 @@ function ExtensionCheckerPanel({ embedded }: { embedded: boolean }) {
 
   const tabItems: Array<{ id: CheckerTab; label: string; count?: number }> = [
     { id: 'updates', label: 'Updates', count: report?.updates.length ?? 0 },
-    { id: 'missing', label: 'Missing / Latest', count: report?.missingExtensionCount ?? 0 },
+    { id: 'missing', label: 'Missing / Latest', count: report?.missingInstallable.length ?? 0 },
     { id: 'removed', label: 'Removed', count: report?.removed.length ?? 0 },
     { id: 'mirrors', label: 'Mirrors', count: report?.mirrorResults.length ?? 0 },
     { id: 'unlisted', label: 'Unlisted', count: report?.unlisted.length ?? 0 },
