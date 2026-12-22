@@ -159,15 +159,24 @@ impl Package for Torch {
     }
 }
 
-/// Sets libtorch's cuDNN switch once, before any model runs: on, but off for
-/// ROCm on Windows, since the switch also turns MIOpen on and off and MIOpen
-/// isn't reliable on Windows.
+/// Sets libtorch's cuDNN switches once, before any model runs: upstream
+/// defaults are enabled except ROCm on Windows, and benchmark off; overridden
+/// when configured in `[hardware]`.
 fn set_cudnn(backend: Backend) -> Result<()> {
-    let cudnn = !(cfg!(windows) && matches!(backend, Backend::Rocm { .. }));
+    let hw = crate::hardware_config();
+    let default_cudnn = !(cfg!(windows) && matches!(backend, Backend::Rocm { .. }));
+    let cudnn = hw.cudnn_enabled.unwrap_or(default_cudnn);
     let error = unsafe {
         koharu_torch_sys::aten_set_setting(koharu_torch_sys::ATEN_CUDNN_ENABLED, i64::from(cudnn))
     };
     anyhow::ensure!(error == 0, "libtorch has no cuDNN setting");
+    let bench_err = unsafe {
+        koharu_torch_sys::aten_set_setting(
+            koharu_torch_sys::ATEN_CUDNN_BENCHMARK,
+            i64::from(hw.cudnn_benchmark),
+        )
+    };
+    anyhow::ensure!(bench_err == 0, "libtorch has no cuDNN benchmark setting");
     Ok(())
 }
 

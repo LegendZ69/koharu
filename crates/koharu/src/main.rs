@@ -58,23 +58,26 @@ fn main() {
     )
     .expect("failed to set the global tracing subscriber");
 
-    // Bound Rayon and Tokio worker pools to performance cores so background
-    // pipeline stages leave headroom for the UI, CEF, and Metal/GPU driver
-    // instead of saturating every core and triggering thermal throttling.
-    let perf_cores = koharu_runtime::performance_cores();
-    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        #[cfg(target_os = "macos")]
-        let rayon_threads = perf_cores.saturating_sub(1).clamp(2, 8);
-        #[cfg(not(target_os = "macos"))]
-        let rayon_threads = (perf_cores / 2).clamp(2, 8);
+    // Apply user-configured `[hardware]` thread pool limits when set; when left
+    // unset (the default), Rayon and Tokio keep upstream koharu-rs/koharu defaults.
+    let hardware = koharu_runtime::hardware_config();
+    koharu_runtime::record_startup_hardware(&hardware);
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && let Some(rayon_threads) = hardware.rayon_threads
+    {
         let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon_threads)
+            .num_threads(rayon_threads.max(1) as usize)
             .build_global();
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(perf_cores.clamp(2, 6))
-        .max_blocking_threads(16)
-        .enable_all()
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    runtime_builder.enable_all();
+    if let Some(worker_threads) = hardware.tokio_worker_threads {
+        runtime_builder.worker_threads(worker_threads.max(1) as usize);
+    }
+    if let Some(max_blocking) = hardware.tokio_max_blocking_threads {
+        runtime_builder.max_blocking_threads(max_blocking.max(1) as usize);
+    }
+    let runtime = runtime_builder
         .build()
         .expect("failed to start the async runtime");
     let _runtime = runtime.enter();

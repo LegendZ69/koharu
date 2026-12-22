@@ -47,6 +47,7 @@ export const modelsKey = ['models'] as const
 export const vendorsKey = ['vendors'] as const
 export const defaultPromptsKey = ['default-prompts'] as const
 export const hardwareKey = ['hardware'] as const
+export const hardwareCapabilitiesKey = ['hardware-capabilities'] as const
 
 /** The open project as the editor lists it: its name, the page the canvas shows, its pages, and
  * its history, read through the scene's own queries. */
@@ -221,6 +222,15 @@ export function useHardware() {
     queryKey: hardwareKey,
     queryFn: () => commands.getHardware(),
     refetchOnMount: 'always',
+  })
+}
+
+/** Machine CPU core counts, upstream hardware defaults, and active process-startup settings. */
+export function useHardwareCapabilities() {
+  return useQuery({
+    queryKey: hardwareCapabilitiesKey,
+    queryFn: () => commands.getHardwareCapabilities(),
+    staleTime: Infinity,
   })
 }
 

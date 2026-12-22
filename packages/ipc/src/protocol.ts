@@ -450,6 +450,11 @@ export type CuratedSourceId =
   | 'everythingMoeMangaRaws'
   | 'everythingMoeManhwaRaws'
   | 'fmhyMangaStars'
+  | 'fmhyNonEnglishManga'
+  | 'fmhyNonEnglishJapaneseReading'
+  | 'clarasGuideRawMangaz'
+  | 'wotakuManga'
+  | 'justIndexManga'
 
 /**
  *  Built-in prompt templates shown read-only in Settings so users can inspect
@@ -795,6 +800,85 @@ export type Grid = {
 
 /**  A folder of layers, drawn first to last. */
 export type Group = Record<string, never>
+
+/**
+ *  Machine hardware specs and startup runtime state so Settings -> Hardware can
+ *  display upstream defaults, system core counts, and restart hints accurately.
+ */
+export type HardwareCapabilities = {
+  logical_cores: number
+  physical_cores: number
+  performance_cores: number
+  default_llm_threads: number
+  default_max_in_flight_pages: number
+  default_model_keep_alive_secs: number
+  active_device: string | null
+  startup_device: string | null
+  startup_rayon_threads: number | null
+  startup_tokio_worker_threads: number | null
+  startup_tokio_max_blocking_threads: number | null
+}
+
+/**
+ *  `[hardware]` section in `~/.koharu/config.toml`.
+ *
+ *  Every field defaults to upstream `https://github.com/koharu-rs/koharu`
+ *  behavior so an unmodified config runs with exact upstream defaults.
+ */
+export type HardwareConfig = {
+  /**
+   *  Preferred GPU device name (e.g. `MTL0`, `CUDA0`, `ROCm0`, `Vulkan0`).
+   *  `None` selects the highest-ranked usable GPU automatically (upstream default).
+   */
+  device?: string | null
+  /**
+   *  Rayon global CPU thread pool size (startup setting).
+   *  `None` keeps Rayon's default (all logical CPUs unless `RAYON_NUM_THREADS` is set).
+   */
+  rayon_threads?: number | null
+  /**
+   *  Tokio async worker thread count (startup setting).
+   *  `None` keeps Tokio's default (all logical CPUs).
+   */
+  tokio_worker_threads?: number | null
+  /**
+   *  Tokio max blocking thread pool size (startup setting).
+   *  `None` keeps Tokio's default (`512`).
+   */
+  tokio_max_blocking_threads?: number | null
+  /**
+   *  PyTorch (`libtorch`) intra-op CPU threads (applied live).
+   *  `None` keeps libtorch's default thread count.
+   */
+  torch_threads?: number | null
+  /**
+   *  Local LLM (`llama.cpp`) CPU threads for prompt & decode (applied on next model load).
+   *  `None` uses upstream's `num_cpus::get_physical().min(8)`.
+   */
+  llm_threads?: number | null
+  /**
+   *  Maximum pages in flight across local-GPU pipeline stages (applied live).
+   *  `None` uses upstream's `3` (`AHEAD = 3`).
+   */
+  max_in_flight_pages?: number | null
+  /**
+   *  Idle timeout in seconds before unused models unload (applied live).
+   *  `None` uses upstream's `300` seconds (5 minutes).
+   */
+  model_keep_alive_secs?: number | null
+  /**
+   *  Flush libtorch's GPU caching allocator after each stage call (applied live).
+   *  `false` (upstream default) flushes only on load, unload, run rest, and shutdown.
+   */
+  flush_gpu_cache_after_stage?: boolean
+  /**
+   *  Override libtorch's cuDNN / MIOpen switch (`None` = upstream default: on,
+   *  except off for ROCm on Windows).
+   */
+  cudnn_enabled?: boolean | null
+  /**  Enable libtorch's cuDNN autotuner benchmark (`false` = upstream default). */
+  cudnn_benchmark?: boolean
+}
 
 /**
  *  A BLAKE3 hash, as 64 hex digits: of an imported file's bytes, which names
@@ -1512,6 +1596,7 @@ export type Preferences = {
   renderer: RendererConfig
   agent: AgentConfig
   providers: Providers
+  hardware?: HardwareConfig
 }
 
 export type ProjectAnswer = {
@@ -2358,9 +2443,14 @@ export const commands = {
     runner('get_keyboard', (options) =>
       invoke<{ [key in string]: Place }>('get_keyboard', {}, options),
     ),
-  /** Every GPU the runtime found, best first, once it started on the best, which it does as Koharu launches, or failed to. */
+  /** Every GPU the runtime found, best first, once it started on the selected GPU (or best by default), which it does as Koharu launches, or failed to. */
   getHardware: () =>
     runner('get_hardware', (options) => invoke<Gpu[]>('get_hardware', {}, options)),
+  /** CPU core counts, upstream defaults, and process-startup hardware state. */
+  getHardwareCapabilities: () =>
+    runner('get_hardware_capabilities', (options) =>
+      invoke<HardwareCapabilities>('get_hardware_capabilities', {}, options),
+    ),
   /** The canvas element's rectangle, or none while the interface lays out no canvas element. */
   setViewport: (viewport: Viewport | null) =>
     runner('set_viewport', (options) => invoke<null>('set_viewport', { viewport }, options)),

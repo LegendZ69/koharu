@@ -11,6 +11,7 @@ use koharu_pipeline::{
     DEFAULT_BATCH_SYSTEM_PROMPT, DEFAULT_INPAINT_PROMPT, DEFAULT_SYSTEM_PROMPT, PipelineConfig,
 };
 use koharu_renderer::RendererConfig;
+use koharu_runtime::HardwareConfig;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -25,16 +26,21 @@ pub struct Preferences {
     pub renderer: RendererConfig,
     pub agent: AgentConfig,
     pub providers: Providers,
+    #[serde(default)]
+    pub hardware: HardwareConfig,
 }
 
 fn preferences() -> anyhow::Result<Preferences> {
     let mut providers: Providers = koharu_config::get()?;
     providers.prune_empty();
+    let mut hardware: HardwareConfig = koharu_config::get()?;
+    hardware.sanitize();
     Ok(Preferences {
         pipeline: koharu_config::get()?,
         renderer: koharu_config::get()?,
         agent: koharu_config::get()?,
         providers,
+        hardware,
     })
 }
 
@@ -55,6 +61,7 @@ pub fn get_default_preferences() -> Preferences {
         renderer: RendererConfig::default(),
         agent: AgentConfig::default(),
         providers: Providers::default(),
+        hardware: HardwareConfig::default(),
     }
 }
 
@@ -73,14 +80,18 @@ pub async fn save_preferences(
             renderer,
             agent,
             mut providers,
+            mut hardware,
         } = preferences;
         providers.prune_empty();
+        hardware.sanitize();
         koharu_config::update(|section: &mut PipelineConfig| *section = pipeline)?;
         koharu_config::update(|section: &mut RendererConfig| *section = renderer)?;
         koharu_config::update(|section: &mut AgentConfig| *section = agent)?;
         koharu_config::update(|section: &mut Providers| *section = providers)?;
+        koharu_config::update(|section: &mut HardwareConfig| *section = hardware)?;
         let saved = self::preferences()?;
         app.pipeline.set_config(saved.pipeline.clone());
+        app.pipeline.set_hardware_config(saved.hardware.clone());
         // The preferences are saved by now, so a page that fails to redraw
         // with them doesn't fail the save.
         app.refresh_all();

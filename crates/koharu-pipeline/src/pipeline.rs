@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use koharu_runtime::HardwareConfig;
 use koharu_scene::{ProjectId, Session};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -26,6 +27,7 @@ pub struct Pipeline(Arc<Shared>);
 
 struct Shared {
     config: Arc<RwLock<PipelineConfig>>,
+    hardware: Arc<RwLock<HardwareConfig>>,
     events: Events,
     commands: mpsc::UnboundedSender<Command>,
     gpu: Gpu,
@@ -47,12 +49,14 @@ impl Pipeline {
     #[must_use]
     pub fn with_sampler(config: PipelineConfig, sampler: ResourceSampler) -> Self {
         let config = Arc::new(RwLock::new(config));
+        let hardware = Arc::new(RwLock::new(koharu_runtime::hardware_config()));
         let events = Events::new(sampler);
         let loaded = Arc::new(RwLock::new(Vec::new()));
         let active_steps: ActiveSteps = Arc::default();
         let next = Arc::new(AtomicU64::new(0));
         let (commands, gpu) = Scheduler::spawn(
             Arc::clone(&config),
+            Arc::clone(&hardware),
             events.clone(),
             Arc::clone(&loaded),
             Arc::clone(&next),
@@ -60,6 +64,7 @@ impl Pipeline {
         );
         Self(Arc::new(Shared {
             config,
+            hardware,
             events,
             commands,
             gpu,
@@ -81,6 +86,14 @@ impl Pipeline {
     pub fn set_config(&self, config: PipelineConfig) {
         *self.0.config.write() = config;
         self.send(Command::Settle);
+    }
+
+    /// Follows a changed `[hardware]`, applying live thread-count, cache-flush,
+    /// in-flight page cap, and model keep-alive updates immediately.
+    pub fn set_hardware_config(&self, mut config: HardwareConfig) {
+        config.sanitize();
+        *self.0.hardware.write() = config;
+        self.send(Command::HardwareChanged);
     }
 
     /// What every run tells the app from now on.

@@ -18,7 +18,7 @@ use std::{
 };
 
 use bytesize::ByteSize;
-use koharu_runtime::Device;
+use koharu_runtime::{Backend, Device, HardwareConfig};
 use koharu_scene::ProjectId;
 use koharu_torch::Cuda;
 use parking_lot::{Mutex, RwLock};
@@ -84,7 +84,11 @@ impl Drop for GpuInner {
 }
 
 impl Gpu {
-    pub(crate) fn spawn(runtime: Handle, mirror: Arc<RwLock<Vec<LoadedModel>>>) -> Self {
+    pub(crate) fn spawn(
+        runtime: Handle,
+        mirror: Arc<RwLock<Vec<LoadedModel>>>,
+        hardware: Arc<RwLock<HardwareConfig>>,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel::<(Turn, Work)>();
         let shutdown = CancellationToken::new();
         let loading = Arc::new(Mutex::new(()));
@@ -107,6 +111,7 @@ impl Gpu {
                     loaded: HashMap::new(),
                     device: None,
                     mirror,
+                    hardware,
                 };
                 let mut queue = FairQueue::default();
                 const IDLE_RESET: Duration = Duration::from_secs(5);
@@ -144,6 +149,7 @@ impl Gpu {
                         break;
                     }
                     if let Some(call) = queue.pop() {
+                        let is_stage = matches!(call.turn, Turn::Stage { .. });
                         let batch_project = match call.turn {
                             Turn::Stage { project, priority } if priority.mode == Mode::Batch => {
                                 Some(project)
@@ -154,6 +160,9 @@ impl Gpu {
                         (call.work)(&mut models);
                         if let Some(project) = batch_project {
                             queue.record_batch(project, started.elapsed().as_micros() as u64);
+                        }
+                        if is_stage && models.hardware.read().flush_gpu_cache_after_stage {
+                            models.empty_cache();
                         }
                     }
                 }
@@ -195,6 +204,17 @@ impl Gpu {
     /// it as used.
     pub(crate) fn empty_cache(&self) {
         self.run(Turn::Upkeep, |models| models.empty_cache());
+    }
+
+    /// Re-applies live `[hardware]` settings (libtorch CPU threads and cuDNN
+    /// switches) on the GPU thread if libtorch has already loaded.
+    pub(crate) fn apply_hardware(&self) {
+        self.run(Turn::Upkeep, |models| {
+            if let Some(device) = models.device {
+                let hw = models.hardware.read().clone();
+                apply_torch_hardware(device, &hw);
+            }
+        });
     }
 }
 
@@ -361,6 +381,8 @@ pub(crate) struct Models {
     device: Option<&'static Device>,
     /// Snapshot mirrored for system resource telemetry without blocking the GPU thread.
     mirror: Arc<RwLock<Vec<LoadedModel>>>,
+    /// Live `[hardware]` settings shared with the scheduler and desktop commands.
+    hardware: Arc<RwLock<HardwareConfig>>,
 }
 
 impl Models {
@@ -399,12 +421,13 @@ impl Models {
             let _span = tracing::info_span!("load", model = %key.name).entered();
             let attempt = |models: &Models, load: &mut dyn FnMut(&'static Device) -> F| {
                 let shutdown = &models.shutdown;
+                let hardware = models.hardware.read().clone();
                 let _loading = models.loading.lock();
                 models.runtime.block_on(async {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => Err(Error::Shutdown),
-                        loaded = loaded(key, |device| load(device)) => loaded,
+                        loaded = loaded(key, &hardware, |device| load(device)) => loaded,
                     }
                 })
             };
@@ -471,6 +494,7 @@ impl Models {
 /// which fit themselves to free memory, wouldn't see it as free.
 async fn loaded<M, F>(
     key: &Key,
+    hardware: &HardwareConfig,
     load: impl FnOnce(&'static Device) -> F,
 ) -> Result<(M, &'static Device)>
 where
@@ -487,7 +511,7 @@ where
             source,
         })?;
     let cuda = Cuda::device_count() > 0;
-    configure_torch_threads();
+    apply_torch_hardware(device, hardware);
     koharu_torch::empty_cache().map_err(|source| failure(key, device, cuda, source.into()))?;
     let model = load(device)
         .await
@@ -495,17 +519,24 @@ where
     Ok((model, device))
 }
 
-/// Bounds libtorch's intra-op CPU thread pool to performance cores once
-/// libtorch is loaded, preventing fallback CPU kernels from oversubscribing
-/// efficiency cores alongside Rayon and the UI.
-fn configure_torch_threads() {
-    static CONFIGURED: std::sync::Once = std::sync::Once::new();
-    CONFIGURED.call_once(|| {
-        if std::env::var_os("OMP_NUM_THREADS").is_none() {
-            let threads = koharu_runtime::performance_cores().clamp(1, 8);
-            koharu_torch::set_num_threads(threads);
-        }
-    });
+/// Applies live `[hardware]` settings to libtorch once loaded. Captures
+/// libtorch's unmodified upstream default intra-op thread count on first call
+/// so resetting `torch_threads` back to `None` restores the upstream default.
+fn apply_torch_hardware(device: &Device, hardware: &HardwareConfig) {
+    static DEFAULT_TORCH_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let default_threads = *DEFAULT_TORCH_THREADS.get_or_init(koharu_torch::num_threads);
+    if std::env::var_os("OMP_NUM_THREADS").is_none() {
+        let target = hardware
+            .torch_threads
+            .map(|n| n.max(1) as usize)
+            .unwrap_or(default_threads);
+        koharu_torch::set_num_threads(target);
+    }
+    if Cuda::is_available() {
+        let default_cudnn = !(cfg!(windows) && matches!(device.backend, Backend::Rocm { .. }));
+        Cuda::set_user_enabled_cudnn(hardware.cudnn_enabled.unwrap_or(default_cudnn));
+        Cuda::cudnn_set_benchmark(hardware.cudnn_benchmark);
+    }
 }
 
 /// The load failure, with the memory free on `device` and libtorch's.
@@ -619,7 +650,11 @@ mod tests {
 
     #[tokio::test]
     async fn live_gpu_thread_serves_new_project_immediately_after_in_flight_call() {
-        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let gpu = Gpu::spawn(
+            Handle::current(),
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::new(RwLock::new(HardwareConfig::default())),
+        );
         let project_a = project_id(10);
         let project_b = project_id(20);
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));

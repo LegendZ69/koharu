@@ -2,21 +2,32 @@
 
 import { openUrl } from '@tauri-apps/plugin-opener'
 import {
+  Check,
   CircleAlert,
+  Cpu,
   ExternalLink,
   Gpu as GpuIcon,
   LoaderCircle,
+  RefreshCw,
+  Sparkles,
+  ThermometerSnowflake,
   TriangleAlert,
   type LucideIcon,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { BackendBadge } from '@/components/controls/BackendBadge'
-import { PreferencePage, PreferenceSection } from '@/components/preferences/PreferenceFields'
-import { describeMemory, describeProblem, hasUsableGpu, listedGpus } from '@/lib/hardware'
-import { useHardware } from '@/lib/queries'
-import type { Gpu, Status } from '@koharu/ipc/protocol'
+import {
+  NumberField,
+  PreferencePage,
+  PreferenceRow,
+  PreferenceSection,
+} from '@/components/preferences/PreferenceFields'
+import { describeMemory, describeProblem, hasUsableGpu, isSelectableGpu } from '@/lib/hardware'
+import { useHardware, useHardwareCapabilities } from '@/lib/queries'
+import type { Gpu, HardwareConfig, Status } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
+import { Switch } from '@koharu/ui/components/switch'
 import { cn } from '@koharu/ui/lib/utils'
 
 /** Each status's icon and its tile's tint. */
@@ -27,18 +38,175 @@ const tiles: Record<Status['kind'], [LucideIcon, string]> = {
   unusable: [TriangleAlert, 'bg-yellow-500/15 text-yellow-600 dark:text-yellow-400'],
 }
 
-/** The GPU every model runs on, with its memory free as the page opens, and the GPUs the runtime
- * can't use, each with why. There's nothing to choose: the runtime takes the best GPU. */
-export function HardwarePreferences() {
+export const DEFAULT_HARDWARE_CONFIG: HardwareConfig = {
+  device: null,
+  rayon_threads: null,
+  tokio_worker_threads: null,
+  tokio_max_blocking_threads: null,
+  torch_threads: null,
+  llm_threads: null,
+  max_in_flight_pages: null,
+  model_keep_alive_secs: null,
+  flush_gpu_cache_after_stage: false,
+  cudnn_enabled: null,
+  cudnn_benchmark: false,
+}
+
+function normalized(value?: HardwareConfig): Required<HardwareConfig> {
+  return {
+    device: value?.device ?? null,
+    rayon_threads: value?.rayon_threads ?? null,
+    tokio_worker_threads: value?.tokio_worker_threads ?? null,
+    tokio_max_blocking_threads: value?.tokio_max_blocking_threads ?? null,
+    torch_threads: value?.torch_threads ?? null,
+    llm_threads: value?.llm_threads ?? null,
+    max_in_flight_pages: value?.max_in_flight_pages ?? null,
+    model_keep_alive_secs: value?.model_keep_alive_secs ?? null,
+    flush_gpu_cache_after_stage: value?.flush_gpu_cache_after_stage ?? false,
+    cudnn_enabled: value?.cudnn_enabled ?? null,
+    cudnn_benchmark: value?.cudnn_benchmark ?? false,
+  }
+}
+
+/** Customisable hardware settings (GPU selection, CPU thread pools, pipeline
+ * concurrency, and GPU memory caching) with upstream `koharu-rs/koharu` defaults. */
+export function HardwarePreferences({
+  value,
+  defaults,
+  onChange,
+}: {
+  value: HardwareConfig
+  defaults?: HardwareConfig
+  onChange: (value: HardwareConfig) => void
+}) {
   const { t } = useTranslation()
   const gpus = useHardware().data
+  const caps = useHardwareCapabilities().data
+
+  const current = normalized(value)
+  const baseline = normalized(defaults ?? DEFAULT_HARDWARE_CONFIG)
+
+  const logicalCores = caps?.logical_cores ?? 8
+  const physicalCores = caps?.physical_cores ?? logicalCores
+  const perfCores = caps?.performance_cores ?? physicalCores
+  const defaultLlmThreads = caps?.default_llm_threads ?? Math.min(physicalCores, 8)
+  const defaultInFlight = caps?.default_max_in_flight_pages ?? 3
+  const defaultKeepAlive = caps?.default_model_keep_alive_secs ?? 300
+
+  const isModified =
+    current.device !== baseline.device ||
+    current.rayon_threads !== baseline.rayon_threads ||
+    current.tokio_worker_threads !== baseline.tokio_worker_threads ||
+    current.tokio_max_blocking_threads !== baseline.tokio_max_blocking_threads ||
+    current.torch_threads !== baseline.torch_threads ||
+    current.llm_threads !== baseline.llm_threads ||
+    current.max_in_flight_pages !== baseline.max_in_flight_pages ||
+    current.model_keep_alive_secs !== baseline.model_keep_alive_secs ||
+    current.flush_gpu_cache_after_stage !== baseline.flush_gpu_cache_after_stage ||
+    current.cudnn_enabled !== baseline.cudnn_enabled ||
+    current.cudnn_benchmark !== baseline.cudnn_benchmark
+
+  const needsRestart =
+    caps !== undefined &&
+    (current.device !== (caps.startup_device ?? null) ||
+      current.rayon_threads !== (caps.startup_rayon_threads ?? null) ||
+      current.tokio_worker_threads !== (caps.startup_tokio_worker_threads ?? null) ||
+      current.tokio_max_blocking_threads !== (caps.startup_tokio_max_blocking_threads ?? null))
+
+  const hasCudaOrRocm =
+    gpus?.some((gpu) => gpu.device.backend.kind === 'cuda' || gpu.device.backend.kind === 'rocm') ??
+    false
+  const hasCuda = gpus?.some((gpu) => gpu.device.backend.kind === 'cuda') ?? false
+
+  const coolerPreset: HardwareConfig = {
+    ...current,
+    rayon_threads: Math.max(2, Math.min(8, Math.max(1, perfCores - 1))),
+    tokio_worker_threads: Math.max(2, Math.min(6, perfCores)),
+    tokio_max_blocking_threads: 16,
+    torch_threads: Math.max(1, Math.min(8, perfCores)),
+    llm_threads: Math.max(1, Math.min(8, perfCores)),
+    max_in_flight_pages: defaultInFlight,
+  }
+
+  const isCoolerPresetActive =
+    current.rayon_threads === coolerPreset.rayon_threads &&
+    current.tokio_worker_threads === coolerPreset.tokio_worker_threads &&
+    current.tokio_max_blocking_threads === coolerPreset.tokio_max_blocking_threads &&
+    current.torch_threads === coolerPreset.torch_threads &&
+    current.llm_threads === coolerPreset.llm_threads
+
+  const resetHardware = () => onChange({ ...baseline })
+
+  const cpuSummary =
+    perfCores > 0 && perfCores < physicalCores
+      ? t('settings.hardware.cpuSummaryMac', {
+          performance: perfCores,
+          physical: physicalCores,
+          logical: logicalCores,
+        })
+      : t('settings.hardware.cpuSummary', {
+          physical: physicalCores,
+          logical: logicalCores,
+        })
 
   return (
     <PreferencePage
       title={t('settings.hardware.title')}
       description={t('settings.hardware.description')}
+      onReset={resetHardware}
+      resetDisabled={!isModified}
     >
-      <PreferenceSection title={t('settings.hardware.gpus')}>
+      {needsRestart && (
+        <div
+          role='status'
+          className='flex items-center gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[11px] text-amber-200'
+        >
+          <RefreshCw className='size-4 shrink-0 text-amber-400' />
+          <span>{t('settings.hardware.restartNotice')}</span>
+        </div>
+      )}
+
+      <PreferenceSection title={t('settings.hardware.gpus')} description={cpuSummary}>
+        {/* Automatic GPU selection row (upstream default) */}
+        <button
+          type='button'
+          onClick={() => onChange({ ...current, device: null })}
+          aria-pressed={current.device === null}
+          className={cn(
+            'flex w-full items-center gap-3.5 py-3.5 text-left transition-colors outline-none',
+            current.device === null
+              ? 'text-foreground'
+              : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          <div
+            className={cn(
+              'grid size-9 shrink-0 place-items-center rounded-lg [&>svg]:size-4.5',
+              current.device === null
+                ? 'bg-primary/15 text-primary'
+                : 'bg-muted text-muted-foreground',
+            )}
+          >
+            <Sparkles />
+          </div>
+          <div className='min-w-0 flex-1'>
+            <div className='flex flex-wrap items-center gap-2'>
+              <p className='text-[12px] font-medium text-foreground'>
+                {t('settings.hardware.autoGpu')}
+              </p>
+              {current.device === null && (
+                <span className='inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary'>
+                  <Check className='size-2.5' />
+                  {t('settings.hardware.activeBadge')}
+                </span>
+              )}
+            </div>
+            <p className='mt-0.5 text-[11px] text-muted-foreground'>
+              {t('settings.hardware.autoDescription')}
+            </p>
+          </div>
+        </button>
+
         {gpus === undefined ? (
           <Row
             icon={<LoaderCircle className='animate-spin' />}
@@ -53,48 +221,331 @@ export function HardwarePreferences() {
                 <p className='text-[11px] text-muted-foreground'>{t('settings.hardware.none')}</p>
               </Row>
             )}
-            {listedGpus(gpus).map((gpu, index) => (
-              <GpuRow key={index} gpu={gpu} />
+            {gpus.map((gpu) => (
+              <GpuRow
+                key={`${gpu.device.name}-${gpu.device.index}`}
+                gpu={gpu}
+                selected={current.device === gpu.device.name}
+                onSelect={() => {
+                  if (isSelectableGpu(gpu)) {
+                    onChange({ ...current, device: gpu.device.name })
+                  }
+                }}
+              />
             ))}
           </>
+        )}
+      </PreferenceSection>
+
+      <PreferenceSection
+        title={t('settings.hardware.presets')}
+        description={t('settings.hardware.presetsDescription')}
+      >
+        <div className='flex flex-wrap items-center gap-2 py-3.5'>
+          <Button
+            type='button'
+            size='sm'
+            variant={!isModified ? 'secondary' : 'outline'}
+            className='h-8 gap-1.5 text-[11px]'
+            onClick={resetHardware}
+          >
+            <Sparkles className='size-3.5' />
+            {t('settings.hardware.upstreamPreset')}
+          </Button>
+          <Button
+            type='button'
+            size='sm'
+            variant={isCoolerPresetActive ? 'secondary' : 'outline'}
+            className='h-8 gap-1.5 text-[11px]'
+            onClick={() => onChange(coolerPreset)}
+          >
+            <ThermometerSnowflake className='size-3.5' />
+            {t('settings.hardware.coolerPreset')}
+          </Button>
+          <div className='ml-auto flex items-center gap-1.5 text-[10px] text-muted-foreground'>
+            <Cpu className='size-3.5' />
+            <span>{cpuSummary}</span>
+          </div>
+        </div>
+      </PreferenceSection>
+
+      <PreferenceSection
+        title={t('settings.hardware.threadingSection')}
+        description={t('settings.hardware.threadingSectionDescription')}
+      >
+        <PreferenceRow
+          title={t('settings.hardware.rayonThreads')}
+          description={t('settings.hardware.rayonThreadsDescription')}
+          onReset={
+            current.rayon_threads !== baseline.rayon_threads
+              ? () => onChange({ ...current, rayon_threads: baseline.rayon_threads })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.rayonThreads')}
+            value={current.rayon_threads}
+            min={1}
+            max={logicalCores}
+            step={1}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: logicalCores })}
+            onChange={(rayon_threads) => onChange({ ...current, rayon_threads })}
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.tokioWorkerThreads')}
+          description={t('settings.hardware.tokioWorkerThreadsDescription')}
+          onReset={
+            current.tokio_worker_threads !== baseline.tokio_worker_threads
+              ? () => onChange({ ...current, tokio_worker_threads: baseline.tokio_worker_threads })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.tokioWorkerThreads')}
+            value={current.tokio_worker_threads}
+            min={1}
+            max={logicalCores}
+            step={1}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: logicalCores })}
+            onChange={(tokio_worker_threads) => onChange({ ...current, tokio_worker_threads })}
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.tokioBlockingThreads')}
+          description={t('settings.hardware.tokioBlockingThreadsDescription')}
+          onReset={
+            current.tokio_max_blocking_threads !== baseline.tokio_max_blocking_threads
+              ? () =>
+                  onChange({
+                    ...current,
+                    tokio_max_blocking_threads: baseline.tokio_max_blocking_threads,
+                  })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.tokioBlockingThreads')}
+            value={current.tokio_max_blocking_threads}
+            min={1}
+            max={512}
+            step={1}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: 512 })}
+            onChange={(tokio_max_blocking_threads) =>
+              onChange({ ...current, tokio_max_blocking_threads })
+            }
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.torchThreads')}
+          description={t('settings.hardware.torchThreadsDescription')}
+          onReset={
+            current.torch_threads !== baseline.torch_threads
+              ? () => onChange({ ...current, torch_threads: baseline.torch_threads })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.torchThreads')}
+            value={current.torch_threads}
+            min={1}
+            max={logicalCores}
+            step={1}
+            integer
+            placeholder={t('model.default')}
+            onChange={(torch_threads) => onChange({ ...current, torch_threads })}
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.llmThreads')}
+          description={t('settings.hardware.llmThreadsDescription')}
+          onReset={
+            current.llm_threads !== baseline.llm_threads
+              ? () => onChange({ ...current, llm_threads: baseline.llm_threads })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.llmThreads')}
+            value={current.llm_threads}
+            min={1}
+            max={logicalCores}
+            step={1}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: defaultLlmThreads })}
+            onChange={(llm_threads) => onChange({ ...current, llm_threads })}
+          />
+        </PreferenceRow>
+      </PreferenceSection>
+
+      <PreferenceSection
+        title={t('settings.hardware.pipelineSection')}
+        description={t('settings.hardware.pipelineSectionDescription')}
+      >
+        <PreferenceRow
+          title={t('settings.hardware.maxInFlightPages')}
+          description={t('settings.hardware.maxInFlightPagesDescription')}
+          onReset={
+            current.max_in_flight_pages !== baseline.max_in_flight_pages
+              ? () => onChange({ ...current, max_in_flight_pages: baseline.max_in_flight_pages })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.maxInFlightPages')}
+            value={current.max_in_flight_pages}
+            min={1}
+            max={16}
+            step={1}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: defaultInFlight })}
+            onChange={(max_in_flight_pages) => onChange({ ...current, max_in_flight_pages })}
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.modelKeepAlive')}
+          description={t('settings.hardware.modelKeepAliveDescription')}
+          onReset={
+            current.model_keep_alive_secs !== baseline.model_keep_alive_secs
+              ? () =>
+                  onChange({
+                    ...current,
+                    model_keep_alive_secs: baseline.model_keep_alive_secs,
+                  })
+              : undefined
+          }
+        >
+          <NumberField
+            label={t('settings.hardware.modelKeepAlive')}
+            value={current.model_keep_alive_secs}
+            min={0}
+            max={3600}
+            step={30}
+            integer
+            placeholder={t('settings.hardware.defaultPlaceholder', { value: defaultKeepAlive })}
+            onChange={(model_keep_alive_secs) => onChange({ ...current, model_keep_alive_secs })}
+          />
+        </PreferenceRow>
+
+        <PreferenceRow
+          title={t('settings.hardware.flushGpuCache')}
+          description={t('settings.hardware.flushGpuCacheDescription')}
+          onReset={
+            current.flush_gpu_cache_after_stage !== baseline.flush_gpu_cache_after_stage
+              ? () =>
+                  onChange({
+                    ...current,
+                    flush_gpu_cache_after_stage: baseline.flush_gpu_cache_after_stage,
+                  })
+              : undefined
+          }
+        >
+          <Switch
+            aria-label={t('settings.hardware.flushGpuCache')}
+            checked={current.flush_gpu_cache_after_stage}
+            onCheckedChange={(flush_gpu_cache_after_stage) =>
+              onChange({ ...current, flush_gpu_cache_after_stage })
+            }
+          />
+        </PreferenceRow>
+
+        {hasCudaOrRocm && (
+          <PreferenceRow
+            title={t('settings.hardware.cudnnEnabled')}
+            description={t('settings.hardware.cudnnEnabledDescription')}
+            onReset={
+              current.cudnn_enabled !== baseline.cudnn_enabled
+                ? () => onChange({ ...current, cudnn_enabled: baseline.cudnn_enabled })
+                : undefined
+            }
+          >
+            <Switch
+              aria-label={t('settings.hardware.cudnnEnabled')}
+              checked={current.cudnn_enabled ?? true}
+              onCheckedChange={(cudnn_enabled) => onChange({ ...current, cudnn_enabled })}
+            />
+          </PreferenceRow>
+        )}
+
+        {hasCuda && (
+          <PreferenceRow
+            title={t('settings.hardware.cudnnBenchmark')}
+            description={t('settings.hardware.cudnnBenchmarkDescription')}
+            onReset={
+              current.cudnn_benchmark !== baseline.cudnn_benchmark
+                ? () => onChange({ ...current, cudnn_benchmark: baseline.cudnn_benchmark })
+                : undefined
+            }
+          >
+            <Switch
+              aria-label={t('settings.hardware.cudnnBenchmark')}
+              checked={current.cudnn_benchmark}
+              onCheckedChange={(cudnn_benchmark) => onChange({ ...current, cudnn_benchmark })}
+            />
+          </PreferenceRow>
         )}
       </PreferenceSection>
     </PreferencePage>
   )
 }
 
-/** A GPU, its API, and what the runtime makes of it: the memory free where models run on it, why
- * they can't otherwise, and where to get a newer driver when an old one is why. */
-function GpuRow({ gpu }: { gpu: Gpu }) {
+/** A GPU, its API, and what the runtime makes of it: selectable when usable or running, with
+ * memory usage while active, and driver/architecture details when unusable. */
+function GpuRow({
+  gpu,
+  selected,
+  onSelect,
+}: {
+  gpu: Gpu
+  selected: boolean
+  onSelect: () => void
+}) {
   const { t } = useTranslation()
   const { status } = gpu
   const [Icon, tint] = tiles[status.kind]
+  const selectable = isSelectableGpu(gpu)
 
-  return (
-    <Row icon={<Icon />} tint={tint}>
+  const content = (
+    <Row icon={<Icon />} tint={selected ? 'bg-primary/15 text-primary' : tint}>
       <div className='flex min-w-0 items-center gap-4'>
         <div className='min-w-0 flex-1'>
           <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
             <p className='text-[12px] font-medium break-words'>{gpu.device.description}</p>
             <BackendBadge backend={gpu.device.backend} />
+            {selected && (
+              <span className='inline-flex items-center gap-1 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary'>
+                <Check className='size-2.5' />
+                {status.kind === 'running'
+                  ? t('settings.hardware.activeBadge')
+                  : t('settings.hardware.selectedPending')}
+              </span>
+            )}
           </div>
           {status.kind === 'running' ? (
             <p className='mt-1 text-[11px] text-muted-foreground'>
               {t('settings.hardware.running')}
             </p>
+          ) : status.kind === 'usable' ? (
+            <p className='mt-1 text-[11px] text-muted-foreground'>
+              {selected ? t('settings.hardware.selectedPending') : t('settings.hardware.usable')}
+            </p>
           ) : (
-            status.kind !== 'usable' && (
-              <p
-                className={cn(
-                  'mt-1 text-[11px] leading-4 break-words',
-                  status.kind === 'failed'
-                    ? 'text-destructive select-text'
-                    : 'text-muted-foreground',
-                )}
-              >
-                {describeProblem(status, t)}
-              </p>
-            )
+            <p
+              className={cn(
+                'mt-1 text-[11px] leading-4 break-words',
+                status.kind === 'failed' ? 'text-destructive select-text' : 'text-muted-foreground',
+              )}
+            >
+              {describeProblem(status, t)}
+            </p>
           )}
         </div>
         {status.kind === 'running' && (
@@ -115,7 +566,10 @@ function GpuRow({ gpu }: { gpu: Gpu }) {
             size='sm'
             variant='outline'
             className='h-8 shrink-0 gap-1.5 text-[11px]'
-            onClick={() => void openUrl('https://www.nvidia.com/drivers').catch(() => undefined)}
+            onClick={(event) => {
+              event.stopPropagation()
+              void openUrl('https://www.nvidia.com/drivers').catch(() => undefined)
+            }}
           >
             <ExternalLink className='size-3.5' />
             {t('settings.hardware.getDrivers')}
@@ -123,6 +577,21 @@ function GpuRow({ gpu }: { gpu: Gpu }) {
         )}
       </div>
     </Row>
+  )
+
+  if (!selectable) {
+    return content
+  }
+
+  return (
+    <button
+      type='button'
+      onClick={onSelect}
+      aria-pressed={selected}
+      className='block w-full text-left transition-colors outline-none hover:bg-foreground/[0.02]'
+    >
+      {content}
+    </button>
   )
 }
 

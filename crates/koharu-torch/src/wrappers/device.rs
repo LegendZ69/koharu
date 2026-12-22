@@ -101,6 +101,13 @@ impl Cuda {
     }
 }
 
+/// Returns the number of intra-op CPU threads libtorch currently uses.
+pub fn num_threads() -> usize {
+    usize::try_from(setting(ATEN_NUM_THREADS))
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// Sets the number of intra-op CPU threads libtorch uses.
 pub fn set_num_threads(threads: usize) {
     set_setting(ATEN_NUM_THREADS, threads.max(1) as i64);

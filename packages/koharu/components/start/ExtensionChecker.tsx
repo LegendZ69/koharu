@@ -90,6 +90,36 @@ const CURATED_SOURCES: Array<{ id: CuratedSourceId; label: string; short: string
     short: 'FMHY ★ Manga',
     url: 'https://fmhy.pages.dev/reading#manga',
   },
+  {
+    id: 'fmhyNonEnglishManga',
+    label: 'FMHY Non-English (Chinese Manga)',
+    short: 'FMHY ZH Manga',
+    url: 'https://fmhy.pages.dev/non-english#manga',
+  },
+  {
+    id: 'fmhyNonEnglishJapaneseReading',
+    label: 'FMHY Non-English (JP Reading / 読書)',
+    short: 'FMHY JP 読書',
+    url: 'https://fmhy.pages.dev/non-english#reading-%E8%AA%AD%E6%9B%B8',
+  },
+  {
+    id: 'clarasGuideRawMangaz',
+    label: "Clara's Guide (Raw Manga)",
+    short: "Clara's Raws",
+    url: 'https://clarasguide.valeena.workers.dev/Guides/rawmangaz/',
+  },
+  {
+    id: 'wotakuManga',
+    label: 'Wotaku Wiki (Manga)',
+    short: 'Wotaku Manga',
+    url: 'https://wotaku.wiki/websites#manga',
+  },
+  {
+    id: 'justIndexManga',
+    label: 'JustIndex (Manga)',
+    short: 'JustIndex',
+    url: 'https://justindex.cc/section/manga',
+  },
 ]
 
 function sourceShortLabel(id: CuratedSourceId | null | undefined): string {
@@ -588,7 +618,9 @@ function ExtensionCheckerPanel({ embedded }: { embedded: boolean }) {
                         : 'border-border/70 bg-background/40 text-muted-foreground hover:text-foreground',
                     )}
                   >
-                    {src === 'all' ? 'All 3 Indexes' : sourceShortLabel(src)}
+                    {src === 'all'
+                      ? `All ${CURATED_SOURCES.length} Indexes`
+                      : sourceShortLabel(src)}
                   </button>
                 ))}
               </div>

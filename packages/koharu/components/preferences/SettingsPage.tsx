@@ -172,7 +172,15 @@ export function SettingsPage() {
                 <KeyboardPreferences />
               </TabsContent>
               <TabsContent value='hardware'>
-                <HardwarePreferences />
+                {preferences ? (
+                  <HardwarePreferences
+                    value={preferences.hardware ?? {}}
+                    defaults={defaultPreferences?.hardware}
+                    onChange={(hardware) => edit({ ...preferences, hardware })}
+                  />
+                ) : (
+                  <LoadingPreferences />
+                )}
               </TabsContent>
               <TabsContent value='pipeline'>
                 {preferences ? (

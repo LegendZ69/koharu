@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use koharu_runtime::HardwareConfig;
 use koharu_scene::{LayerId, PageId, ProjectId, Rect, Session};
 use parking_lot::{Mutex, RwLock};
 use petgraph::{
@@ -47,17 +48,13 @@ use crate::{
 /// `skip_completed` runs do not duplicate in-flight work.
 pub(crate) type ActiveSteps = Arc<Mutex<HashMap<ProjectId, HashMap<(PageId, Stage), usize>>>>;
 
-/// Pages admitted and not yet written globally across all local-GPU stages:
-/// one reading its input, one on the GPU, one writing its result, so the CPU
-/// works beside the GPU while memory, threads, and thermals stay bounded (matching
-/// upstream koharu-rs/koharu's `AHEAD = 3`).
-const AHEAD: usize = 3;
+/// Default pages admitted and not yet written globally across all local-GPU
+/// stages (matching upstream koharu-rs/koharu's `AHEAD = 3`; overridable via
+/// `[hardware].max_in_flight_pages`).
+#[cfg(test)]
+const AHEAD: usize = koharu_runtime::DEFAULT_MAX_IN_FLIGHT_PAGES as usize;
 /// The most pages one recognition call reads.
 const RECOGNIZE_PAGES: usize = 8;
-/// How long a model no setting uses, one a run brought as Generative Fill's
-/// does, stays after a run last ended, as Ollama keeps a model five minutes
-/// after its last request, so filling again doesn't load it again.
-const KEEP: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) enum Command {
     Run(Run),
@@ -70,6 +67,8 @@ pub(crate) enum Command {
     Unload,
     /// The settings changed: unload what nothing uses now.
     Settle,
+    /// `[hardware]` changed: re-apply live GPU/scheduler tuning.
+    HardwareChanged,
     Close(ProjectId),
 }
 
@@ -215,6 +214,7 @@ pub(crate) struct Scheduler {
     events: Events,
     gpu: Gpu,
     config: Arc<RwLock<PipelineConfig>>,
+    hardware: Arc<RwLock<HardwareConfig>>,
     next: Arc<AtomicU64>,
     /// In the order they were asked for.
     runs: Vec<Run>,
@@ -237,6 +237,7 @@ impl Scheduler {
     /// called or every sender the pipeline holds drops.
     pub(crate) fn spawn(
         config: Arc<RwLock<PipelineConfig>>,
+        hardware: Arc<RwLock<HardwareConfig>>,
         events: Events,
         loaded: Arc<RwLock<Vec<LoadedModel>>>,
         next: Arc<AtomicU64>,
@@ -244,7 +245,7 @@ impl Scheduler {
     ) -> (mpsc::UnboundedSender<Command>, Gpu) {
         let (sender, commands) = mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let gpu = Gpu::spawn(Handle::current(), loaded);
+        let gpu = Gpu::spawn(Handle::current(), loaded, Arc::clone(&hardware));
         let scheduler = Self {
             commands,
             progress_tx,
@@ -252,6 +253,7 @@ impl Scheduler {
             events,
             gpu: gpu.clone(),
             config,
+            hardware,
             next,
             runs: Vec::new(),
             in_flight: Arc::default(),
@@ -291,6 +293,14 @@ impl Scheduler {
             run.cancel.cancel();
         }
         while self.tasks.join_next().await.is_some() {}
+    }
+
+    fn ahead(&self) -> usize {
+        self.hardware.read().resolved_max_in_flight_pages()
+    }
+
+    fn keep_alive(&self) -> Duration {
+        Duration::from_secs(self.hardware.read().resolved_model_keep_alive_secs())
     }
 
     fn emit(&self, event: Event) {
@@ -344,6 +354,12 @@ impl Scheduler {
                 .gpu
                 .run(Turn::Upkeep, |models| models.retain(&HashSet::new())),
             Command::Settle => self.settle(),
+            Command::HardwareChanged => {
+                self.gpu.apply_hardware();
+                if self.idle.is_some() {
+                    self.idle = Some(Instant::now() + self.keep_alive());
+                }
+            }
             Command::Close(project) => {
                 self.conversations.close(project);
                 self.retryable.retain(|_, record| record.project != project);
@@ -978,10 +994,10 @@ impl Scheduler {
         }
     }
 
-    /// A run ended: the models no setting uses leave `KEEP` from now, and
+    /// A run ended: the models no setting uses leave `keep_alive` from now, and
     /// libtorch's cache now, if no run is left.
     fn rest(&mut self) {
-        self.idle = Some(Instant::now() + KEEP);
+        self.idle = Some(Instant::now() + self.keep_alive());
         if self.runs.is_empty() {
             self.gpu.empty_cache();
         }
@@ -1181,7 +1197,7 @@ impl Scheduler {
     /// open projects while strictly honoring the global `AHEAD` cap: projects
     /// with fewer in-flight tasks go first, breaking ties in round-robin order.
     fn next_batch_candidate(&self, ready: &[Candidate]) -> Option<Candidate> {
-        if self.in_flight.total() >= AHEAD {
+        if self.in_flight.total() >= self.ahead() {
             return None;
         }
         let in_flight = self.in_flight.batch_counts();
@@ -1262,7 +1278,7 @@ impl Scheduler {
                 continue;
             }
 
-            if self.in_flight.total() >= AHEAD {
+            if self.in_flight.total() >= self.ahead() {
                 return;
             }
 
@@ -1394,7 +1410,12 @@ mod tests {
     fn test_scheduler(runs: Vec<Run>) -> (Scheduler, Gpu, Events) {
         let (_cmd_tx, commands) = mpsc::unbounded_channel();
         let (progress_tx, progress_rx) = mpsc::unbounded_channel();
-        let gpu = Gpu::spawn(Handle::current(), Arc::new(RwLock::new(Vec::new())));
+        let hardware = Arc::new(RwLock::new(HardwareConfig::default()));
+        let gpu = Gpu::spawn(
+            Handle::current(),
+            Arc::new(RwLock::new(Vec::new())),
+            Arc::clone(&hardware),
+        );
         let events = Events::new(Arc::new(crate::ResourceSample::default));
         let scheduler = Scheduler {
             commands,
@@ -1403,6 +1424,7 @@ mod tests {
             events: events.clone(),
             gpu: gpu.clone(),
             config: Arc::new(RwLock::new(PipelineConfig::default())),
+            hardware,
             next: Arc::new(AtomicU64::new(10)),
             runs,
             in_flight: Arc::default(),

@@ -38,6 +38,10 @@ const DEFAULT_MIHON_REPOS: &[(&str, &str)] = &[
         "https://raw.githubusercontent.com/FelipeGFA/extensoes/refs/heads/repo/index.pb",
     ),
     (
+        "itsme-arty/its-me-extensions-repo",
+        "https://raw.githubusercontent.com/itsme-arty/its-me-extensions-repo/main/repo/index.min.json",
+    ),
+    (
         "LittleSurvival/copymanga-copy20",
         "https://raw.githubusercontent.com/LittleSurvival/copymanga-copy20/repo/index.min.json",
     ),
@@ -113,6 +117,11 @@ pub enum CuratedSourceId {
     EverythingMoeMangaRaws,
     EverythingMoeManhwaRaws,
     FmhyMangaStars,
+    FmhyNonEnglishManga,
+    FmhyNonEnglishJapaneseReading,
+    ClarasGuideRawMangaz,
+    WotakuManga,
+    JustIndexManga,
 }
 
 impl CuratedSourceId {
@@ -121,6 +130,11 @@ impl CuratedSourceId {
             Self::EverythingMoeMangaRaws => "everythingmoe_manga_raws",
             Self::EverythingMoeManhwaRaws => "everythingmoe_manhwa_raws",
             Self::FmhyMangaStars => "fmhy_manga_stars",
+            Self::FmhyNonEnglishManga => "fmhy_non_english_manga",
+            Self::FmhyNonEnglishJapaneseReading => "fmhy_non_english_japanese_reading",
+            Self::ClarasGuideRawMangaz => "claras_guide_rawmangaz",
+            Self::WotakuManga => "wotaku_manga",
+            Self::JustIndexManga => "justindex_manga",
         }
     }
 
@@ -129,6 +143,11 @@ impl CuratedSourceId {
             Self::EverythingMoeMangaRaws => "EM Manga Raws",
             Self::EverythingMoeManhwaRaws => "EM Manhwa Raws",
             Self::FmhyMangaStars => "FMHY ★ Manga",
+            Self::FmhyNonEnglishManga => "FMHY ZH Manga",
+            Self::FmhyNonEnglishJapaneseReading => "FMHY JP 読書",
+            Self::ClarasGuideRawMangaz => "Clara's Raws",
+            Self::WotakuManga => "Wotaku Manga",
+            Self::JustIndexManga => "JustIndex",
         }
     }
 }
@@ -697,7 +716,10 @@ fn extract_curated_name_tokens(name: &str) -> Vec<String> {
         let after = &rest[open + 1..];
         if let Some(close) = after.find(')') {
             let inner = normalize_identifier(&after[..close]);
-            if inner.len() >= 4 && !GENERIC_STEMS.contains(&inner.as_str()) && seen.insert(inner.clone()) {
+            if inner.len() >= 4
+                && !GENERIC_STEMS.contains(&inner.as_str())
+                && seen.insert(inner.clone())
+            {
                 tokens.push(inner);
             }
             rest = &after[close + 1..];
@@ -874,7 +896,13 @@ pub fn parse_everythingmoe_section(
         let slug = href
             .split("/s/")
             .nth(1)
-            .map(|s| s.split(['/', '?', '#']).next().unwrap_or("").trim().to_owned())
+            .map(|s| {
+                s.split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned()
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| slugify(&name));
         if slug.is_empty() || !seen_slugs.insert(slug.clone()) {
@@ -925,7 +953,8 @@ pub fn parse_everythingmoe_section(
         )
         .into_iter()
         .chain(parse_everythingmoe_altlinks(
-            meta.and_then(|m| m.get("ex-altlink")).and_then(|v| v.as_str()),
+            meta.and_then(|m| m.get("ex-altlink"))
+                .and_then(|v| v.as_str()),
             true,
         )) {
             if seen_urls.insert(norm_url(&m.url)) {
@@ -993,7 +1022,8 @@ pub fn parse_fmhy_manga_markdown(markdown: &str) -> Vec<CuratedSiteEntry> {
         if trimmed.starts_with('#') {
             let hashes = trimmed.chars().take_while(|c| *c == '#').count();
             if (1..=4).contains(&hashes) {
-                let heading = clean_display_text(&trimmed[hashes..].replace('▷', "")).to_lowercase();
+                let heading =
+                    clean_display_text(&trimmed[hashes..].replace('▷', "")).to_lowercase();
                 if heading == "manga" {
                     in_manga = true;
                     continue;
@@ -1204,6 +1234,883 @@ pub fn parse_fmhy_manga_html(html: &str) -> Vec<CuratedSiteEntry> {
     entries
 }
 
+fn is_meta_site_index_line(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    raw.contains('🌐')
+        || lower.contains("list of raw manga sites")
+        || lower.contains("list of manga sites")
+}
+
+fn extract_html_anchors(fragment: &str) -> Vec<(String, String, Option<String>)> {
+    let mut anchors = Vec::new();
+    let mut a_cur = 0usize;
+    while let Some(a_rel) = fragment[a_cur..].find("<a ") {
+        let a_start = a_cur + a_rel;
+        let Some(gt) = fragment[a_start..].find('>') else {
+            break;
+        };
+        let tag = &fragment[a_start..=a_start + gt];
+        let inner_start = a_start + gt + 1;
+        let Some(close) = fragment[inner_start..].find("</a>") else {
+            break;
+        };
+        let inner = &fragment[inner_start..inner_start + close];
+        a_cur = inner_start + close + 4;
+
+        let Some(href) = extract_attr(tag, "href") else {
+            continue;
+        };
+        let href = href.trim().to_owned();
+        if !(href.starts_with("http://") || href.starts_with("https://")) {
+            continue;
+        }
+        let tip = extract_attr(inner, "data-tip")
+            .or_else(|| extract_attr(inner, "aria-label"))
+            .or_else(|| extract_attr(inner, "alt"));
+        let label = strip_html_tags(inner);
+        anchors.push((label, href, tip));
+    }
+    anchors
+}
+
+fn unique_curated_slug_and_id(
+    source_id: CuratedSourceId,
+    primary_name: &str,
+    primary_url: &str,
+    seen_ids: &mut HashSet<String>,
+) -> Option<(String, String)> {
+    let base_slug = slugify(primary_name);
+    let mut slug = base_slug.clone();
+    let mut id = format!("{}:{slug}", source_id.as_str());
+    if !seen_ids.insert(id.clone()) {
+        let host = Url::parse(primary_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| primary_url.to_owned());
+        slug = format!("{base_slug}_{}", slugify(&host));
+        id = format!("{}:{slug}", source_id.as_str());
+        if !seen_ids.insert(id.clone()) {
+            return None;
+        }
+    }
+    Some((slug, id))
+}
+
+/// Parses an FMHY markdown section matching `target_heading` (normalized after
+/// stripping `#` markers and `▷`, case-insensitive).
+pub fn parse_fmhy_section_markdown(
+    markdown: &str,
+    target_heading: &str,
+    source_id: CuratedSourceId,
+    starred_only: bool,
+) -> Vec<CuratedSiteEntry> {
+    let expected = clean_display_text(target_heading).to_lowercase();
+    let mut in_section = false;
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+            if (1..=4).contains(&hashes) {
+                let heading =
+                    clean_display_text(&trimmed[hashes..].replace('▷', "")).to_lowercase();
+                if heading == expected {
+                    in_section = true;
+                    continue;
+                } else if in_section {
+                    break;
+                }
+            }
+        }
+        if !in_section {
+            continue;
+        }
+        if !(trimmed.starts_with('*') || trimmed.starts_with('-')) {
+            continue;
+        }
+        if starred_only && !trimmed.contains('⭐') {
+            continue;
+        }
+        if is_meta_site_index_line(trimmed) {
+            continue;
+        }
+
+        let links = extract_markdown_links(trimmed);
+        let Some((primary_name, primary_url)) = links.first().cloned() else {
+            continue;
+        };
+        if primary_name.is_empty() {
+            continue;
+        }
+        let Some((slug, id)) =
+            unique_curated_slug_and_id(source_id, &primary_name, &primary_url, &mut seen_ids)
+        else {
+            continue;
+        };
+        rank += 1;
+
+        let mut mirrors = Vec::new();
+        let mut seen_urls = HashSet::new();
+        seen_urls.insert(norm_url(&primary_url));
+        for (label, url) in links.into_iter().skip(1) {
+            if !seen_urls.insert(norm_url(&url)) {
+                continue;
+            }
+            let is_mirror_page = label.eq_ignore_ascii_case("mirrors");
+            let is_community = !is_mirror_page && is_community_or_index_link(&label, &url);
+            let display_label = if label.is_empty() {
+                Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_else(|| url.clone())
+            } else {
+                label
+            };
+            mirrors.push(CuratedMirrorLink {
+                label: display_label,
+                url,
+                retired: false,
+                is_community,
+            });
+        }
+
+        let note = trimmed.split_once(" - ").and_then(|(_, right)| {
+            let without_links = strip_markdown_links(right);
+            let cleaned = clean_display_text(&without_links.replace(['/', ',', '*'], " "));
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+
+        entries.push(CuratedSiteEntry {
+            id,
+            source_id,
+            slug,
+            name: primary_name,
+            primary_url,
+            icon_url: None,
+            rank: Some(rank),
+            is_new: false,
+            is_starred: trimmed.contains('⭐'),
+            note,
+            positives: Vec::new(),
+            negatives: Vec::new(),
+            mirrors,
+        });
+    }
+
+    entries
+}
+
+/// Fallback HTML parser for FMHY `non-english` sections (`#manga`, `#reading-読書`).
+pub fn parse_fmhy_section_html(
+    html: &str,
+    heading_ids: &[&str],
+    source_id: CuratedSourceId,
+    starred_only: bool,
+) -> Vec<CuratedSiteEntry> {
+    let heading_idx = heading_ids.iter().find_map(|id| {
+        let needle = format!("id=\"{id}\"");
+        html.find(&needle)
+    });
+    let Some(heading_idx) = heading_idx else {
+        return Vec::new();
+    };
+    let after_heading = &html[heading_idx..];
+    // Stop before the next h1/h2/h3 heading.
+    let next_heading = after_heading[1..]
+        .find("<h1")
+        .into_iter()
+        .chain(after_heading[1..].find("<h2"))
+        .chain(after_heading[1..].find("<h3"))
+        .min()
+        .map(|i| i + 1)
+        .unwrap_or(after_heading.len());
+    let section_slice = &after_heading[..next_heading];
+
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+    let mut cursor = 0usize;
+
+    while let Some(rel) = section_slice[cursor..].find("<li") {
+        let li_start = cursor + rel;
+        let Some(gt) = section_slice[li_start..].find('>') else {
+            break;
+        };
+        let open_tag = &section_slice[li_start..=li_start + gt];
+        let Some(li_end_rel) = section_slice[li_start..].find("</li>") else {
+            break;
+        };
+        let li_html = &section_slice[li_start + gt + 1..li_start + li_end_rel];
+        cursor = li_start + li_end_rel + 5;
+
+        let is_starred = open_tag.contains("starred");
+        if starred_only && !is_starred {
+            continue;
+        }
+        let plain_text = strip_html_tags(li_html);
+        if is_meta_site_index_line(&plain_text) {
+            continue;
+        }
+        let anchors = extract_html_anchors(li_html);
+        let Some((mut primary_name, primary_url, _)) = anchors.first().cloned() else {
+            continue;
+        };
+        if primary_name.is_empty() {
+            primary_name = Url::parse(&primary_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| primary_url.clone());
+        }
+        let Some((slug, id)) =
+            unique_curated_slug_and_id(source_id, &primary_name, &primary_url, &mut seen_ids)
+        else {
+            continue;
+        };
+        rank += 1;
+
+        let mut mirrors = Vec::new();
+        let mut seen_urls = HashSet::new();
+        seen_urls.insert(norm_url(&primary_url));
+        for (label, url, tip) in anchors.into_iter().skip(1) {
+            if !seen_urls.insert(norm_url(&url)) {
+                continue;
+            }
+            let display_label = if !label.is_empty() {
+                label
+            } else {
+                tip.unwrap_or_else(|| {
+                    Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| url.clone())
+                })
+            };
+            let is_mirror_page = display_label.eq_ignore_ascii_case("mirrors");
+            let is_community = !is_mirror_page && is_community_or_index_link(&display_label, &url);
+            mirrors.push(CuratedMirrorLink {
+                label: display_label,
+                url,
+                retired: false,
+                is_community,
+            });
+        }
+
+        let note = plain_text.split_once(" - ").and_then(|(_, right)| {
+            let cleaned = clean_display_text(right);
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+
+        entries.push(CuratedSiteEntry {
+            id,
+            source_id,
+            slug,
+            name: primary_name,
+            primary_url,
+            icon_url: None,
+            rank: Some(rank),
+            is_new: false,
+            is_starred,
+            note,
+            positives: Vec::new(),
+            negatives: Vec::new(),
+            mirrors,
+        });
+    }
+
+    entries
+}
+
+/// Parses `https://clarasguide.valeena.workers.dev/Guides/rawmangaz/` HTML.
+pub fn parse_claras_guide_rawmangaz_html(html: &str) -> Vec<CuratedSiteEntry> {
+    let body = html
+        .find("<main")
+        .and_then(|i| html[i..].find('>').map(|gt| &html[i + gt + 1..]))
+        .unwrap_or(html);
+    let cutoff = body
+        .find("id=\"credits\"")
+        .or_else(|| body.to_lowercase().find("<h2 id=\"credits\""))
+        .unwrap_or(body.len());
+    let content = &body[..cutoff];
+
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+    let mut current_heading: Option<String> = None;
+    let mut is_manga_zip_family = false;
+    let mut cursor = 0usize;
+
+    while cursor < content.len() {
+        let next_h3 = content[cursor..].find("<h3");
+        let next_ul = content[cursor..].find("<ul");
+        match (next_h3, next_ul) {
+            (Some(h3_rel), ul_opt) if ul_opt.is_none_or(|u| h3_rel < u) => {
+                let h3_start = cursor + h3_rel;
+                let Some(gt) = content[h3_start..].find('>') else {
+                    break;
+                };
+                let open_tag = &content[h3_start..=h3_start + gt];
+                let Some(close) = content[h3_start + gt + 1..].find("</h3>") else {
+                    break;
+                };
+                let heading_text =
+                    strip_html_tags(&content[h3_start + gt + 1..h3_start + gt + 1 + close]);
+                is_manga_zip_family = open_tag.contains("manga-zip-family")
+                    || heading_text.to_lowercase().contains("manga-zip");
+                current_heading = (!heading_text.is_empty()).then_some(heading_text);
+                cursor = h3_start + gt + 1 + close + 5;
+            }
+            (_, Some(ul_rel)) => {
+                let ul_start = cursor + ul_rel;
+                let Some(gt) = content[ul_start..].find('>') else {
+                    break;
+                };
+                let Some(ul_close) = content[ul_start + gt + 1..].find("</ul>") else {
+                    break;
+                };
+                let ul_body = &content[ul_start + gt + 1..ul_start + gt + 1 + ul_close];
+                cursor = ul_start + gt + 1 + ul_close + 5;
+
+                if is_manga_zip_family {
+                    let mut family_links = Vec::new();
+                    let mut seen_urls = HashSet::new();
+                    for (label, url, _) in extract_html_anchors(ul_body) {
+                        if !seen_urls.insert(norm_url(&url)) {
+                            continue;
+                        }
+                        let name = if label.is_empty() {
+                            Url::parse(&url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                .unwrap_or_else(|| url.clone())
+                        } else {
+                            label
+                        };
+                        family_links.push((name, url));
+                    }
+                    if let Some((_, primary_url)) = family_links.first().cloned() {
+                        let slug = "manga_zip".to_owned();
+                        let id =
+                            format!("{}:{slug}", CuratedSourceId::ClarasGuideRawMangaz.as_str());
+                        if seen_ids.insert(id.clone()) {
+                            rank += 1;
+                            let mirrors = family_links
+                                .into_iter()
+                                .skip(1)
+                                .map(|(label, url)| {
+                                    let is_community = is_community_or_index_link(&label, &url);
+                                    CuratedMirrorLink {
+                                        label,
+                                        url,
+                                        retired: false,
+                                        is_community,
+                                    }
+                                })
+                                .collect();
+                            entries.push(CuratedSiteEntry {
+                                id,
+                                source_id: CuratedSourceId::ClarasGuideRawMangaz,
+                                slug,
+                                name: "Manga-Zip".to_owned(),
+                                primary_url,
+                                icon_url: None,
+                                rank: Some(rank),
+                                is_new: false,
+                                is_starred: false,
+                                note: current_heading.clone(),
+                                positives: Vec::new(),
+                                negatives: Vec::new(),
+                                mirrors,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                let mut li_cur = 0usize;
+                while let Some(li_rel) = ul_body[li_cur..].find("<li") {
+                    let li_start = li_cur + li_rel;
+                    let Some(li_gt) = ul_body[li_start..].find('>') else {
+                        break;
+                    };
+                    let Some(li_close) = ul_body[li_start + li_gt + 1..].find("</li>") else {
+                        break;
+                    };
+                    let li_body = &ul_body[li_start + li_gt + 1..li_start + li_gt + 1 + li_close];
+                    li_cur = li_start + li_gt + 1 + li_close + 5;
+
+                    let anchors = extract_html_anchors(li_body);
+                    let Some((mut primary_name, primary_url, _)) = anchors.first().cloned() else {
+                        continue;
+                    };
+                    if primary_name.is_empty() {
+                        primary_name = Url::parse(&primary_url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                            .unwrap_or_else(|| primary_url.clone());
+                    }
+                    let Some((slug, id)) = unique_curated_slug_and_id(
+                        CuratedSourceId::ClarasGuideRawMangaz,
+                        &primary_name,
+                        &primary_url,
+                        &mut seen_ids,
+                    ) else {
+                        continue;
+                    };
+                    rank += 1;
+
+                    let mut mirrors = Vec::new();
+                    let mut seen_urls = HashSet::new();
+                    seen_urls.insert(norm_url(&primary_url));
+                    for (label, url, _) in anchors.into_iter().skip(1) {
+                        if !seen_urls.insert(norm_url(&url)) {
+                            continue;
+                        }
+                        let display = if label.is_empty() {
+                            Url::parse(&url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_owned))
+                                .unwrap_or_else(|| url.clone())
+                        } else {
+                            label
+                        };
+                        let is_community = is_community_or_index_link(&display, &url);
+                        mirrors.push(CuratedMirrorLink {
+                            label: display,
+                            url,
+                            retired: false,
+                            is_community,
+                        });
+                    }
+
+                    entries.push(CuratedSiteEntry {
+                        id,
+                        source_id: CuratedSourceId::ClarasGuideRawMangaz,
+                        slug,
+                        name: primary_name,
+                        primary_url,
+                        icon_url: None,
+                        rank: Some(rank),
+                        is_new: false,
+                        is_starred: false,
+                        note: current_heading.clone(),
+                        positives: Vec::new(),
+                        negatives: Vec::new(),
+                        mirrors,
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+
+    entries
+}
+
+/// Parses `## Manga` from `wotakumoe/Wotaku` `src/content/websites.md` (`== Online`
+/// and `== Legal` tabs, including `[:alt:](url)` and `==m:https://...==` mirrors).
+pub fn parse_wotaku_manga_markdown(markdown: &str) -> Vec<CuratedSiteEntry> {
+    let mut in_manga = false;
+    let mut active_tab = String::new();
+    let mut in_manhwa = false;
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let heading = clean_display_text(rest).to_lowercase();
+            if heading == "manga" {
+                in_manga = true;
+                active_tab.clear();
+                in_manhwa = false;
+                continue;
+            } else if in_manga {
+                break;
+            }
+        }
+        if !in_manga {
+            continue;
+        }
+        if let Some(tab) = trimmed.strip_prefix("== ") {
+            active_tab = clean_display_text(tab).to_lowercase();
+            in_manhwa = false;
+            continue;
+        }
+        if trimmed.starts_with("<collapsible") {
+            in_manhwa = trimmed.to_lowercase().contains("manhwa");
+            continue;
+        }
+        if trimmed.starts_with("</collapsible>") {
+            in_manhwa = false;
+            continue;
+        }
+        if active_tab != "online" && active_tab != "legal" {
+            continue;
+        }
+        if !trimmed.starts_with('|') || trimmed.contains("|---") || trimmed.contains("| :---") {
+            continue;
+        }
+
+        let Some(site_cell) = trimmed
+            .split('|')
+            .map(str::trim)
+            .find(|cell| !extract_markdown_links(cell).is_empty())
+        else {
+            continue;
+        };
+
+        let links = extract_markdown_links(site_cell);
+        let Some((raw_name, primary_url)) = links.first().cloned() else {
+            continue;
+        };
+        let primary_name = clean_display_text(&raw_name.replace("**", ""));
+        if primary_name.is_empty() {
+            continue;
+        }
+        let Some((slug, id)) = unique_curated_slug_and_id(
+            CuratedSourceId::WotakuManga,
+            &primary_name,
+            &primary_url,
+            &mut seen_ids,
+        ) else {
+            continue;
+        };
+        rank += 1;
+
+        let mut mirrors = Vec::new();
+        let mut seen_urls = HashSet::new();
+        seen_urls.insert(norm_url(&primary_url));
+
+        for (raw_label, url) in links.into_iter().skip(1) {
+            if !seen_urls.insert(norm_url(&url)) {
+                continue;
+            }
+            let label = if raw_label.is_empty() || raw_label == ":alt:" {
+                "Alternative".to_owned()
+            } else {
+                raw_label
+            };
+            let is_community = is_community_or_index_link(&label, &url);
+            mirrors.push(CuratedMirrorLink {
+                label,
+                url,
+                retired: false,
+                is_community,
+            });
+        }
+
+        // Extract `==m:https://...==` inline mirror directives.
+        let mut m_cur = 0usize;
+        while let Some(rel) = site_cell[m_cur..].find("==m:") {
+            let start = m_cur + rel + 4;
+            let Some(end_rel) = site_cell[start..].find("==") else {
+                break;
+            };
+            let url = site_cell[start..start + end_rel].trim().to_owned();
+            m_cur = start + end_rel + 2;
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && seen_urls.insert(norm_url(&url))
+            {
+                let is_community = is_community_or_index_link("Mirror", &url);
+                mirrors.push(CuratedMirrorLink {
+                    label: "Mirror".to_owned(),
+                    url,
+                    retired: false,
+                    is_community,
+                });
+            }
+        }
+
+        let note = if active_tab == "legal" {
+            Some(if in_manhwa {
+                "Legal · Manhwa/hua".to_owned()
+            } else {
+                "Legal".to_owned()
+            })
+        } else {
+            None
+        };
+
+        entries.push(CuratedSiteEntry {
+            id,
+            source_id: CuratedSourceId::WotakuManga,
+            slug,
+            name: primary_name,
+            primary_url,
+            icon_url: None,
+            rank: Some(rank),
+            is_new: false,
+            is_starred: false,
+            note,
+            positives: Vec::new(),
+            negatives: Vec::new(),
+            mirrors,
+        });
+    }
+
+    entries
+}
+
+/// Fallback HTML parser for `https://wotaku.wiki/websites#manga`.
+pub fn parse_wotaku_manga_html(html: &str) -> Vec<CuratedSiteEntry> {
+    let Some(start) = html.find("id=\"manga\"") else {
+        return Vec::new();
+    };
+    let after = &html[start..];
+    let end = after[1..]
+        .find("<h2 ")
+        .map(|i| i + 1)
+        .unwrap_or(after.len());
+    let section = &after[..end];
+
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+    let mut cursor = 0usize;
+
+    while let Some(rel) = section[cursor..].find("<tr") {
+        let tr_start = cursor + rel;
+        let Some(tr_end) = section[tr_start..].find("</tr>") else {
+            break;
+        };
+        let row = &section[tr_start..tr_start + tr_end];
+        cursor = tr_start + tr_end + 5;
+
+        let Some(td_start) = row.find("<td") else {
+            continue;
+        };
+        let Some(td_gt) = row[td_start..].find('>') else {
+            continue;
+        };
+        let Some(td_end) = row[td_start + td_gt + 1..].find("</td>") else {
+            continue;
+        };
+        let first_cell = &row[td_start + td_gt + 1..td_start + td_gt + 1 + td_end];
+
+        let anchors = extract_html_anchors(first_cell);
+        let Some((mut primary_name, primary_url, _)) = anchors.first().cloned() else {
+            continue;
+        };
+        if primary_name.is_empty() {
+            primary_name = Url::parse(&primary_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| primary_url.clone());
+        }
+        let Some((slug, id)) = unique_curated_slug_and_id(
+            CuratedSourceId::WotakuManga,
+            &primary_name,
+            &primary_url,
+            &mut seen_ids,
+        ) else {
+            continue;
+        };
+        rank += 1;
+
+        let mut mirrors = Vec::new();
+        let mut seen_urls = HashSet::new();
+        seen_urls.insert(norm_url(&primary_url));
+        for (label, url, tip) in anchors.into_iter().skip(1) {
+            if !seen_urls.insert(norm_url(&url)) {
+                continue;
+            }
+            let display = if !label.is_empty() {
+                label
+            } else {
+                tip.unwrap_or_else(|| "Alternative".to_owned())
+            };
+            let is_community = is_community_or_index_link(&display, &url);
+            mirrors.push(CuratedMirrorLink {
+                label: display,
+                url,
+                retired: false,
+                is_community,
+            });
+        }
+
+        entries.push(CuratedSiteEntry {
+            id,
+            source_id: CuratedSourceId::WotakuManga,
+            slug,
+            name: primary_name,
+            primary_url,
+            icon_url: None,
+            rank: Some(rank),
+            is_new: false,
+            is_starred: false,
+            note: None,
+            positives: Vec::new(),
+            negatives: Vec::new(),
+            mirrors,
+        });
+    }
+
+    entries
+}
+
+/// Parses `https://justindex.cc/section/manga` Next.js RSC payload and extracts
+/// active (non-graveyard) manga entries with host and icon URLs.
+pub fn parse_justindex_manga_html(html: &str) -> Vec<CuratedSiteEntry> {
+    let mut payload = String::new();
+    let needle = "self.__next_f.push([1,\"";
+    let mut cur = 0usize;
+    while let Some(rel) = html[cur..].find(needle) {
+        let str_start = cur + rel + needle.len() - 1; // opening `"`
+        let bytes = html.as_bytes();
+        let mut i = str_start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quoted = &html[str_start..=i];
+        if let Ok(decoded) = serde_json::from_str::<String>(quoted) {
+            payload.push_str(&decoded);
+        }
+        cur = i + 1;
+    }
+    let haystack = if payload.is_empty() {
+        html
+    } else {
+        payload.as_str()
+    };
+
+    let mut entries = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut rank = 0u32;
+
+    let key = "\"entries\":[{\"id\":";
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(key) {
+        let arr_start = pos + rel + "\"entries\":".len();
+        let bytes = haystack.as_bytes();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut arr_end = None;
+        for (idx, &b) in bytes[arr_start..].iter().enumerate() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        arr_end = Some(arr_start + idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(arr_end) = arr_end else {
+            break;
+        };
+        pos = arr_end + 1;
+
+        let Ok(items) =
+            serde_json::from_str::<Vec<serde_json::Value>>(&haystack[arr_start..=arr_end])
+        else {
+            continue;
+        };
+        for item in items {
+            if !item.get("graveyard").is_none_or(serde_json::Value::is_null) {
+                continue;
+            }
+            if let Some(cat) = item.get("category_slug").and_then(|v| v.as_str())
+                && !cat.is_empty()
+                && !cat.eq_ignore_ascii_case("manga")
+            {
+                continue;
+            }
+            let name = clean_display_text(item.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+            let raw_host = item
+                .get("host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() || raw_host.is_empty() {
+                continue;
+            }
+            let primary_url = if raw_host.starts_with("http://") || raw_host.starts_with("https://")
+            {
+                raw_host.to_owned()
+            } else {
+                format!("https://{raw_host}")
+            };
+            let raw_slug = item
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let slug = slugify(if raw_slug.is_empty() { &name } else { raw_slug });
+            let id = format!("{}:{slug}", CuratedSourceId::JustIndexManga.as_str());
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            rank += 1;
+            let stamp = item
+                .get("stamp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let icon_url = (!raw_slug.is_empty()).then(|| {
+                if stamp.is_empty() {
+                    format!("https://justindex.cc/api/icon/{raw_slug}")
+                } else {
+                    format!("https://justindex.cc/api/icon/{raw_slug}?v={stamp}")
+                }
+            });
+            let note = item
+                .get("official")
+                .and_then(|v| v.as_bool())
+                .filter(|&b| b)
+                .map(|_| "Official".to_owned());
+
+            entries.push(CuratedSiteEntry {
+                id,
+                source_id: CuratedSourceId::JustIndexManga,
+                slug,
+                name,
+                primary_url,
+                icon_url,
+                rank: Some(rank),
+                is_new: false,
+                is_starred: false,
+                note,
+                positives: Vec::new(),
+                negatives: Vec::new(),
+                mirrors: Vec::new(),
+            });
+        }
+    }
+
+    entries
+}
+
 // --- Mihon index.pb / index.min.json decoding ---
 
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
@@ -1258,7 +2165,9 @@ fn parse_pb_message(bytes: &[u8]) -> HashMap<u32, Vec<PbField<'_>>> {
                 }
                 let slice = &bytes[pos..pos + len];
                 pos += len;
-                map.entry(field_num).or_default().push(PbField::Bytes(slice));
+                map.entry(field_num)
+                    .or_default()
+                    .push(PbField::Bytes(slice));
             }
             5 => {
                 if pos + 4 > bytes.len() {
@@ -1393,9 +2302,7 @@ fn decode_mihon_repo_bytes(raw_bytes: &[u8], repo_url: &str) -> Vec<RepoExtensio
                         format!("{base_repo_url}/{}", s.trim_start_matches('/'))
                     }
                 })
-                .or_else(|| {
-                    (!pkg.is_empty()).then(|| format!("{base_repo_url}/icon/{pkg}.png"))
-                });
+                .or_else(|| (!pkg.is_empty()).then(|| format!("{base_repo_url}/icon/{pkg}.png")));
             out.push(RepoExtensionInfo {
                 pkg,
                 name,
@@ -1411,35 +2318,34 @@ fn decode_mihon_repo_bytes(raw_bytes: &[u8], repo_url: &str) -> Vec<RepoExtensio
 
     // Protobuf index format (`index.pb`).
     let root = parse_pb_message(bytes);
-    let ext_blobs: Vec<&[u8]> = if let Some(PbField::Bytes(ext_list_bytes)) =
-        root.get(&101).and_then(|v| v.first())
-    {
-        let ext_list = parse_pb_message(ext_list_bytes);
-        ext_list
-            .get(&1)
-            .map(|fields| {
-                fields
-                    .iter()
-                    .filter_map(|f| match f {
-                        PbField::Bytes(b) => Some(*b),
-                        PbField::Varint => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        root.get(&1)
-            .map(|fields| {
-                fields
-                    .iter()
-                    .filter_map(|f| match f {
-                        PbField::Bytes(b) => Some(*b),
-                        PbField::Varint => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let ext_blobs: Vec<&[u8]> =
+        if let Some(PbField::Bytes(ext_list_bytes)) = root.get(&101).and_then(|v| v.first()) {
+            let ext_list = parse_pb_message(ext_list_bytes);
+            ext_list
+                .get(&1)
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter_map(|f| match f {
+                            PbField::Bytes(b) => Some(*b),
+                            PbField::Varint => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            root.get(&1)
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter_map(|f| match f {
+                            PbField::Bytes(b) => Some(*b),
+                            PbField::Varint => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
     let mut out = Vec::with_capacity(ext_blobs.len());
     for blob in ext_blobs {
@@ -1952,8 +2858,165 @@ async fn fetch_curated_lists(
         Ok(parsed)
     };
 
-    let (main_json, em_manga, em_manhwa, fmhy) =
-        tokio::join!(main_json_fut, em_manga_fut, em_manhwa_fut, fmhy_fut);
+    let fmhy_non_english_fut = async {
+        let mut zh_entries = Vec::new();
+        let mut jp_entries = Vec::new();
+        let mut md_err: Option<String> = None;
+        match client
+            .get("https://raw.githubusercontent.com/fmhy/edit/main/docs/non-english.md")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => {
+                    zh_entries = parse_fmhy_section_markdown(
+                        &text,
+                        "Manga",
+                        CuratedSourceId::FmhyNonEnglishManga,
+                        false,
+                    );
+                    jp_entries = parse_fmhy_section_markdown(
+                        &text,
+                        "Reading / 読書",
+                        CuratedSourceId::FmhyNonEnglishJapaneseReading,
+                        false,
+                    );
+                }
+                Err(e) => md_err = Some(e.to_string()),
+            },
+            Err(e) => md_err = Some(e.to_string()),
+        }
+
+        if zh_entries.is_empty() || jp_entries.is_empty() {
+            match client
+                .get("https://fmhy.pages.dev/non-english")
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(resp) => {
+                    if let Ok(html) = resp.text().await {
+                        if zh_entries.is_empty() {
+                            zh_entries = parse_fmhy_section_html(
+                                &html,
+                                &["manga"],
+                                CuratedSourceId::FmhyNonEnglishManga,
+                                false,
+                            );
+                        }
+                        if jp_entries.is_empty() {
+                            jp_entries = parse_fmhy_section_html(
+                                &html,
+                                &["reading-読書", "reading-%E8%AA%AD%E6%9B%B8"],
+                                CuratedSourceId::FmhyNonEnglishJapaneseReading,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = match md_err {
+                        Some(m) => format!("Markdown: {m} | HTML: {e}"),
+                        None => e.to_string(),
+                    };
+                    let zh_res = if zh_entries.is_empty() {
+                        Err(anyhow!("{msg}"))
+                    } else {
+                        Ok(zh_entries)
+                    };
+                    let jp_res = if jp_entries.is_empty() {
+                        Err(anyhow!("{msg}"))
+                    } else {
+                        Ok(jp_entries)
+                    };
+                    return (zh_res, jp_res);
+                }
+            }
+        }
+
+        let zh_res = if zh_entries.is_empty() {
+            Err(anyhow!("No entries parsed from FMHY non-english #manga"))
+        } else {
+            Ok(zh_entries)
+        };
+        let jp_res = if jp_entries.is_empty() {
+            Err(anyhow!(
+                "No entries parsed from FMHY non-english #reading-読書"
+            ))
+        } else {
+            Ok(jp_entries)
+        };
+        (zh_res, jp_res)
+    };
+
+    let claras_fut = async {
+        let html = client
+            .get("https://clarasguide.valeena.workers.dev/Guides/rawmangaz/")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())?
+            .text()
+            .await?;
+        let parsed = parse_claras_guide_rawmangaz_html(&html);
+        if parsed.is_empty() {
+            bail!("No entries parsed from Clara's Guide rawmangaz");
+        }
+        Ok::<Vec<CuratedSiteEntry>, anyhow::Error>(parsed)
+    };
+
+    let wotaku_fut = async {
+        if let Ok(resp) = client
+            .get("https://raw.githubusercontent.com/wotakumoe/Wotaku/main/src/content/websites.md")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            && let Ok(text) = resp.text().await
+        {
+            let parsed = parse_wotaku_manga_markdown(&text);
+            if !parsed.is_empty() {
+                return Ok::<Vec<CuratedSiteEntry>, anyhow::Error>(parsed);
+            }
+        }
+        let html = client
+            .get("https://wotaku.wiki/websites")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())?
+            .text()
+            .await?;
+        let parsed = parse_wotaku_manga_html(&html);
+        if parsed.is_empty() {
+            bail!("No entries parsed from Wotaku #manga");
+        }
+        Ok(parsed)
+    };
+
+    let justindex_fut = async {
+        let html = client
+            .get("https://justindex.cc/section/manga")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())?
+            .text()
+            .await?;
+        let parsed = parse_justindex_manga_html(&html);
+        if parsed.is_empty() {
+            bail!("No entries parsed from JustIndex /section/manga");
+        }
+        Ok::<Vec<CuratedSiteEntry>, anyhow::Error>(parsed)
+    };
+
+    let (main_json, em_manga, em_manhwa, fmhy, (fmhy_zh, fmhy_jp), claras, wotaku, justindex) = tokio::join!(
+        main_json_fut,
+        em_manga_fut,
+        em_manhwa_fut,
+        fmhy_fut,
+        fmhy_non_english_fut,
+        claras_fut,
+        wotaku_fut,
+        justindex_fut
+    );
 
     let mut entries = Vec::new();
     match em_manga {
@@ -1984,6 +3047,41 @@ async fn fetch_curated_lists(
         Ok(list) => entries.extend(list),
         Err(e) => errors.push(SourceErrorItem {
             source_id: CuratedSourceId::FmhyMangaStars,
+            message: e.to_string(),
+        }),
+    }
+    match fmhy_zh {
+        Ok(list) => entries.extend(list),
+        Err(e) => errors.push(SourceErrorItem {
+            source_id: CuratedSourceId::FmhyNonEnglishManga,
+            message: e.to_string(),
+        }),
+    }
+    match fmhy_jp {
+        Ok(list) => entries.extend(list),
+        Err(e) => errors.push(SourceErrorItem {
+            source_id: CuratedSourceId::FmhyNonEnglishJapaneseReading,
+            message: e.to_string(),
+        }),
+    }
+    match claras {
+        Ok(list) => entries.extend(list),
+        Err(e) => errors.push(SourceErrorItem {
+            source_id: CuratedSourceId::ClarasGuideRawMangaz,
+            message: e.to_string(),
+        }),
+    }
+    match wotaku {
+        Ok(list) => entries.extend(list),
+        Err(e) => errors.push(SourceErrorItem {
+            source_id: CuratedSourceId::WotakuManga,
+            message: e.to_string(),
+        }),
+    }
+    match justindex {
+        Ok(list) => entries.extend(list),
+        Err(e) => errors.push(SourceErrorItem {
+            source_id: CuratedSourceId::JustIndexManga,
             message: e.to_string(),
         }),
     }
@@ -2099,11 +3197,62 @@ async fn fetch_github_commits(
 pub async fn fetch_all_upstream_commits() -> Result<Vec<ExtensionUpstreamCommit>> {
     let client = github_client()?;
     let targets: &[(&str, &str, Option<&str>, bool, bool)] = &[
-        ("koharu-rs/extensions", "Koharu Built-in Extensions", None, false, true),
-        ("fmhy/edit", "FMHY Reading (#Manga)", Some("docs/reading.md"), true, false),
-        ("keiyoushi/extensions", "keiyoushi/extensions", None, false, false),
-        ("mojuru/cursed-manga-repo", "mojuru/cursed-manga-repo", None, false, false),
-        ("FelipeGFA/extensoes", "FelipeGFA/extensoes", None, false, false),
+        (
+            "koharu-rs/extensions",
+            "Koharu Built-in Extensions",
+            None,
+            false,
+            true,
+        ),
+        (
+            "fmhy/edit",
+            "FMHY Reading (#Manga)",
+            Some("docs/reading.md"),
+            true,
+            false,
+        ),
+        (
+            "fmhy/edit",
+            "FMHY Non-English (Manga & 読書)",
+            Some("docs/non-english.md"),
+            true,
+            false,
+        ),
+        (
+            "wotakumoe/Wotaku",
+            "Wotaku Wiki (Websites)",
+            Some("src/content/websites.md"),
+            false,
+            false,
+        ),
+        (
+            "keiyoushi/extensions",
+            "keiyoushi/extensions",
+            None,
+            false,
+            false,
+        ),
+        (
+            "mojuru/cursed-manga-repo",
+            "mojuru/cursed-manga-repo",
+            None,
+            false,
+            false,
+        ),
+        (
+            "FelipeGFA/extensoes",
+            "FelipeGFA/extensoes",
+            None,
+            false,
+            false,
+        ),
+        (
+            "itsme-arty/its-me-extensions-repo",
+            "itsme-arty/its-me-extensions-repo",
+            None,
+            false,
+            false,
+        ),
     ];
     let futs = targets
         .iter()
@@ -2136,12 +3285,13 @@ pub async fn fetch_fmhy_commit_manga_diff(sha: &str) -> Result<String> {
         .cloned()
         .unwrap_or_default();
     for file in files {
-        if file.get("filename").and_then(|v| v.as_str()) == Some("docs/reading.md") {
+        let filename = file.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+        if filename == "docs/reading.md" || filename == "docs/non-english.md" {
             let patch = file.get("patch").and_then(|v| v.as_str()).unwrap_or("");
             return Ok(extract_manga_lines_from_patch(patch));
         }
     }
-    Ok("No diff lines found for docs/reading.md in this commit.".to_owned())
+    Ok("No diff lines found for FMHY reading/non-english docs in this commit.".to_owned())
 }
 
 fn extract_manga_lines_from_patch(patch: &str) -> String {
@@ -2184,7 +3334,11 @@ fn extract_manga_lines_from_patch(patch: &str) -> String {
     if interesting.is_empty() {
         "This commit updated other sections of docs/reading.md (no # Manga changes).".to_owned()
     } else {
-        interesting.into_iter().take(60).collect::<Vec<_>>().join("\n")
+        interesting
+            .into_iter()
+            .take(60)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -2467,32 +3621,34 @@ fn build_report(
                     hits.push(site.name.clone());
                 }
                 let key = format!("koharu:{}", ext.id());
-                matches_by_key.entry(key.clone()).or_insert_with(|| MatchedExtensionRecord {
-                    stable_key: key,
-                    pkg_name: Some(format!("koharu.builtin.{}", ext.id())),
-                    source_id: Some(ext.id().to_owned()),
-                    name: format!("{} (Koharu Built-in)", ext.name()),
-                    lang: "built-in".to_owned(),
-                    base_url: Some(site.primary_url.clone()),
-                    icon_url: site.icon_url.clone(),
-                    repo_url: Some("https://github.com/koharu-rs/extensions".to_owned()),
-                    installed_version: Some(
-                        pinned_koharu_extensions_rev()
-                            .chars()
-                            .take(7)
-                            .collect::<String>(),
-                    ),
-                    latest_version: koharu_commits.first().map(|c| c.short_sha.clone()),
-                    is_installed: true,
-                    has_update: false,
-                    is_removed_from_repo: false,
-                    is_builtin_koharu: true,
-                    matched_via: "koharu-builtin".to_owned(),
-                    matched_url: Some(url_str.to_owned()),
-                    domain_drifted: false,
-                    curated_site_name: Some(site.name.clone()),
-                    curated_source_id: Some(site.source_id),
-                });
+                matches_by_key
+                    .entry(key.clone())
+                    .or_insert_with(|| MatchedExtensionRecord {
+                        stable_key: key,
+                        pkg_name: Some(format!("koharu.builtin.{}", ext.id())),
+                        source_id: Some(ext.id().to_owned()),
+                        name: format!("{} (Koharu Built-in)", ext.name()),
+                        lang: "built-in".to_owned(),
+                        base_url: Some(site.primary_url.clone()),
+                        icon_url: site.icon_url.clone(),
+                        repo_url: Some("https://github.com/koharu-rs/extensions".to_owned()),
+                        installed_version: Some(
+                            pinned_koharu_extensions_rev()
+                                .chars()
+                                .take(7)
+                                .collect::<String>(),
+                        ),
+                        latest_version: koharu_commits.first().map(|c| c.short_sha.clone()),
+                        is_installed: true,
+                        has_update: false,
+                        is_removed_from_repo: false,
+                        is_builtin_koharu: true,
+                        matched_via: "koharu-builtin".to_owned(),
+                        matched_url: Some(url_str.to_owned()),
+                        domain_drifted: false,
+                        curated_site_name: Some(site.name.clone()),
+                        curated_source_id: Some(site.source_id),
+                    });
             }
         }
 
@@ -2614,8 +3770,8 @@ fn build_report(
         }
 
         let prev_site = prev_sites_by_id.get(site.id.as_str()).copied();
-        let has_prev_for_source = previous
-            .is_some_and(|p| p.sites.iter().any(|s| s.source_id == site.source_id));
+        let has_prev_for_source =
+            previous.is_some_and(|p| p.sites.iter().any(|s| s.source_id == site.source_id));
         let is_newly_added = has_prev_for_source && prev_site.is_none();
         if is_newly_added {
             new_since_last += 1;
@@ -3127,8 +4283,11 @@ fn compute_snapshot_changes(
         }
     }
 
-    let prev_exts: HashMap<&str, &SnapshotExtensionRecord> =
-        prev.extensions.iter().map(|e| (e.key.as_str(), e)).collect();
+    let prev_exts: HashMap<&str, &SnapshotExtensionRecord> = prev
+        .extensions
+        .iter()
+        .map(|e| (e.key.as_str(), e))
+        .collect();
     let curr_exts: HashMap<&str, &SnapshotExtensionRecord> =
         current_exts.iter().map(|e| (e.key.as_str(), e)).collect();
 
@@ -3145,7 +4304,11 @@ fn compute_snapshot_changes(
                 url: ext.base_url.clone(),
                 source_id: None,
             }),
-            Some(old) if !ext.version.is_empty() && !old.version.is_empty() && old.version != ext.version => {
+            Some(old)
+                if !ext.version.is_empty()
+                    && !old.version.is_empty()
+                    && old.version != ext.version =>
+            {
                 changes.push(HistoryChangeItem {
                     kind: "ext_updated".to_owned(),
                     title: format!("Updated: {}", ext.name),
@@ -3157,8 +4320,11 @@ fn compute_snapshot_changes(
             Some(old)
                 if ext.latest_version.is_some()
                     && ext.latest_version != old.latest_version
-                    && compare_versions(&ext.version, ext.latest_version.as_deref().unwrap_or(""))
-                        .is_lt() =>
+                    && compare_versions(
+                        &ext.version,
+                        ext.latest_version.as_deref().unwrap_or(""),
+                    )
+                    .is_lt() =>
             {
                 changes.push(HistoryChangeItem {
                     kind: "ext_update_detected".to_owned(),
@@ -3266,9 +4432,7 @@ pub fn trigger_anymex_extension_action(
                     ok: true,
                     message: format!(
                         "Sent '{clean_action}'{} to Better AnymeX",
-                        pkg_name
-                            .map(|p| format!(" ({p})"))
-                            .unwrap_or_default()
+                        pkg_name.map(|p| format!(" ({p})")).unwrap_or_default()
                     ),
                     delegated_to_anymex: true,
                 });
@@ -3313,10 +4477,7 @@ pub fn trigger_anymex_extension_action(
                     url: None,
                     source_id: None,
                 }],
-                sites: history
-                    .first()
-                    .map(|h| h.sites.clone())
-                    .unwrap_or_default(),
+                sites: history.first().map(|h| h.sites.clone()).unwrap_or_default(),
                 extensions: history
                     .first()
                     .map(|h| {
@@ -3383,7 +4544,10 @@ pub async fn update_koharu_builtin_extensions_rev() -> Result<BuiltinUpdateResul
             updated: false,
             previous_rev: previous_rev.clone(),
             new_rev: latest.sha.clone(),
-            message: format!("Built-in koharu-extensions is already at {}", latest.short_sha),
+            message: format!(
+                "Built-in koharu-extensions is already at {}",
+                latest.short_sha
+            ),
         });
     }
 
@@ -3598,7 +4762,8 @@ mod tests {
             pixiv
                 .matches
                 .iter()
-                .any(|m| m.pkg_name.as_deref() == Some("eu.kanade.tachiyomi.extension.ja.pixivcomic"))
+                .any(|m| m.pkg_name.as_deref()
+                    == Some("eu.kanade.tachiyomi.extension.ja.pixivcomic"))
         );
         assert!(
             !pixiv
@@ -3684,5 +4849,102 @@ mod tests {
             report.unlisted[0].extension.installed_version.as_deref(),
             Some("1.6.70")
         );
+    }
+
+    #[test]
+    fn parses_additional_curated_sources() {
+        let fmhy_non_en = r#"
+# ► Chinese / 中文
+
+## ▷ Manga
+
+* [AC.QQ](https://ac.qq.com/) - Manga
+* [DM5](https://www.dm5.com/), [2](https://tel.1kkk.com/) - Manga / Manhua
+
+# ► Japanese / 日本語
+
+## ▷ Reading / 読書
+
+* 🌐 **[Rawmangaz](https://clarasguide.valeena.workers.dev/Guides/rawmangaz/)** - List of Raw Manga Sites
+* [DLRaw](https://dlraw.app/), [2](https://manga-zip.my/), [3](https://manga-zip.is/) - Manga
+* [Rawkuma](https://rawkuma.com/) - Manga
+"#;
+        let zh = parse_fmhy_section_markdown(
+            fmhy_non_en,
+            "Manga",
+            CuratedSourceId::FmhyNonEnglishManga,
+            false,
+        );
+        assert_eq!(zh.len(), 2);
+        assert_eq!(zh[0].name, "AC.QQ");
+        assert_eq!(zh[1].active_mirrors().len(), 1);
+
+        let jp = parse_fmhy_section_markdown(
+            fmhy_non_en,
+            "Reading / 読書",
+            CuratedSourceId::FmhyNonEnglishJapaneseReading,
+            false,
+        );
+        assert_eq!(jp.len(), 2);
+        assert_eq!(jp[0].name, "DLRaw");
+        assert_eq!(jp[0].active_mirrors().len(), 2);
+
+        let clara_html = r#"
+<main>
+  <h3 id="manga-zip-family">Manga-Zip Family</h3>
+  <ul>
+    <li><strong><a href="https://manga-zip.is">Manga-Zip.is</a></strong></li>
+    <li><a href="https://manga-zip.info">Manga-Zip.info</a></li>
+  </ul>
+  <h3 id="individual-sites">Individual Sites</h3>
+  <ul>
+    <li><strong><a href="https://rawkuma.com">Rawkuma.com</a></strong></li>
+  </ul>
+  <h2 id="credits">Credits</h2>
+  <ul><li><a href="https://notbyai.fyi">Not By AI</a></li></ul>
+</main>
+"#;
+        let clara = parse_claras_guide_rawmangaz_html(clara_html);
+        assert_eq!(clara.len(), 2);
+        assert_eq!(clara[0].name, "Manga-Zip");
+        assert_eq!(clara[0].active_mirrors().len(), 1);
+        assert_eq!(clara[1].name, "Rawkuma.com");
+
+        let wotaku_md = r#"
+## Manga
+
+== Online
+| Websites | Library |
+|----------|---------|
+| [MangaDot](https://mangadot.net/) [:alt:](https://mangadot.to/) | ==l:mangadotnet== |
+| [Comix](https://comix.li/) ==m:https://comix.name/== | ==l:comix== |
+
+== Download
+- [Nyaa](https://nyaa.si/)
+
+== Legal
+| Category | Websites | Payment |
+| :--- | :--- | :--- |
+| **Chapter** | [Manga Plus](https://mangaplus.shueisha.co.jp/) | :free: |
+
+## Anime
+"#;
+        let wotaku = parse_wotaku_manga_markdown(wotaku_md);
+        assert_eq!(wotaku.len(), 3);
+        assert_eq!(wotaku[0].name, "MangaDot");
+        assert_eq!(wotaku[0].active_mirrors().len(), 1);
+        assert_eq!(wotaku[1].name, "Comix");
+        assert_eq!(wotaku[1].active_mirrors().len(), 1);
+        assert_eq!(wotaku[2].note.as_deref(), Some("Legal"));
+
+        let justindex_html = r#"<script>self.__next_f.push([1,"{\"entries\":[{\"id\":815,\"slug\":\"mangaball\",\"name\":\"MangaBall\",\"host\":\"mangaball.com\",\"stamp\":\"1796099848\",\"category_slug\":\"manga\",\"official\":false,\"graveyard\":null},{\"id\":820,\"slug\":\"kagane\",\"name\":\"Kagane\",\"host\":\"kagane.moe\",\"stamp\":\"1797606160\",\"category_slug\":\"manga\",\"official\":false,\"graveyard\":null}],\"graveyard\":[{\"id\":877,\"slug\":\"bato-to\",\"name\":\"Bato.to\",\"host\":\"bato.to\",\"category_slug\":\"manga\",\"graveyard\":{\"date\":\"2026-01-18\"}}]}"])</script>"#;
+        let justindex = parse_justindex_manga_html(justindex_html);
+        assert_eq!(justindex.len(), 2);
+        assert_eq!(justindex[0].primary_url, "https://mangaball.com");
+        assert_eq!(
+            justindex[0].icon_url.as_deref(),
+            Some("https://justindex.cc/api/icon/mangaball?v=1796099848")
+        );
+        assert_eq!(justindex[1].primary_url, "https://kagane.moe");
     }
 }

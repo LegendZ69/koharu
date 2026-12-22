@@ -103,6 +103,20 @@ pub(crate) fn best() -> Option<&'static Gpu> {
     gpus().first().filter(|gpu| gpu.status == Status::Usable)
 }
 
+/// The GPU the runtime starts on given an optional user-selected device name
+/// (e.g. `CUDA0`, `MTL0`). Falls back to [`best`] when `preferred` is `None` or
+/// no matching usable GPU is present.
+pub(crate) fn select(preferred: Option<&str>) -> Option<&'static Gpu> {
+    if let Some(name) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(gpu) = gpus()
+            .iter()
+            .find(|gpu| gpu.status == Status::Usable && gpu.device.name.eq_ignore_ascii_case(name))
+    {
+        return Some(gpu);
+    }
+    best()
+}
+
 /// Every GPU each probe finds.
 fn probe() -> Vec<Candidate> {
     let mut candidates = Vec::new();

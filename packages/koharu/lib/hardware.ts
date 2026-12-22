@@ -4,10 +4,14 @@ import type { Gpu, Memory, Reason, Status } from '@koharu/ipc/protocol'
 
 import i18n, { cldrLocales } from './i18n'
 
-/** The GPUs worth listing: the one the runtime started on or failed to, and those it can't use.
- * One it could use but passed over leaves nothing to do, as the runtime takes the best. */
+/** The GPUs worth listing in compact status popovers: active/failed and unusable ones. */
 export function listedGpus(gpus: Gpu[]): Gpu[] {
   return gpus.filter((gpu) => gpu.status.kind !== 'usable')
+}
+
+/** Whether a GPU can be selected for model execution. */
+export function isSelectableGpu(gpu: Gpu): boolean {
+  return gpu.status.kind === 'running' || gpu.status.kind === 'usable'
 }
 
 /** Whether the runtime had a GPU to start on, whether or not it started. */

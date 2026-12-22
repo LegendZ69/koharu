@@ -1,6 +1,7 @@
 //! Gets Koharu ready to run models on this machine's GPU.
 
 mod awake;
+mod config;
 mod device;
 mod hardware;
 mod huggingface;
@@ -19,6 +20,11 @@ use anyhow::Context;
 use tokio::sync::OnceCell;
 
 pub use awake::{Awake, keep_awake};
+pub use config::{
+    DEFAULT_MAX_IN_FLIGHT_PAGES, DEFAULT_MODEL_KEEP_ALIVE_SECS, HardwareCapabilities,
+    HardwareConfig, capabilities, default_llm_threads, hardware_config, logical_cores,
+    physical_cores, record_startup_hardware,
+};
 pub use device::{Backend, Device, Memory};
 pub use hardware::{Gpu, Reason, Status};
 pub use huggingface::Repository;
@@ -45,13 +51,24 @@ pub fn root() -> Option<&'static Path> {
 
 static DEVICE: OnceCell<Device> = OnceCell::const_new();
 
-/// Where every model runs: the best GPU, once what it needs is downloaded and
-/// loaded. Every caller shares that start, and a failed one is tried again on
-/// the next call.
+/// The device name currently initialized (or selected to initialize on).
+#[must_use]
+pub fn active_device_name() -> Option<String> {
+    if let Some(device) = DEVICE.get() {
+        return Some(device.name.clone());
+    }
+    let preferred = hardware_config().device;
+    hardware::select(preferred.as_deref()).map(|gpu| gpu.device.name.clone())
+}
+
+/// Where every model runs: the user-selected GPU (or the best GPU by default),
+/// once what it needs is downloaded and loaded. Every caller shares that start,
+/// and a failed one is tried again on the next call.
 pub async fn device() -> anyhow::Result<&'static Device> {
     DEVICE
         .get_or_try_init(|| async {
-            let gpu = hardware::best().context("GPU is not available")?;
+            let preferred = hardware_config().device;
+            let gpu = hardware::select(preferred.as_deref()).context("GPU is not available")?;
             let device = packages::start(&gpu.device)
                 .await
                 .with_context(|| format!("{} can't be used", gpu.device.description))?;
@@ -62,16 +79,26 @@ pub async fn device() -> anyhow::Result<&'static Device> {
 }
 
 /// Every GPU the probes found, best first, once the runtime started on the
-/// best or failed to: that one running or failed, then the rest, usable or
-/// not. A failed start is tried again, as `device` tries it.
+/// selected GPU or failed to: that one running or failed, then the rest, usable
+/// or not. A failed start is tried again, as `device` tries it.
 pub async fn hardware() -> Vec<Gpu> {
     let start = device().await;
     let mut gpus = hardware::gpus().to_vec();
-    // The runtime starts on the first, `hardware::best`.
-    if let Some(best) = gpus.first_mut().filter(|gpu| gpu.status == Status::Usable) {
-        best.status = match start {
+    let target_name = match &start {
+        Ok(device) => Some(device.name.clone()),
+        Err(_) => {
+            let preferred = hardware_config().device;
+            hardware::select(preferred.as_deref()).map(|gpu| gpu.device.name.clone())
+        }
+    };
+    if let Some(target_name) = target_name
+        && let Some(selected) = gpus
+            .iter_mut()
+            .find(|gpu| gpu.status == Status::Usable && gpu.device.name == target_name)
+    {
+        selected.status = match start {
             Ok(device) => {
-                best.device = device.clone();
+                selected.device = device.clone();
                 Status::Running {
                     memory: device.memory(),
                 }

@@ -35,6 +35,19 @@ function makeDefaults(): Preferences {
     renderer: {},
     agent: { model: null, reasoning: null },
     providers: {},
+    hardware: {
+      device: null,
+      rayon_threads: null,
+      tokio_worker_threads: null,
+      tokio_max_blocking_threads: null,
+      torch_threads: null,
+      llm_threads: null,
+      max_in_flight_pages: null,
+      model_keep_alive_secs: null,
+      flush_gpu_cache_after_stage: false,
+      cudnn_enabled: null,
+      cudnn_benchmark: false,
+    },
   }
 }
 
@@ -53,6 +66,34 @@ function renderSettings(
   })
   vi.spyOn(commands, 'listModels').mockResolvedValue([])
   vi.spyOn(commands, 'listVendors').mockResolvedValue(vendors)
+  vi.spyOn(commands, 'getHardware').mockResolvedValue([
+    {
+      device: {
+        name: 'MTL0',
+        index: 0,
+        description: 'Apple M5 Pro',
+        backend: { kind: 'metal' },
+        integrated: true,
+      },
+      status: {
+        kind: 'running',
+        memory: { free: 16 * 1024 ** 3, total: 18 * 1024 ** 3 },
+      },
+    },
+  ])
+  vi.spyOn(commands, 'getHardwareCapabilities').mockResolvedValue({
+    logical_cores: 14,
+    physical_cores: 14,
+    performance_cores: 10,
+    default_llm_threads: 8,
+    default_max_in_flight_pages: 3,
+    default_model_keep_alive_secs: 300,
+    active_device: 'MTL0',
+    startup_device: null,
+    startup_rayon_threads: null,
+    startup_tokio_worker_threads: null,
+    startup_tokio_max_blocking_threads: null,
+  })
   vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
   vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
   queryClient.setQueryData(preferencesKey, prefs)
@@ -317,5 +358,61 @@ describe('ResourceMonitor outside click dismissal', () => {
     expect(await screen.findByText('System resources')).toBeInTheDocument()
     fireEvent(window, new Event('blur'))
     await waitFor(() => expect(screen.queryByText('System resources')).not.toBeInTheDocument())
+  })
+})
+
+describe('HardwarePreferences customization and upstream defaults', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'hardware' })
+  })
+
+  it('defaults to upstream koharu-rs/koharu settings, allows applying Cooler preset, and resets cleanly', async () => {
+    const user = userEvent.setup()
+    const saveSpy = vi.spyOn(commands, 'savePreferences').mockImplementation(async (prefs) => prefs)
+    renderSettings()
+
+    expect(await screen.findByRole('heading', { name: 'Hardware' })).toBeInTheDocument()
+    expect(await screen.findByText('Apple M5 Pro')).toBeInTheDocument()
+    expect(screen.getByText('Automatic (Best GPU)')).toBeInTheDocument()
+
+    // Apply Balanced / Cooler (P-cores) preset
+    await user.click(screen.getByRole('button', { name: 'Balanced / Cooler (P-cores)' }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: 8,
+            tokio_worker_threads: 6,
+            tokio_max_blocking_threads: 16,
+            torch_threads: 8,
+            llm_threads: 8,
+          }),
+        }),
+      ),
+    )
+
+    // Restart notice appears because startup-only thread pools changed
+    expect(await screen.findByText(/take effect after restarting Koharu/i)).toBeInTheDocument()
+
+    // Reset back to upstream koharu-rs/koharu defaults
+    await user.click(screen.getByRole('button', { name: 'Koharu Defaults (upstream)' }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            device: null,
+            rayon_threads: null,
+            tokio_worker_threads: null,
+            tokio_max_blocking_threads: null,
+            torch_threads: null,
+            llm_threads: null,
+            max_in_flight_pages: null,
+            model_keep_alive_secs: null,
+            flush_gpu_cache_after_stage: false,
+          }),
+        }),
+      ),
+    )
   })
 })
