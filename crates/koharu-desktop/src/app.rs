@@ -1182,6 +1182,7 @@ fn event_run(event: &PipelineEvent) -> RunId {
         | PipelineEvent::Finished { run, .. }
         | PipelineEvent::Failed { run, .. }
         | PipelineEvent::StageFailed { run, .. }
+        | PipelineEvent::StageRetrying { run, .. }
         | PipelineEvent::StageRetried { run, .. }
         | PipelineEvent::Ended { run, .. } => run,
     }

@@ -37,6 +37,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use http::{Http, SignIn, reqwest};
+pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
 
 /// The vendors Koharu lists models from, by rig's names.
 pub const VENDORS: &[&str] = &[

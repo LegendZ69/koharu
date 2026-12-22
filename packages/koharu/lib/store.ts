@@ -245,6 +245,14 @@ export interface BatchTelemetry {
   resources: ResourceSample | null
 }
 
+export interface StageRetryStatus {
+  attempt: number
+  status: number | null
+  retryAt: number
+  waitMs: number
+  reason: string
+}
+
 export interface StageTelemetry {
   total: number
   completed: number
@@ -253,6 +261,7 @@ export interface StageTelemetry {
   active: number
   halted: boolean
   error: string | null
+  retrying: StageRetryStatus | null
   elapsedMs: number
   queueWaitMs: number
   inferenceMs: number
@@ -677,6 +686,7 @@ function emptyStageTelemetry(total: number): StageTelemetry {
     active: 0,
     halted: false,
     error: null,
+    retrying: null,
     elapsedMs: 0,
     queueWaitMs: 0,
     inferenceMs: 0,
@@ -789,9 +799,15 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
           active[key] = { ...active[key], batchId: event.batch_id, startedAt }
         }
       }
+      const prevStage = current.stageStats[event.stage]
+      const stageStats =
+        prevStage?.retrying != null
+          ? { ...current.stageStats, [event.stage]: { ...prevStage, retrying: null } }
+          : current.stageStats
       return {
         ...current,
         active,
+        stageStats,
         batches: [...current.batches.filter((b) => b.batchId !== event.batch_id), batch],
       }
     }
@@ -818,6 +834,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
       const nextStage: StageTelemetry = {
         ...prevStage,
+        retrying: null,
         tokens: addTokens(prevStage.tokens, event.tokens),
         peakRamBytes: maxOpt(prevStage.peakRamBytes, event.resources?.ram_bytes),
         peakVramBytes: maxOpt(prevStage.peakVramBytes, event.resources?.vram_bytes),
@@ -905,6 +922,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         completed: prevStage.completed + (skipped ? 0 : 1),
         skipped: prevStage.skipped + (skipped ? 1 : 0),
         active: Math.max(0, prevStage.active - (activeEntry ? 1 : 0)),
+        retrying: null,
         elapsedMs: prevStage.elapsedMs + elapsedMs,
         queueWaitMs: prevStage.queueWaitMs + queueWaitMs,
         inferenceMs: prevStage.inferenceMs + inferenceMs,
@@ -961,6 +979,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         ...prevStage,
         failed: prevStage.failed + 1,
         active: Math.max(0, prevStage.active - (activeEntry ? 1 : 0)),
+        retrying: null,
         elapsedMs: prevStage.elapsedMs + elapsedMs,
       }
       const prevPage = current.pageStats[event.page] ?? emptyPageTelemetry(event.page)
@@ -1011,11 +1030,29 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         active: 0,
         halted: true,
         error: event.reason,
+        retrying: null,
       }
       return {
         ...failed(current, event),
         active,
         haltedSteps: current.haltedSteps + event.dropped_steps,
+        stageStats: { ...current.stageStats, [event.stage]: nextStage },
+      }
+    }
+    case 'stage_retrying': {
+      const prevStage = current.stageStats[event.stage] ?? emptyStageTelemetry(current.pages.length)
+      const nextStage: StageTelemetry = {
+        ...prevStage,
+        retrying: {
+          attempt: event.attempt,
+          status: event.status ?? null,
+          retryAt: event.retry_at_ms,
+          waitMs: event.wait_ms,
+          reason: event.reason,
+        },
+      }
+      return {
+        ...current,
         stageStats: { ...current.stageStats, [event.stage]: nextStage },
       }
     }
@@ -1026,6 +1063,7 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
         failed: Math.max(0, prevStage.failed - event.retried_failed),
         halted: false,
         error: null,
+        retrying: null,
       }
       const stageStats: Partial<Record<Stage, StageTelemetry>> = {
         ...current.stageStats,
@@ -1079,7 +1117,8 @@ function fold(job: Job | undefined, event: PipelineEvent): Job {
       // never show stuck pulsing dots or spinning loaders.
       const stageStats: Partial<Record<Stage, StageTelemetry>> = {}
       for (const [stage, stat] of Object.entries(ended.stageStats) as [Stage, StageTelemetry][]) {
-        stageStats[stage] = stat.active > 0 ? { ...stat, active: 0 } : stat
+        stageStats[stage] =
+          stat.active > 0 || stat.retrying !== null ? { ...stat, active: 0, retrying: null } : stat
       }
       const batches = ended.batches.map((batch): BatchTelemetry => {
         if (batch.state !== 'running') return batch

@@ -5620,6 +5620,7 @@ dependencies = [
  "bytesize",
  "clap",
  "fs-err",
+ "http",
  "icu_experimental",
  "icu_locale",
  "icu_locale_core",

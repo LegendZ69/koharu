@@ -37,22 +37,18 @@ pub(super) async fn sign_in(prompt: impl Fn(SignInPrompt) + Send + Sync + 'stati
             code: Some(code.user_code),
         });
     }))
-    .sign_in(
-        &Http::default(),
-        SignInMethod::Browser,
-        |asked| match asked {
-            auth::SignInPrompt::Browser(page) => prompt(SignInPrompt {
-                url: page.authorize_url,
-                opened: page.browser_launched,
-                code: None,
-            }),
-            auth::SignInPrompt::BrowserUnavailable(reason) => {
-                tracing::info!(
-                    "ChatGPT's browser sign-in can't listen, so a device code follows: {reason}"
-                );
-            }
-        },
-    )
+    .sign_in(&Http::auth(), SignInMethod::Browser, |asked| match asked {
+        auth::SignInPrompt::Browser(page) => prompt(SignInPrompt {
+            url: page.authorize_url,
+            opened: page.browser_launched,
+            code: None,
+        }),
+        auth::SignInPrompt::BrowserUnavailable(reason) => {
+            tracing::info!(
+                "ChatGPT's browser sign-in can't listen, so a device code follows: {reason}"
+            );
+        }
+    })
     .await?;
     Ok(())
 }
@@ -60,7 +56,7 @@ pub(super) async fn sign_in(prompt: impl Fn(SignInPrompt) + Send + Sync + 'stati
 /// Signs out: ChatGPT revokes the tokens, and the record is deleted.
 pub(super) async fn sign_out() -> Result<()> {
     authenticator(DeviceCodeHandler::default())
-        .sign_out(&Http::default())
+        .sign_out(&Http::auth())
         .await?;
     Ok(())
 }
@@ -102,7 +98,7 @@ pub(super) async fn models(client: &reqwest::Client) -> Result<Vec<ModelSpec>> {
         return Ok(Vec::new());
     }
     let context = authenticator(DeviceCodeHandler::default())
-        .auth_context(&Http::default())
+        .auth_context(&Http::auth())
         .await?;
     // Codex sends its own release as `client_version`, which the list requires,
     // and the list offers only the models that release can drive, so this

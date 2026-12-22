@@ -143,6 +143,19 @@ pub enum Event {
         reason: String,
         dropped_steps: usize,
     },
+    /// A stage request hit a transient limit (such as HTTP 429 rate limiting)
+    /// and is backing off before retrying automatically.
+    StageRetrying {
+        run: RunId,
+        stage: Stage,
+        batch_id: Option<u64>,
+        pages: Vec<PageId>,
+        attempt: u32,
+        status: Option<u16>,
+        retry_at_ms: u64,
+        wait_ms: u64,
+        reason: String,
+    },
     /// A halted stage inside a live run was resumed in-place from its failed
     /// and remaining pages without restarting independent stages.
     StageRetried {
@@ -294,6 +307,7 @@ impl Events {
         | Event::Finished { run, .. }
         | Event::Failed { run, .. }
         | Event::StageFailed { run, .. }
+        | Event::StageRetrying { run, .. }
         | Event::StageRetried { run, .. }
         | Event::Ended { run, .. }) = &event;
         {
@@ -362,6 +376,7 @@ impl Events {
                 Event::StageFailed { stage, reason, .. } => {
                     tracing::warn!("stage {stage} stopped: {reason}");
                 }
+                Event::StageRetrying { .. } => {}
                 Event::StageRetried { stage, pages, .. } => {
                     tracing::info!("stage {stage} retried ({} pages)", pages.len());
                 }
@@ -384,7 +399,20 @@ impl Events {
                     }
                 }
             }
-            record.events.push(event.clone());
+            // Coalesce consecutive retry updates for the same stage so extended
+            // rate-limit backoffs never grow a run's event history unboundedly.
+            if let Event::StageRetrying { stage, .. } = &event
+                && matches!(
+                    record.events.last(),
+                    Some(Event::StageRetrying { stage: prev, .. }) if prev == stage
+                )
+            {
+                if let Some(last) = record.events.last_mut() {
+                    *last = event.clone();
+                }
+            } else {
+                record.events.push(event.clone());
+            }
         }
         // No one listening isn't a failure.
         let _ = self.sender.send(event);

@@ -164,6 +164,19 @@ async fn main() -> Result<()> {
             Event::StageFailed { stage, reason, .. } => {
                 println!("{elapsed:7.1}s stage {stage} stopped: {reason}")
             }
+            Event::StageRetrying {
+                stage,
+                attempt,
+                status,
+                wait_ms,
+                ..
+            } => {
+                let code = status.map_or_else(String::new, |s| format!(" ({s})"));
+                println!(
+                    "{elapsed:7.1}s stage {stage} retrying{code} attempt {attempt} in {:.1}s",
+                    wait_ms as f64 / 1000.0
+                )
+            }
             Event::StageRetried { stage, pages, .. } => {
                 println!(
                     "{elapsed:7.1}s stage {stage} retried ({} pages)",

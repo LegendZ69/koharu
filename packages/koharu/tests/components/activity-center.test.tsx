@@ -346,4 +346,73 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(retry).toHaveBeenCalledWith(33))
     expect(useKoharuStore.getState().jobs['33']?.state).toBe('running')
   })
+
+  it('shows a live 429 auto-retry banner and stage badge while backing off, then clears on success', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-22T03:00:00.000Z'))
+    try {
+      const now = Date.now()
+      receivePipeline({
+        kind: 'queued',
+        run: 44,
+        pages: ['p1'],
+        stages: ['translate'],
+        stage_steps: { translate: 1 },
+        page_stages: { p1: ['translate'] },
+        steps: 1,
+        started_at_ms: now,
+      })
+      receivePipeline({
+        kind: 'started',
+        run: 44,
+        page: 'p1',
+        stage: 'translate',
+        batch_id: 1,
+        started_at_ms: now,
+      })
+      receivePipeline({
+        kind: 'stage_retrying',
+        run: 44,
+        stage: 'translate',
+        batch_id: 1,
+        pages: ['p1'],
+        attempt: 4,
+        status: 429,
+        retry_at_ms: now + 15_000,
+        wait_ms: 15_000,
+        reason: 'status 429 Too Many Requests: RESOURCE_EXHAUSTED',
+      })
+
+      show()
+
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Rate limited (429) — retrying in 15s (attempt 4)',
+      )
+      expect(screen.getByText('429 · 15s')).toBeInTheDocument()
+
+      act(() => void vi.advanceTimersByTime(5000))
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Rate limited (429) — retrying in 10s (attempt 4)',
+      )
+
+      act(() => {
+        receivePipeline({
+          kind: 'finished',
+          run: 44,
+          page: 'p1',
+          stage: 'translate',
+          batch_id: 1,
+          elapsed_ms: 20_000,
+          queue_wait_ms: 0,
+          inference_ms: 20_000,
+          tokens: null,
+          resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+          skipped: false,
+        })
+      })
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

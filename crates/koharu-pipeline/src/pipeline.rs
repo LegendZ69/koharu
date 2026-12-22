@@ -384,6 +384,7 @@ mod tests {
             | Event::Finished { run, .. }
             | Event::Failed { run, .. }
             | Event::StageFailed { run, .. }
+            | Event::StageRetrying { run, .. }
             | Event::StageRetried { run, .. }
             | Event::Ended { run, .. } => *run == run_b,
         }));

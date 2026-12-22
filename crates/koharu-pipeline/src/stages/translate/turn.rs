@@ -160,12 +160,43 @@ impl<'a> Turn<'a> {
         .options(options)
         .build();
         let request = async |Attempt { sent, temperature }: Attempt<'h>| {
-            let history = sent.iter().flat_map(|it| it.messages.iter().cloned());
-            let mut request = agent.prompt(message.clone()).history(history);
-            if let Some(temperature) = temperature {
-                request = request.temperature(temperature);
-            }
-            let response = request.await?;
+            let mut rate_limit_attempt: u32 = 0;
+            let response = loop {
+                let history = sent.iter().flat_map(|it| it.messages.iter().cloned());
+                let mut request = agent.prompt(message.clone()).history(history);
+                if let Some(temperature) = temperature {
+                    request = request.temperature(temperature);
+                }
+                match request.await {
+                    Ok(response) => break response,
+                    Err(error) => {
+                        // Also auto-retry rate limits delivered mid-stream (e.g.
+                        // SSE error frames arriving after HTTP 200).
+                        if let Some(report) = prompt_report(&error)
+                            && let Some(delay) =
+                                koharu_llm::rate_limit_wait(&report, rate_limit_attempt)
+                        {
+                            rate_limit_attempt = rate_limit_attempt.saturating_add(1);
+                            let status = report.http_status.or(Some(429));
+                            tracing::warn!(
+                                attempt = rate_limit_attempt,
+                                status,
+                                "translation stream rate limited ({error}); asking again in {delay:?}"
+                            );
+                            koharu_llm::notify_retry(koharu_llm::RetryNotice {
+                                attempt: rate_limit_attempt,
+                                status,
+                                rate_limited: true,
+                                wait: delay,
+                                reason: error.to_string(),
+                            });
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(Missed::from(error));
+                    }
+                }
+            };
             // rig holds the answer to the schema, so what's left to refuse is
             // a blank text or unexpected encoding mojibake.
             let raw_translations = answers(&response.output(), &self.keys).map_err(|error| Missed {
@@ -1030,6 +1061,76 @@ mod tests {
         .await?;
         assert_eq!(answer, [corrupted, short_corrupted, "Oh! Hina-chan!".to_owned()]);
         assert_eq!(mock.requests().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mid_stream_429_auto_retries_and_notifies_while_spent_quota_fails_immediately()
+    -> Result<()> {
+        let notices = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&notices);
+        let mock = MockCompletionModel::from_turns([
+            MockTurn::provider_response_error(
+                http::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"1ms"}]}}"#,
+                "req-429-1",
+            ),
+            MockTurn::provider_response_error(
+                http::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"1ms"}]}}"#,
+                "req-429-2",
+            ),
+            MockTurn::text(r#"{"01": "Hello!"}"#),
+        ]);
+        let texts = ["こんにちは".to_owned()];
+        let (answer, _) = koharu_llm::with_retry_observer(
+            move |notice| recorded.lock().push(notice),
+            Turn::new(
+                "Translate.".to_owned(),
+                "en".to_owned(),
+                &texts,
+                None,
+                None,
+                GenerationSettings::default(),
+                SafetyFilter::Default,
+            )
+            .take(&mut Conversation::default(), &[], &mock.clone().erase()),
+        )
+        .await?;
+        assert_eq!(answer, ["Hello!"]);
+        assert_eq!(mock.requests().len(), 3);
+        {
+            let notices = notices.lock();
+            assert_eq!(notices.len(), 2);
+            assert_eq!(notices[0].attempt, 1);
+            assert_eq!(notices[0].status, Some(429));
+            assert!(notices[0].rate_limited);
+            assert_eq!(notices[1].attempt, 2);
+        }
+
+        let quota_mock = MockCompletionModel::from_turns([MockTurn::provider_response_error(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota."}}"#,
+            "req-quota",
+        )]);
+        let err = Turn::new(
+            "Translate.".to_owned(),
+            "en".to_owned(),
+            &texts,
+            None,
+            None,
+            GenerationSettings::default(),
+            SafetyFilter::Default,
+        )
+        .take(
+            &mut Conversation::default(),
+            &[],
+            &quota_mock.clone().erase(),
+        )
+        .await
+        .expect_err("spent quota must not retry");
+        assert!(err.to_string().contains("insufficient_quota"), "{err:#}");
+        assert_eq!(quota_mock.requests().len(), 1);
         Ok(())
     }
 }

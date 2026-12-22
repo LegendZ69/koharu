@@ -601,4 +601,62 @@ describe('editor state', () => {
       runIds: [31],
     })
   })
+
+  it('tracks stage_retrying status and clears it when the batch finishes', () => {
+    receivePipeline({
+      kind: 'queued',
+      run: 40,
+      pages: ['p1', 'p2'],
+      stages: ['translate'],
+      stage_steps: { translate: 2 },
+      page_stages: { p1: ['translate'], p2: ['translate'] },
+      steps: 2,
+      started_at_ms: 1000,
+    })
+    receivePipeline({
+      kind: 'batch_started',
+      run: 40,
+      batch_id: 1,
+      stage: 'translate',
+      pages: ['p1', 'p2'],
+      model: 'vertexai/gemini-4-neon',
+      started_at_ms: 1100,
+    })
+    receivePipeline({
+      kind: 'stage_retrying',
+      run: 40,
+      stage: 'translate',
+      batch_id: 1,
+      pages: ['p1', 'p2'],
+      attempt: 3,
+      status: 429,
+      retry_at_ms: 16_000,
+      wait_ms: 8000,
+      reason: 'status 429 Too Many Requests',
+    })
+
+    const retrying = useKoharuStore.getState().jobs['40']?.stageStats.translate?.retrying
+    expect(retrying).toEqual({
+      attempt: 3,
+      status: 429,
+      retryAt: 16_000,
+      waitMs: 8000,
+      reason: 'status 429 Too Many Requests',
+    })
+
+    receivePipeline({
+      kind: 'batch_finished',
+      run: 40,
+      batch_id: 1,
+      stage: 'translate',
+      pages: ['p1', 'p2'],
+      elapsed_ms: 20_000,
+      queue_wait_ms: 0,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      split: false,
+    })
+
+    expect(useKoharuStore.getState().jobs['40']?.stageStats.translate?.retrying).toBeNull()
+  })
 })

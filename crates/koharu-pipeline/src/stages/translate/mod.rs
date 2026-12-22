@@ -39,12 +39,12 @@ use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
-use tracing::{Instrument as _, info_span};
+use tracing::{Instrument as _, Span, info_span};
 
 pub(crate) use self::conversation::{Conversation, Conversations};
 use self::{conversation::Exchange, turn::Turn};
 use super::{Failed, Member, Stopped, Task, action, amortize, key, writable};
-use crate::{PipelineConfig, Stage, TokenUsage};
+use crate::{Event, PipelineConfig, Stage, TokenUsage, event::now_ms};
 
 /// How pages are grouped into LLM translation requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -249,9 +249,16 @@ pub(crate) async fn translate(
             translator.safety_filter,
         );
         let inf_started = Instant::now();
-        let answer = turn
-            .take(conversation, &page.history, &model)
-            .instrument(info_span!("llm", texts = page.texts.len()));
+        let answer = take_turn(
+            task,
+            batch_id,
+            &batch_refs,
+            turn,
+            conversation,
+            &page.history,
+            &model,
+            info_span!("llm", texts = page.texts.len()),
+        );
         let result = tokio::select! {
             answer = answer => answer,
             () = member.cancel.cancelled() => Err(Stopped.into()),
@@ -336,9 +343,16 @@ pub(crate) async fn translate(
                 translator.safety_filter,
             );
             let inf_started = Instant::now();
-            let answer = turn
-                .take(conversation, &history, &model)
-                .instrument(info_span!("llm", texts = page.texts.len()));
+            let answer = take_turn(
+                task,
+                batch_id,
+                &chunk_members,
+                turn,
+                conversation,
+                &history,
+                &model,
+                info_span!("llm", texts = page.texts.len()),
+            );
             let result = tokio::select! {
                 answer = answer => answer,
                 () = member.cancel.cancelled() => {
@@ -427,9 +441,16 @@ pub(crate) async fn translate(
             translator.safety_filter,
         );
         let inf_started = Instant::now();
-        let answer = turn
-            .take(conversation, &history, &model)
-            .instrument(info_span!("llm", pages = chunk.len(), texts = total_texts));
+        let answer = take_turn(
+            task,
+            batch_id,
+            &chunk_members,
+            turn,
+            conversation,
+            &history,
+            &model,
+            info_span!("llm", pages = chunk.len(), texts = total_texts),
+        );
         let result = tokio::select! {
             answer = answer => answer,
             () = cancel.cancelled() => {
@@ -558,6 +579,43 @@ pub(crate) async fn translate(
     }
 
     Ok(())
+}
+
+/// Executes a translation turn while forwarding hosted HTTP / stream retry
+/// notices (such as HTTP 429 rate-limit backoffs) as [`Event::StageRetrying`].
+#[allow(clippy::too_many_arguments)]
+async fn take_turn(
+    task: &Task,
+    batch_id: u64,
+    members: &[&Member],
+    turn: Turn<'_>,
+    conversation: &mut Conversation,
+    history: &[Exchange],
+    model: &DynModel<Completion>,
+    span: Span,
+) -> Result<(Vec<String>, koharu_llm::rig::completion::Usage)> {
+    let run = members[0].run;
+    let stage = task.stage;
+    let events = task.events.clone();
+    let pages: Vec<PageId> = members.iter().map(|m| m.page).collect();
+    koharu_llm::with_retry_observer(
+        move |notice| {
+            let wait_ms = notice.wait.as_millis().min(u64::MAX as u128) as u64;
+            events.send(Event::StageRetrying {
+                run,
+                stage,
+                batch_id: Some(batch_id),
+                pages: pages.clone(),
+                attempt: notice.attempt,
+                status: notice.status,
+                retry_at_ms: now_ms().saturating_add(wait_ms),
+                wait_ms,
+                reason: notice.reason,
+            });
+        },
+        turn.take(conversation, history, model).instrument(span),
+    )
+    .await
 }
 
 /// Packs pages greedily for `Batching::Auto` using the model's context window

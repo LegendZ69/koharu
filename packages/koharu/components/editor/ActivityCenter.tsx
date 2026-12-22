@@ -2,6 +2,7 @@
 
 import { useMutationState } from '@tanstack/react-query'
 import { observeElementRect, useVirtualizer } from '@tanstack/react-virtual'
+import type { TFunction } from 'i18next'
 import {
   Activity,
   ChevronDown,
@@ -34,6 +35,7 @@ import {
   type BatchTelemetry,
   type Job,
   type PageTelemetry,
+  type StageRetryStatus,
   type StageTelemetry,
 } from '@/lib/store'
 import { commands, type Stage, type TokenUsage, type Transfer } from '@koharu/ipc/protocol'
@@ -97,6 +99,45 @@ export function formatDuration(ms: number): string {
   const remSecs = totalSecs % 60
   if (hours > 0) return `${hours}h ${mins}m`
   return `${mins}m ${remSecs}s`
+}
+
+function formatRetryCountdown(retryAt: number, now: number): string | null {
+  const remainingMs = retryAt - now
+  if (remainingMs <= 500) return null
+  const secs = Math.ceil(remainingMs / 1000)
+  if (secs < 60) return `${secs}s`
+  const mins = Math.floor(secs / 60)
+  const rem = secs % 60
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+function formatRetryMessage(retrying: StageRetryStatus, now: number, t: TFunction): string {
+  const time = formatRetryCountdown(retrying.retryAt, now)
+  if (retrying.status === 429) {
+    if (retrying.attempt === 0) {
+      return time
+        ? t('activity.retryingRateLimitCooldown', { time })
+        : t('activity.retryingRateLimitCooldownNow')
+    }
+    return time
+      ? t('activity.retryingRateLimit', { time, attempt: retrying.attempt })
+      : t('activity.retryingRateLimitNow', { attempt: retrying.attempt })
+  }
+  if (retrying.status != null) {
+    return time
+      ? t('activity.retryingRequestWithStatus', {
+          status: retrying.status,
+          time,
+          attempt: retrying.attempt,
+        })
+      : t('activity.retryingRequestWithStatusNow', {
+          status: retrying.status,
+          attempt: retrying.attempt,
+        })
+  }
+  return time
+    ? t('activity.retryingRequest', { time, attempt: retrying.attempt })
+    : t('activity.retryingRequestNow', { attempt: retrying.attempt })
 }
 
 function formatCompactCount(n: number): string {
@@ -461,6 +502,17 @@ function JobItem({
 
   const hasDetails = jobHasDetails(job)
 
+  const retryingStages = useMemo(() => {
+    if (job.state !== 'running') return []
+    const order = job.stages.length > 0 ? job.stages : pipelineStages
+    const entries: { stage: Stage; retrying: StageRetryStatus }[] = []
+    for (const stage of order) {
+      const retrying = job.stageStats[stage]?.retrying
+      if (retrying) entries.push({ stage, retrying })
+    }
+    return entries
+  }, [job.state, job.stages, job.stageStats])
+
   // Summarize all concurrently executing stages & pages instead of a single overwritten scalar.
   const activeSummary = useMemo(() => {
     const entries = Object.values(job.active)
@@ -506,6 +558,20 @@ function JobItem({
           )}
         </div>
       )}
+      {retryingStages.map(({ stage, retrying }) => (
+        <div
+          key={stage}
+          role='status'
+          title={retrying.reason}
+          className='flex items-start gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-300'
+        >
+          <LoaderCircle
+            className='mt-0.5 size-3 shrink-0 animate-spin motion-reduce:animate-none'
+            aria-hidden='true'
+          />
+          <p className='min-w-0 flex-1 tabular-nums'>{formatRetryMessage(retrying, now, t)}</p>
+        </div>
+      ))}
       <div className='flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-muted-foreground tabular-nums'>
         <span className='inline-flex items-center gap-1'>
           <Clock className='size-2.5 shrink-0' />
@@ -562,6 +628,7 @@ function JobItem({
       {expanded && hasDetails && (
         <JobTelemetryPanel
           job={job}
+          now={now}
           pageNumberById={pageNumberById}
           perStageEtaMs={eta.perStageMs}
           onJumpToPage={jumpTo}
@@ -676,11 +743,13 @@ const TELEMETRY_MAX_H = 'max-h-[min(19rem,max(6rem,calc(100vh-18rem)))]'
 
 function JobTelemetryPanel({
   job,
+  now,
   pageNumberById,
   perStageEtaMs,
   onJumpToPage,
 }: {
   job: Job
+  now: number
   pageNumberById: ReadonlyMap<string, number>
   perStageEtaMs: Partial<Record<Stage, number>>
   onJumpToPage: (id: string) => void
@@ -758,6 +827,20 @@ function JobTelemetryPanel({
                       {stat.halted && (
                         <span className='rounded bg-destructive/15 px-1.5 py-0.5 text-[9px] font-normal text-destructive'>
                           {t('activity.telemetry.batchState.failed')}
+                        </span>
+                      )}
+                      {!stat.halted && stat.retrying && job.state === 'running' && (
+                        <span
+                          title={stat.retrying.reason}
+                          className='rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-normal text-amber-600 tabular-nums dark:text-amber-400'
+                        >
+                          {stat.retrying.status === 429
+                            ? t('activity.telemetry.batchState.rateLimited')
+                            : t('activity.telemetry.batchState.retrying')}
+                          {(() => {
+                            const left = formatRetryCountdown(stat.retrying.retryAt, now)
+                            return left ? ` · ${left}` : ''
+                          })()}
                         </span>
                       )}
                     </span>

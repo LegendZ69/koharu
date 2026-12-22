@@ -43,7 +43,7 @@ pub(super) async fn sign_in(prompt: impl Fn(SignInPrompt) + Send + Sync + 'stati
         });
     });
     match authenticator(Some(device_code))
-        .auth_context(&Http::default())
+        .auth_context(&Http::auth())
         .await
     {
         Ok(_) => Ok(()),

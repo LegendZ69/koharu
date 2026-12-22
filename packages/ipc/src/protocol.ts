@@ -1458,6 +1458,22 @@ export type PipelineEvent =
       dropped_steps: number
     }
   /**
+   *  A stage request hit a transient limit (such as HTTP 429 rate limiting)
+   *  and is backing off before retrying automatically.
+   */
+  | {
+      kind: 'stage_retrying'
+      run: RunId
+      stage: Stage
+      batch_id: number | null
+      pages: PageId[]
+      attempt: number
+      status: number | null
+      retry_at_ms: number
+      wait_ms: number
+      reason: string
+    }
+  /**
    *  A halted stage inside a live run was resumed in-place from its failed
    *  and remaining pages without restarting independent stages.
    */
