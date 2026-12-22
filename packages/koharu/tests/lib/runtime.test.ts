@@ -3,6 +3,7 @@ import { createElement, StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Providers from '@/app/providers'
+import { useExtensionChecker } from '@/components/start/ExtensionChecker'
 import { projectKey, queryClient, usePageStory, useProject, useProjects } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import {
@@ -252,6 +253,67 @@ describe('Tauri runtime', () => {
 
     expect(await screen.findByText('Sent From AnymeX, Existing')).toBeInTheDocument()
     expect(listProjects).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('rechecks extensions when Better AnymeX updates local extension JARs', async () => {
+    const emptyReport = {
+      checkedAt: '2026-12-22T00:00:00Z',
+      anymexDetected: true,
+      anymexExtensionsDir: '/tmp/Aniyomi',
+      sourceErrors: [],
+      curatedResults: [],
+      updates: [],
+      missingInstallable: [],
+      removed: [],
+      mirrorResults: [],
+      unlisted: [],
+      builtinStatus: {
+        pinnedRev: 'abc1234',
+        latestRev: 'abc1234',
+        latestDate: null,
+        latestMessage: null,
+        behindCount: 0,
+        canUpdateLocalWorkspace: false,
+        builtinSites: [],
+        recentCommits: [],
+      },
+      totalCuratedSites: 0,
+      totalMirrors: 0,
+      installedCuratedCount: 0,
+      missingExtensionCount: 0,
+      newSinceLastSnapshotCount: 0,
+    }
+    vi.spyOn(commands, 'getExtensionCheckerHistory').mockResolvedValue([])
+    const checkExtensions = vi.spyOn(commands, 'checkExtensions').mockResolvedValue({
+      report: emptyReport,
+      history: [],
+    })
+    useExtensionChecker.setState({
+      dialogOpen: true,
+      report: emptyReport,
+      checking: false,
+      pendingExternalSync: true,
+      actionBanner: "Sent 'update' to Better AnymeX",
+    })
+
+    const view = render(createElement(Providers, null, createElement('div')))
+    await waitFor(() => expect(commands.getPipelineEvents).toHaveBeenCalledTimes(1))
+    expect(checkExtensions).not.toHaveBeenCalled()
+
+    act(() => tell('anymexExtensions', null))
+
+    await waitFor(() => expect(checkExtensions).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(useExtensionChecker.getState().actionBanner).toBeNull())
+    expect(useExtensionChecker.getState().pendingExternalSync).toBe(false)
+    useExtensionChecker.setState({
+      dialogOpen: false,
+      report: null,
+      checking: false,
+      pendingExternalSync: false,
+      queuedRecheck: false,
+      actionBanner: null,
+    })
     view.unmount()
   })
 })

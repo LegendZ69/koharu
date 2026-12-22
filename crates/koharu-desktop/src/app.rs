@@ -38,6 +38,7 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     commands::{agent, import},
     events::{self, Event},
+    extension_checker,
     library::Library,
     resources::{Collector, LoadedModelInfo, ResourceMonitor, SystemResources},
     screen::{self, Screen},
@@ -90,6 +91,10 @@ pub struct App {
     resources_wake: Arc<Notify>,
     /// Live OS watcher on `library.root()`, kept alive until shutdown.
     projects_watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Signals that Better AnymeX's local extensions or configured repos changed.
+    anymex_extensions_dirty: Arc<Notify>,
+    /// Live OS watcher on Better AnymeX's local extensions folder.
+    anymex_extensions_watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
 /// The page facing the shown one in a two-page spread, and its side.
@@ -157,6 +162,8 @@ impl App {
             projects_dirty: Arc::new(Notify::new()),
             resources_wake: Arc::new(Notify::new()),
             projects_watcher: Mutex::new(None),
+            anymex_extensions_dirty: Arc::new(Notify::new()),
+            anymex_extensions_watcher: Mutex::new(None),
         }
     }
 
@@ -219,6 +226,7 @@ impl App {
     /// process exit tears down C++ static allocators (libtorch MPS / llama.cpp).
     pub fn shutdown(&self) {
         self.projects_watcher.lock().take();
+        self.anymex_extensions_watcher.lock().take();
         self.let_go_of_clipboard();
         let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
         for ws in workspaces {
@@ -401,6 +409,39 @@ impl App {
                 if app.has_start_view_window() {
                     app.emit(events::PROJECTS, ());
                 }
+            }
+        });
+        let ext_dirty = Arc::clone(&self.anymex_extensions_dirty);
+        match extension_checker::watch_anymex_extensions(move || {
+            ext_dirty.notify_one();
+        }) {
+            Ok(watcher) => {
+                *self.anymex_extensions_watcher.lock() = watcher;
+            }
+            Err(error) => {
+                tracing::warn!("couldn't watch Better AnymeX extensions folder: {error:#}");
+            }
+        }
+        let app = Arc::clone(self);
+        let ext_dirty = Arc::clone(&self.anymex_extensions_dirty);
+        tauri::async_runtime::spawn(async move {
+            const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(800);
+            const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+            loop {
+                ext_dirty.notified().await;
+                let deadline = tokio::time::Instant::now() + MAX_WAIT;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let wait = DEBOUNCE.min(deadline - now);
+                    match tokio::time::timeout(wait, ext_dirty.notified()).await {
+                        Ok(()) => continue,
+                        Err(_) => break,
+                    }
+                }
+                app.emit(events::ANYMEX_EXTENSIONS, ());
             }
         });
         let app = Arc::clone(self);

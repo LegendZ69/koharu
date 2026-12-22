@@ -136,6 +136,8 @@ interface ExtensionCheckerStore {
   checking: boolean
   error: string | null
   actionBanner: string | null
+  pendingExternalSync: boolean
+  queuedRecheck: boolean
   upstreamCommits: ExtensionUpstreamCommit[]
   loadingUpstream: boolean
   fmhyDiffs: Record<string, string>
@@ -149,6 +151,8 @@ export const useExtensionChecker = create<ExtensionCheckerStore>()(() => ({
   checking: false,
   error: null,
   actionBanner: null,
+  pendingExternalSync: false,
+  queuedRecheck: false,
   upstreamCommits: [],
   loadingUpstream: false,
   fmhyDiffs: {},
@@ -158,9 +162,19 @@ export const useExtensionChecker = create<ExtensionCheckerStore>()(() => ({
 export function openExtensionChecker(): void {
   useExtensionChecker.setState({ dialogOpen: true })
   const state = useExtensionChecker.getState()
-  if (!state.report && !state.checking) {
+  if (!state.checking && (!state.report || state.pendingExternalSync)) {
     void runExtensionCheck()
   }
+}
+
+export function handleAnymexExtensionsChanged(): void {
+  const state = useExtensionChecker.getState()
+  if (!state.dialogOpen && !state.report) return
+  if (state.checking) {
+    useExtensionChecker.setState({ queuedRecheck: true })
+    return
+  }
+  void runExtensionCheck()
 }
 
 export async function loadCachedExtensionHistory(): Promise<void> {
@@ -174,17 +188,24 @@ export async function loadCachedExtensionHistory(): Promise<void> {
 
 export async function runExtensionCheck(): Promise<ExtensionCheckerReport | null> {
   if (useExtensionChecker.getState().checking) {
+    useExtensionChecker.setState({ queuedRecheck: true })
     return useExtensionChecker.getState().report
   }
-  useExtensionChecker.setState({ checking: true, error: null })
+  useExtensionChecker.setState({ checking: true, error: null, queuedRecheck: false })
   try {
     const state = await commands.checkExtensions()
+    const shouldClearBanner = useExtensionChecker.getState().pendingExternalSync
     useExtensionChecker.setState({
       report: state.report,
       history: state.history,
       checking: false,
       error: null,
+      pendingExternalSync: false,
+      ...(shouldClearBanner ? { actionBanner: null } : {}),
     })
+    if (useExtensionChecker.getState().queuedRecheck) {
+      void runExtensionCheck()
+    }
     return state.report
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -231,7 +252,7 @@ export function ExtensionCheckerDialog() {
   const open = useExtensionChecker((s) => s.dialogOpen)
   return (
     <Dialog open={open} onOpenChange={(next) => useExtensionChecker.setState({ dialogOpen: next })}>
-      <DialogContent className='flex h-[84vh] max-w-[960px] flex-col gap-0 overflow-hidden p-0'>
+      <DialogContent className='flex h-[84vh] w-[min(960px,calc(100vw-2rem))] max-w-[960px] flex-col gap-0 overflow-hidden p-0 sm:max-w-[960px]'>
         <DialogHeader className='shrink-0 border-b border-border/70 px-5 py-3.5'>
           <DialogTitle className='text-[14px]'>
             Extension Checker, Mirrors &amp; Version History
@@ -292,6 +313,14 @@ function ExtensionCheckerPanel({ embedded }: { embedded: boolean }) {
         else setTab('all')
       })
     }
+    const onFocus = () => {
+      const state = useExtensionChecker.getState()
+      if (state.pendingExternalSync && !state.checking) {
+        void runExtensionCheck()
+      }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [])
 
   const openExternal = (url: string) => {
@@ -304,7 +333,10 @@ function ExtensionCheckerPanel({ embedded }: { embedded: boolean }) {
     useExtensionChecker.setState({ actionBanner: null })
     try {
       const res = await commands.runAnymexExtensionAction(action, ext?.pkgName ?? null)
-      useExtensionChecker.setState({ actionBanner: res.message })
+      useExtensionChecker.setState({
+        actionBanner: res.message,
+        pendingExternalSync: res.delegatedToAnymex,
+      })
       if (!res.delegatedToAnymex || action === 'uninstall') {
         void runExtensionCheck()
       }
@@ -743,13 +775,13 @@ function UpdatesList({
   }
 
   return (
-    <div className='grid gap-2.5'>
+    <div className='flex min-w-0 flex-col gap-2.5'>
       {items.map((ext) => {
         const busy = busyKey === ext.stableKey
         return (
           <div
             key={ext.stableKey}
-            className='flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/50 px-3.5 py-2.5'
+            className='flex min-w-0 items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/50 px-3.5 py-2.5'
           >
             <div className='min-w-0 flex-1'>
               <div className='flex flex-wrap items-center gap-1.5'>
@@ -855,7 +887,7 @@ function CuratedSiteList({
   }
 
   return (
-    <div className='grid gap-3'>
+    <div className='flex min-w-0 flex-col gap-3'>
       {items.map((result) => {
         const { entry } = result
         const activeMirrors = entry.mirrors.filter((m) => !m.retired && !m.isCommunity)
@@ -962,7 +994,7 @@ function CuratedSiteList({
               </p>
             )}
 
-            <div className='mt-2.5 grid gap-1.5'>
+            <div className='mt-2.5 flex min-w-0 flex-col gap-1.5'>
               {result.matches.length === 0 ? (
                 <div className='flex items-center justify-between rounded-lg bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground'>
                   <span>No matching Mihon or Koharu extension found for this site/mirrors.</span>
@@ -1140,7 +1172,7 @@ function RemovedList({
   }
 
   return (
-    <div className='grid gap-2.5'>
+    <div className='flex min-w-0 flex-col gap-2.5'>
       {items.map((item, idx) => {
         const ext = item.extension
         const reason = reasonLabel(item.reason)
@@ -1211,7 +1243,7 @@ function BuiltinKoharuView({
   onOpenUrl: (url: string) => void
 }) {
   return (
-    <div className='grid gap-4'>
+    <div className='flex min-w-0 flex-col gap-4'>
       <div className='rounded-xl border border-border/70 bg-background/55 p-4'>
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <div>
@@ -1328,7 +1360,7 @@ function HistoryView({
       : upstreamCommits.filter((c) => c.repoSlug === upstreamRepoFilter)
 
   return (
-    <div className='grid gap-3'>
+    <div className='flex min-w-0 flex-col gap-3'>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex items-center gap-1.5'>
           <Button
@@ -1378,7 +1410,7 @@ function HistoryView({
             <p>No local snapshots yet. Click Refresh to record your baseline.</p>
           </div>
         ) : (
-          <div className='grid gap-2'>
+          <div className='flex min-w-0 flex-col gap-2'>
             {history.map((snap, idx) => {
               const open = expandedSnaps[snap.id] ?? idx === 0
               return (
@@ -1404,7 +1436,7 @@ function HistoryView({
                     )}
                   </button>
                   {open && snap.changes.length > 0 && (
-                    <div className='grid gap-1.5 border-t border-border/60 px-3.5 py-2.5'>
+                    <div className='flex min-w-0 flex-col gap-1.5 border-t border-border/60 px-3.5 py-2.5'>
                       {snap.changes.map((ch, cIdx) => (
                         <div
                           key={cIdx}
@@ -1454,7 +1486,7 @@ function HistoryView({
           </div>
         )
       ) : (
-        <div className='grid gap-2.5'>
+        <div className='flex min-w-0 flex-col gap-2.5'>
           <div className='flex flex-wrap gap-1'>
             {(['all', ...upstreamRepos] as string[]).map((slug) => (
               <button

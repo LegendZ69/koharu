@@ -22,6 +22,8 @@ const GITHUB_USER_AGENT: &str = concat!("BetterKoharu/", env!("CARGO_PKG_VERSION
 const HISTORY_FILE_NAME: &str = "extension-checker-history.json";
 const MAX_SNAPSHOTS: usize = 60;
 
+const ANYMEX_CONFIGURED_REPOS_FILE: &str = "configured_manga_repos.json";
+
 const DEFAULT_MIHON_REPOS: &[(&str, &str)] = &[
     (
         "keiyoushi/extensions",
@@ -1505,10 +1507,127 @@ fn decode_mihon_repo_bytes(raw_bytes: &[u8], repo_url: &str) -> Vec<RepoExtensio
     out
 }
 
-fn anymex_extensions_dir() -> Option<PathBuf> {
+fn anymex_root_dir() -> Option<PathBuf> {
     let docs = dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))?;
-    let dir = docs.join("AnymeX").join("Extensions").join("Aniyomi");
+    let dir = docs.join("AnymeX");
     dir.is_dir().then_some(dir)
+}
+
+pub fn anymex_extensions_dir() -> Option<PathBuf> {
+    let root = anymex_root_dir()?;
+    let dir = root.join("Extensions").join("Aniyomi");
+    dir.is_dir().then_some(dir)
+}
+
+fn normalize_mihon_repo_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        let segs: Vec<&str> = parsed
+            .path_segments()
+            .map(|it| it.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if segs.len() >= 4 && (segs[2] == "raw" || segs[2] == "blob") {
+            let owner = segs[0];
+            let repo = segs[1];
+            let rest = segs[3..].join("/");
+            return format!("https://raw.githubusercontent.com/{owner}/{repo}/{rest}");
+        }
+        if segs.len() == 2 {
+            let owner = segs[0];
+            let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+            return format!("https://raw.githubusercontent.com/{owner}/{repo}/main/index.min.json");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn load_anymex_configured_mihon_repos(root_dir: &Path) -> Vec<String> {
+    let path = root_dir.join(ANYMEX_CONFIGURED_REPOS_FILE);
+    let Ok(raw) = fs_err::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("repos").and_then(|v| v.as_array()));
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(url_str) = item.as_str() else {
+            continue;
+        };
+        let normalized = normalize_mihon_repo_url(url_str);
+        let key = normalized.trim_end_matches('/').to_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+fn is_anymex_extensions_watch_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    lower.ends_with(".jar") || lower == ANYMEX_CONFIGURED_REPOS_FILE
+}
+
+/// Watches Better AnymeX's local Mihon extensions directory (and configured repo
+/// list) so Koharu's Extension Checker refreshes automatically as soon as
+/// Better AnymeX finishes installing, updating, or uninstalling an extension.
+pub fn watch_anymex_extensions(
+    on_change: impl Fn() + Send + Sync + 'static,
+) -> Result<Option<notify::RecommendedWatcher>> {
+    use notify::{EventKind, RecursiveMode, Watcher as _};
+
+    let ext_dir = anymex_extensions_dir();
+    let root_dir = anymex_root_dir();
+    if ext_dir.is_none() && root_dir.is_none() {
+        return Ok(None);
+    }
+
+    let watched_ext = ext_dir.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else {
+            return;
+        };
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
+        let relevant = event.need_rescan()
+            || event.paths.is_empty()
+            || event.paths.iter().any(|p| {
+                watched_ext.as_deref().is_some_and(|dir| p == dir)
+                    || is_anymex_extensions_watch_path(p)
+            });
+        if relevant {
+            on_change();
+        }
+    })?;
+
+    if let Some(dir) = &ext_dir {
+        watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    }
+    if let Some(root) = &root_dir {
+        let _ = watcher.watch(root, RecursiveMode::NonRecursive);
+    }
+
+    Ok(Some(watcher))
 }
 
 fn scan_installed_anymex_jars(ext_dir: &Path) -> Vec<InstalledJarInfo> {
@@ -1588,6 +1707,7 @@ fn read_jar_metadata(jar_path: &Path) -> Option<InstalledJarInfo> {
         .to_owned();
     let version = val
         .get("versionName")
+        .or_else(|| val.get("version"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
@@ -1872,9 +1992,20 @@ async fn fetch_curated_lists(
 }
 
 async fn fetch_all_mihon_repos(client: &reqwest::Client) -> Vec<RepoExtensionInfo> {
-    let futs = DEFAULT_MIHON_REPOS.iter().map(|(_, url)| {
+    let configured = anymex_root_dir()
+        .map(|root| load_anymex_configured_mihon_repos(&root))
+        .unwrap_or_default();
+    let repo_urls: Vec<String> = if !configured.is_empty() {
+        configured
+    } else {
+        DEFAULT_MIHON_REPOS
+            .iter()
+            .map(|(_, url)| (*url).to_owned())
+            .collect()
+    };
+
+    let futs = repo_urls.into_iter().map(|url| {
         let client = client.clone();
-        let url = (*url).to_owned();
         async move {
             let Ok(resp) = client.get(&url).send().await else {
                 return Vec::new();
@@ -2195,23 +2326,49 @@ fn build_report(
 
     for jar in &installed_jars {
         let key = format!("pkg:{}", jar.pkg.to_lowercase());
-        pool_by_key.entry(key.clone()).or_insert_with(|| PoolEntry {
-            key,
-            pkg_name: Some(jar.pkg.clone()),
-            source_id: Some(jar.pkg.clone()),
-            name: jar.name.clone(),
-            lang: jar.lang.clone(),
-            icon_url: None,
-            repo_url: None,
-            installed_version: (!jar.version.is_empty()).then(|| jar.version.clone()),
-            latest_version: None,
-            is_installed: true,
-            is_builtin_koharu: false,
-            urls: Vec::new(),
-            hosts: Vec::new(),
-            normalized_name: normalize_identifier(&jar.name),
-            pkg_suffix: extract_pkg_suffix(&jar.pkg),
-        });
+        let jar_is_canonical = jar
+            .jar_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(&jar.pkg));
+        match pool_by_key.get_mut(&key) {
+            None => {
+                pool_by_key.insert(
+                    key.clone(),
+                    PoolEntry {
+                        key,
+                        pkg_name: Some(jar.pkg.clone()),
+                        source_id: Some(jar.pkg.clone()),
+                        name: jar.name.clone(),
+                        lang: jar.lang.clone(),
+                        icon_url: None,
+                        repo_url: None,
+                        installed_version: (!jar.version.is_empty()).then(|| jar.version.clone()),
+                        latest_version: None,
+                        is_installed: true,
+                        is_builtin_koharu: false,
+                        urls: Vec::new(),
+                        hosts: Vec::new(),
+                        normalized_name: normalize_identifier(&jar.name),
+                        pkg_suffix: extract_pkg_suffix(&jar.pkg),
+                    },
+                );
+            }
+            Some(existing) => {
+                let cmp = match (&existing.installed_version, jar.version.is_empty()) {
+                    (_, true) => std::cmp::Ordering::Less,
+                    (None, false) => std::cmp::Ordering::Greater,
+                    (Some(prev), false) => compare_versions(&jar.version, prev),
+                };
+                if cmp.is_gt() || (cmp.is_eq() && jar_is_canonical) {
+                    existing.installed_version = Some(jar.version.clone());
+                    if !jar.name.is_empty() {
+                        existing.name = jar.name.clone();
+                        existing.normalized_name = normalize_identifier(&jar.name);
+                    }
+                }
+            }
+        }
     }
 
     for repo_ext in &repo_exts {
@@ -3453,6 +3610,79 @@ mod tests {
         assert_eq!(
             report.unlisted[0].extension.pkg_name.as_deref(),
             Some("eu.kanade.tachiyomi.extension.all.pixiv")
+        );
+    }
+
+    #[test]
+    fn loads_and_normalizes_anymex_configured_mihon_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(
+            dir.path().join(ANYMEX_CONFIGURED_REPOS_FILE),
+            r#"{
+              "version": 1,
+              "repos": [
+                "https://github.com/keiyoushi/extensions/raw/repo/index.pb",
+                "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb",
+                "https://github.com/Nyora-Manga/nyora-mihon"
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let repos = load_anymex_configured_mihon_repos(dir.path());
+        assert_eq!(
+            repos,
+            vec![
+                "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb".to_owned(),
+                "https://raw.githubusercontent.com/Nyora-Manga/nyora-mihon/main/index.min.json"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_installed_jars_prefer_highest_version() {
+        let installed = vec![
+            InstalledJarInfo {
+                pkg: "eu.kanade.tachiyomi.extension.en.dragontea".to_owned(),
+                name: "DragonTea".to_owned(),
+                lang: "en".to_owned(),
+                version: "1.6.60".to_owned(),
+                jar_path: PathBuf::from("/tmp/dragontea-old.jar"),
+            },
+            InstalledJarInfo {
+                pkg: "eu.kanade.tachiyomi.extension.en.dragontea".to_owned(),
+                name: "DragonTea".to_owned(),
+                lang: "en".to_owned(),
+                version: "1.6.70".to_owned(),
+                jar_path: PathBuf::from("/tmp/eu.kanade.tachiyomi.extension.en.dragontea.jar"),
+            },
+        ];
+        let repo_exts = vec![RepoExtensionInfo {
+            pkg: "eu.kanade.tachiyomi.extension.en.dragontea".to_owned(),
+            name: "DragonTea".to_owned(),
+            lang: "en".to_owned(),
+            version: "1.6.70".to_owned(),
+            icon_url: None,
+            repo_url: "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb"
+                .to_owned(),
+            base_urls: vec!["https://dragontea.ink".to_owned()],
+        }];
+
+        let report = build_report(
+            vec![],
+            vec![],
+            installed,
+            repo_exts,
+            vec![],
+            Some(PathBuf::from("/tmp")),
+            None,
+        );
+        assert!(report.updates.is_empty());
+        assert_eq!(report.unlisted.len(), 1);
+        assert_eq!(
+            report.unlisted[0].extension.installed_version.as_deref(),
+            Some("1.6.70")
         );
     }
 }

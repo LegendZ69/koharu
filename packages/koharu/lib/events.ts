@@ -1,5 +1,6 @@
 'use client'
 
+import { handleAnymexExtensionsChanged } from '@/components/start/ExtensionChecker'
 import { commands, events, type Change, type Loading, type PageId } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
@@ -46,6 +47,7 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.change, receiveChange),
     listen(events.project, receiveProject),
     listen(events.projects, receiveProjects),
+    listen(events.anymexExtensions, handleAnymexExtensionsChanged),
     listen(events.page, receivePage),
     listen(events.selection, receiveCanvasSelection),
     listen(events.camera, (camera) => useKoharuStore.setState({ camera })),

@@ -2511,6 +2511,8 @@ export const events = {
     getCurrentWindow().listen<string | null>('project', (event) => handler(event.payload)),
   projects: (handler: (payload: null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<null>('projects', (event) => handler(event.payload)),
+  anymexExtensions: (handler: (payload: null) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().listen<null>('anymex_extensions', (event) => handler(event.payload)),
   page: (handler: (payload: PageId | null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<PageId | null>('page', (event) => handler(event.payload)),
   selection: (handler: (payload: LayerId[]) => void): Promise<UnlistenFn> =>

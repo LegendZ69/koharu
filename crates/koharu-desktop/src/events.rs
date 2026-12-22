@@ -57,6 +57,9 @@ pub const PROJECT: Event<Option<String>> = Event::new("project");
 /// The projects folder changed on disk or in another window, so the start
 /// screen's project list should refresh.
 pub const PROJECTS: Event<()> = Event::new("projects");
+/// Better AnymeX's local extensions folder or configured repo list changed on
+/// disk, so Koharu's Extension Checker should refresh.
+pub const ANYMEX_EXTENSIONS: Event<()> = Event::new("anymex_extensions");
 /// The page the canvas shows.
 pub const PAGE: Event<Option<PageId>> = Event::new("page");
 /// The selection a canvas gesture made.
@@ -99,6 +102,7 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
         CHANGE.binding(types),
         PROJECT.binding(types),
         PROJECTS.binding(types),
+        ANYMEX_EXTENSIONS.binding(types),
         PAGE.binding(types),
         SELECTION.binding(types),
         SELECTION_BOUNDS.binding(types),
