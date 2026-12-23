@@ -18,6 +18,7 @@ import {
   refresh,
   send,
   showError,
+  systemGlassKey,
   thumbnailKey,
   type ProjectView,
 } from './queries'
@@ -72,6 +73,7 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.chapter, receiveChapter),
     listen(events.stepPage, receiveStepPage),
     listen(events.resources, receiveResources),
+    listen(events.systemGlass, (glass) => queryClient.setQueryData(systemGlassKey, glass)),
   ])
     .then(() =>
       Promise.all([commands.getPipelineEvents(), commands.getSystemResources().catch(() => null)]),

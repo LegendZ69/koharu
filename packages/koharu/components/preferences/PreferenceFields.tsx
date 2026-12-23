@@ -73,7 +73,7 @@ export function PreferenceSection({
           <p className='mt-0.5 text-[11px] leading-4 text-muted-foreground'>{description}</p>
         )}
       </div>
-      <div className='liquid-glass-card divide-y divide-border rounded-xl border border-border/80 bg-[var(--surface-panel)] px-5'>
+      <div className='divide-y divide-border rounded-xl border border-border/80 bg-[var(--surface-panel)] px-5'>
         {children}
       </div>
     </section>

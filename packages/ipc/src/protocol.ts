@@ -772,23 +772,59 @@ export type GenerationSettings = {
 /**  Which OS appearance the window chrome and native glass should adopt. */
 export type GlassAppearance = 'system' | 'light' | 'dark'
 
-/**
- *  A floating glass surface's rounded rectangle over the window, in CSS pixels.
- *
- *  Used by the wgpu compositor to blur and refract the GPU canvas underneath
- *  CEF's semi-transparent floating panels, which Chromium's CSS
- *  `backdrop-filter` cannot sample.
- */
+/**  Z-layer & batching container for a native `NSGlassEffectView` region. */
+export type GlassLayer =
+  /**
+   *  Base workspace navigation chrome (floating sidebars, inspector, toolbars,
+   *  context bars, reader pill, floating HUDs). Batched in the primary
+   *  `NSGlassEffectContainerView`.
+   */
+  | 'chrome'
+  /**
+   *  Transient elevated overlays (popovers, menus, selects, dialogs, toasts).
+   *  Batched in a separate `NSGlassEffectContainerView` above `Chrome` so they
+   *  never merge into underlying toolbars or sidebars.
+   */
+  | 'overlay'
+
+/**  A native Liquid Glass region in window CSS pixels (DIPs). */
 export type GlassRegion = {
   x: number
   y: number
   width: number
   height: number
   radius: number
+  layer: GlassLayer
+  /**
+   *  Enables macOS 27.0+ `NSGlassEffectView.effectIsInteractive` visual response
+   *  for interactive controls (floating toolbars, context bars, reader pills).
+   */
+  interactive: boolean
+  /**
+   *  Forces `NSGlassEffectViewStyleRegular` even when the user selects `Clear`
+   *  (per Apple HIG: `Clear` applies to floating controls over rich media/canvas,
+   *  while structural sidebars & inspectors remain `Regular`).
+   */
+  force_regular: boolean
 }
 
-/**  How Liquid Glass is rendered across the window and floating overlays. */
-export type GlassStyle = 'off' | 'system' | 'regular' | 'clear' | 'custom'
+/**  Official Liquid Glass appearance variant matching `NSGlassEffectViewStyle`. */
+export type GlassStyle =
+  /**  Disables Liquid Glass and renders standard opaque window chrome. */
+  | 'off'
+  /**
+   *  Standard adaptive Liquid Glass (`NSGlassEffectViewStyleRegular`).
+   *  Natively obeys macOS System Settings Liquid Glass and Accessibility preferences.
+   */
+  | 'regular'
+  /**
+   *  Clear Liquid Glass (`NSGlassEffectViewStyleClear`) for floating controls
+   *  over visually rich canvas artwork.
+   */
+  | 'clear'
+
+/**  Visual tone for the opaque window backing layer beneath native glass. */
+export type GlassTone = 'light' | 'dark' | 'oled'
 
 /**  A GPU a probe found, and what the runtime makes of it. */
 export type Gpu = {
@@ -2062,15 +2098,24 @@ export type Stroke = {
   width: number
 }
 
-/**  Current operating-system Liquid Glass / transparency preferences. */
+/**
+ *  Current operating-system Liquid Glass capabilities, accessibility preferences,
+ *  and outer window geometry reported through public AppKit APIs.
+ */
 export type SystemGlass = {
-  /**  Whether the OS "Reduce Transparency" accessibility setting is active. */
+  /**  Whether macOS 26.0+ native `NSGlassEffectView` is available. */
+  native_glass: boolean
+  /**  Whether macOS 27.0+ `NSGlassEffectView.effectIsInteractive` is available. */
+  interactive_glass: boolean
+  /**  Public `NSWorkspace.accessibilityDisplayShouldReduceTransparency`. */
   reduce_transparency: boolean
+  /**  Public `NSWorkspace.accessibilityDisplayShouldIncreaseContrast`. */
+  increase_contrast: boolean
   /**
-   *  macOS System Settings -> Appearance -> Liquid Glass tint amount (`0.0` = Clear, `1.0` = Tinted),
-   *  when exposed by the OS.
+   *  Native outer window corner radius in points (`NSView.effectiveCornerRadii`
+   *  on macOS 27.0+, `16.0` windowed / `0.0` fullscreen on macOS 26.x).
    */
-  tint_amount: number | null
+  window_corner_radius: number
 }
 
 export type SystemResources = {
@@ -2608,15 +2653,15 @@ export const commands = {
     runner('set_window_controls_visible', (options) =>
       invoke<null>('set_window_controls_visible', { visible }, options),
     ),
-  /** Reads current OS Liquid Glass / Reduce Transparency preferences. */
+  /** Reads current OS Liquid Glass capabilities, public Accessibility display preferences, and this window's native outer corner radius on the main thread. */
   getSystemGlass: () =>
     runner('get_system_glass', (options) => invoke<SystemGlass>('get_system_glass', {}, options)),
-  /** Configures native Liquid Glass backdrop, compositor canvas refraction, and OS window appearance. */
-  setWindowGlass: (style: GlassStyle, tint: number, appearance: GlassAppearance, dark: boolean) =>
+  /** Configures native Liquid Glass style, OS window appearance, and backing tone. */
+  setWindowGlass: (style: GlassStyle, appearance: GlassAppearance, tone: GlassTone) =>
     runner('set_window_glass', (options) =>
-      invoke<null>('set_window_glass', { style, tint, appearance, dark }, options),
+      invoke<null>('set_window_glass', { style, appearance, tone }, options),
     ),
-  /** Sets the floating glass rectangles over the window, in CSS pixels, for GPU canvas blur and refraction underneath semi-transparent overlays. */
+  /** Sets the native `NSGlassEffectView` regions over the window, in CSS pixels (DIPs). */
   setGlassRegions: (regions: GlassRegion[]) =>
     runner('set_glass_regions', (options) =>
       invoke<null>('set_glass_regions', { regions }, options),
@@ -2747,4 +2792,6 @@ export const events = {
     getCurrentWindow().listen<number>('step_page', (event) => handler(event.payload)),
   resources: (handler: (payload: SystemResources) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<SystemResources>('resources', (event) => handler(event.payload)),
+  systemGlass: (handler: (payload: SystemGlass) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().listen<SystemGlass>('system_glass', (event) => handler(event.payload)),
 }

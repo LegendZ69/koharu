@@ -103,8 +103,8 @@ export function ToolBar() {
 
   return (
     <aside
-      data-liquid-glass='surface'
-      className={`liquid-glass-surface absolute z-20 flex w-11 flex-col rounded-2xl border border-border bg-[var(--surface-floating)] p-1 shadow-[var(--shadow-toolrail)] ${rulers ? 'top-7 left-7' : 'top-3 left-3'}`}
+      data-liquid-glass='control'
+      className={`liquid-glass-control absolute z-20 flex w-11 flex-col rounded-2xl border border-border bg-[var(--surface-floating)] p-1 shadow-[var(--shadow-toolrail)] ${rulers ? 'top-7 left-7' : 'top-3 left-3'}`}
     >
       <div className='flex flex-col items-center py-0.5'>
         {tools.map(([tool, Icon]) => (

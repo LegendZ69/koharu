@@ -32,7 +32,10 @@ export function RightSidebar() {
   const tab =
     'h-7 flex-none gap-1 px-1.5 text-[10px] font-semibold after:bg-primary data-active:text-primary data-active:hover:text-primary [&_svg]:size-3'
   return (
-    <aside className='flex h-full min-h-0 flex-col bg-[var(--surface-panel)]'>
+    <aside
+      data-liquid-glass='chrome'
+      className='liquid-glass-chrome flex h-full min-h-0 flex-col bg-[var(--surface-panel)]'
+    >
       <Tabs
         value={panel}
         onValueChange={(next) => showPanel(next as Panel)}

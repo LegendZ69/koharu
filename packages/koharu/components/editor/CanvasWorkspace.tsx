@@ -188,7 +188,7 @@ export function CanvasWorkspace() {
     const theme = new MutationObserver(sendColors)
     theme.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['class', 'data-glass', 'data-glass-active', 'style'],
+      attributeFilter: ['class', 'data-glass', 'data-native-glass', 'style'],
     })
     return () => theme.disconnect()
   }, [canvasColor, customCanvasColor])

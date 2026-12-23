@@ -13,7 +13,7 @@ use tauri_runtime_cef::CefRuntime;
 
 use crate::{
     app::App,
-    screen::{GlassAppearance, GlassRegion, GlassStyle, SystemGlass, system_glass},
+    screen::{GlassAppearance, GlassRegion, GlassStyle, GlassTone, SystemGlass},
 };
 
 /// A canvas element's rectangle, in CSS pixels from the window's corner.
@@ -187,31 +187,32 @@ pub fn set_window_controls_visible(
         .set_window_controls_visible(visible);
 }
 
-/// Reads current OS Liquid Glass / Reduce Transparency preferences.
+/// Reads current OS Liquid Glass capabilities, public Accessibility display
+/// preferences, and this window's native outer corner radius on the main thread.
 #[tauri::command]
 #[specta::specta]
-pub fn get_system_glass() -> SystemGlass {
-    system_glass()
+pub async fn get_system_glass(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+) -> super::Result<SystemGlass> {
+    Ok(app.screen(window.label()).system_glass().await)
 }
 
-/// Configures native Liquid Glass backdrop, compositor canvas refraction, and
-/// OS window appearance.
+/// Configures native Liquid Glass style, OS window appearance, and backing tone.
 #[tauri::command]
 #[specta::specta]
 pub fn set_window_glass(
     app: State<'_, Arc<App>>,
     window: Window<CefRuntime>,
     style: GlassStyle,
-    tint: f32,
     appearance: GlassAppearance,
-    dark: bool,
+    tone: GlassTone,
 ) {
     app.screen(window.label())
-        .set_window_glass(style, tint, appearance, dark);
+        .set_window_glass(style, appearance, tone);
 }
 
-/// Sets the floating glass rectangles over the window, in CSS pixels, for GPU
-/// canvas blur and refraction underneath semi-transparent overlays.
+/// Sets the native `NSGlassEffectView` regions over the window, in CSS pixels (DIPs).
 #[tauri::command]
 #[specta::specta]
 pub fn set_glass_regions(

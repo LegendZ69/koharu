@@ -16,7 +16,6 @@ import {
   Palette,
   Pencil,
   RotateCcw,
-  SlidersHorizontal,
   Sparkles,
   Sun,
   Type,
@@ -61,7 +60,6 @@ import {
 import {
   DEFAULT_CANVAS_SETTINGS,
   DEFAULT_LIQUID_GLASS,
-  DEFAULT_LIQUID_GLASS_TINT,
   useKoharuStore,
   type CanvasColor,
   type ReaderFit,
@@ -71,7 +69,6 @@ import {
 import { commands, type GlassStyle } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
-import { Slider } from '@koharu/ui/components/slider'
 import { Switch } from '@koharu/ui/components/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@koharu/ui/components/tabs'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
@@ -124,7 +121,10 @@ export function SettingsPage() {
       orientation='vertical'
       className='settings-page min-h-0 flex-1 gap-0 bg-transparent text-foreground'
     >
-      <nav className='flex w-64 shrink-0 flex-col bg-[var(--surface-sidebar)] px-3 py-4'>
+      <nav
+        data-liquid-glass='chrome'
+        className='liquid-glass-chrome flex w-64 shrink-0 flex-col bg-[var(--surface-sidebar)] px-3 py-4'
+      >
         <Button
           type='button'
           variant='ghost'
@@ -276,8 +276,6 @@ function AppearancePreferences() {
   const { t, i18n } = useTranslation()
   const liquidGlass = useKoharuStore((state) => state.liquidGlass)
   const setLiquidGlass = useKoharuStore((state) => state.setLiquidGlass)
-  const liquidGlassTint = useKoharuStore((state) => state.liquidGlassTint)
-  const setLiquidGlassTint = useKoharuStore((state) => state.setLiquidGlassTint)
   const systemGlass = useSystemGlass().data
   const themes = [
     ['light', Sun],
@@ -287,18 +285,12 @@ function AppearancePreferences() {
   ] as const
   const glassStyles = [
     ['off', CircleOff],
-    ['system', Monitor],
     ['regular', Sparkles],
     ['clear', Droplets],
-    ['custom', SlidersHorizontal],
   ] as const satisfies ReadonlyArray<readonly [GlassStyle, typeof Sparkles]>
   const themeModified = (theme ?? 'system') !== 'system'
-  const glassModified =
-    liquidGlass !== DEFAULT_LIQUID_GLASS ||
-    (liquidGlass === 'custom' && Math.abs(liquidGlassTint - DEFAULT_LIQUID_GLASS_TINT) > 0.001)
+  const glassModified = liquidGlass !== DEFAULT_LIQUID_GLASS
   const languageModified = (i18n.resolvedLanguage ?? i18n.language) !== 'en-US'
-  const customPercent = Math.round(liquidGlassTint * 100)
-  const systemPercent = Math.round((systemGlass?.tint_amount ?? 0.5) * 100)
 
   return (
     <PreferencePage
@@ -307,7 +299,6 @@ function AppearancePreferences() {
       onReset={() => {
         setTheme('system')
         setLiquidGlass(DEFAULT_LIQUID_GLASS)
-        setLiquidGlassTint(DEFAULT_LIQUID_GLASS_TINT)
         void i18n.changeLanguage('en-US')
       }}
       resetDisabled={!themeModified && !glassModified && !languageModified}
@@ -323,7 +314,7 @@ function AppearancePreferences() {
             value={theme ? [theme] : []}
             onValueChange={([next]) => next && setTheme(next)}
             aria-label={t('settings.appearance.theme')}
-            className='grid w-full grid-cols-4 gap-0 rounded-xl border border-input bg-background p-0.5'
+            className='grid w-full grid-cols-4 gap-0 rounded-xl border border-input bg-[var(--surface-well)] p-0.5'
           >
             {themes.map(([value, Icon]) => (
               <ToggleGroupItem
@@ -341,21 +332,14 @@ function AppearancePreferences() {
           title={t('settings.appearance.liquidGlass')}
           description={t('settings.appearance.liquidGlassDescription')}
           stacked
-          onReset={
-            glassModified
-              ? () => {
-                  setLiquidGlass(DEFAULT_LIQUID_GLASS)
-                  setLiquidGlassTint(DEFAULT_LIQUID_GLASS_TINT)
-                }
-              : undefined
-          }
+          onReset={glassModified ? () => setLiquidGlass(DEFAULT_LIQUID_GLASS) : undefined}
         >
-          <div className='space-y-2.5'>
+          <div className='space-y-2'>
             <ToggleGroup
               value={[liquidGlass]}
               onValueChange={([next]) => next && setLiquidGlass(next as GlassStyle)}
               aria-label={t('settings.appearance.liquidGlass')}
-              className='grid w-full grid-cols-5 gap-0 rounded-xl border border-input bg-background p-0.5'
+              className='grid w-full grid-cols-3 gap-0 rounded-xl border border-input bg-[var(--surface-well)] p-0.5'
             >
               {glassStyles.map(([value, Icon]) => (
                 <ToggleGroupItem
@@ -371,38 +355,16 @@ function AppearancePreferences() {
               ))}
             </ToggleGroup>
 
-            {liquidGlass === 'system' && systemGlass && (
+            {liquidGlass !== 'off' && systemGlass?.native_glass && (
               <p className='text-[10px] text-muted-foreground'>
                 {systemGlass.reduce_transparency
                   ? t('settings.appearance.liquidGlassSystemReduced')
-                  : t('settings.appearance.liquidGlassSystemTint', { percent: systemPercent })}
+                  : systemGlass.increase_contrast
+                    ? t('settings.appearance.liquidGlassSystemContrast')
+                    : systemGlass.interactive_glass
+                      ? t('settings.appearance.liquidGlassNativeInteractive')
+                      : t('settings.appearance.liquidGlassNative')}
               </p>
-            )}
-
-            {liquidGlass === 'custom' && (
-              <div className='space-y-1.5 rounded-lg border border-border/60 bg-background/40 px-3 py-2.5'>
-                <div className='flex items-center justify-between text-[10px]'>
-                  <span className='font-medium text-foreground'>
-                    {t('settings.appearance.liquidGlassCustomTint')}
-                  </span>
-                  <span className='text-muted-foreground tabular-nums'>{customPercent}%</span>
-                </div>
-                <Slider
-                  aria-label={t('settings.appearance.liquidGlassCustomTint')}
-                  min={0}
-                  max={100}
-                  step={1}
-                  value={customPercent}
-                  onValueChange={(next) => {
-                    const numeric = Array.isArray(next) ? next[0] : next
-                    if (typeof numeric === 'number') setLiquidGlassTint(numeric / 100)
-                  }}
-                />
-                <div className='flex items-center justify-between text-[9px] text-muted-foreground'>
-                  <span>{t('settings.appearance.liquidGlassCustomClear')}</span>
-                  <span>{t('settings.appearance.liquidGlassCustomTinted')}</span>
-                </div>
-              </div>
             )}
           </div>
         </PreferenceRow>

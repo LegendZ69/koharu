@@ -27,6 +27,7 @@ import {
   type ProjectAnswer,
   type RestoredProject,
   type RunId,
+  type SystemGlass,
 } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
@@ -238,15 +239,20 @@ export function useHardwareCapabilities() {
   })
 }
 
-/** Current OS Liquid Glass / Reduce Transparency settings (refreshed on focus). */
+export const DEFAULT_SYSTEM_GLASS: SystemGlass = {
+  native_glass: false,
+  interactive_glass: false,
+  reduce_transparency: false,
+  increase_contrast: false,
+  window_corner_radius: 0,
+}
+
+/** Current OS Liquid Glass capabilities, public Accessibility display options,
+ * and native outer window corner radius (also updated live via `events.systemGlass`). */
 export function useSystemGlass() {
   return useQuery({
     queryKey: systemGlassKey,
-    queryFn: () =>
-      commands.getSystemGlass().catch(() => ({
-        reduce_transparency: false,
-        tint_amount: null,
-      })),
+    queryFn: () => commands.getSystemGlass().catch(() => DEFAULT_SYSTEM_GLASS),
     refetchOnMount: 'always',
     refetchOnWindowFocus: true,
     staleTime: 0,

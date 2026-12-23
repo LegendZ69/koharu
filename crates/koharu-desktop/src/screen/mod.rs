@@ -57,11 +57,11 @@ use winit::{
 };
 
 use self::{
-    compose::Compositor, glass::WindowBackdrop, input::Input, lockstep::Lockstep, pace::Pacer,
+    compose::Compositor, glass::NativeGlassHost, input::Input, lockstep::Lockstep, pace::Pacer,
     paint::Painted, shared::Importer,
 };
 pub use self::{
-    glass::{GlassAppearance, GlassRegion, GlassStyle, SystemGlass, system_glass},
+    glass::{GlassAppearance, GlassRegion, GlassStyle, GlassTone, SystemGlass},
     input::Pointer,
     keys::{Place, places},
     shared::sharing,
@@ -455,32 +455,50 @@ impl Screen {
         });
     }
 
-    /// Configures native Liquid Glass backdrop, wgpu canvas refraction, and
-    /// OS window appearance for this window.
+    /// Reads current OS Liquid Glass capabilities, public Accessibility display
+    /// preferences, and this window's native outer corner radius on the main thread.
+    pub async fn system_glass(&self) -> SystemGlass {
+        let Some(handle) = self.handle.get().cloned() else {
+            return glass::system_glass(None);
+        };
+        let label = self.label.clone();
+        let (sender, receiver) = oneshot::channel();
+        if handle
+            .run_on_main_thread(move || {
+                let info = with(&label, |main| {
+                    let window = main.window();
+                    let info = glass::system_glass(window.as_deref());
+                    main.last_system_glass = Some(info);
+                    info
+                })
+                .unwrap_or_else(|| glass::system_glass(None));
+                let _ = sender.send(info);
+            })
+            .is_err()
+        {
+            return glass::system_glass(None);
+        }
+        receiver.await.unwrap_or_else(|_| glass::system_glass(None))
+    }
+
+    /// Configures native Liquid Glass style, OS window appearance, and backing tone.
     pub fn set_window_glass(
         &self,
         style: GlassStyle,
-        tint: f32,
         appearance: GlassAppearance,
-        dark: bool,
+        tone: GlassTone,
     ) {
         let Some(handle) = self.handle.get().cloned() else {
             return;
         };
         let label = self.label.clone();
-        let tint = if tint.is_finite() {
-            tint.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
         if let Err(error) = handle.clone().run_on_main_thread(move || {
             let appearance_change = with(&label, |main| {
                 main.glass_style = style;
-                main.glass_tint = tint;
-                main.glass_dark = dark;
-                let resolved = style.resolve(tint);
+                main.glass_tone = tone;
                 if let Some(window) = main.window() {
-                    main.backdrop.apply(window.as_ref(), resolved, dark);
+                    main.glass
+                        .sync(window.as_ref(), style, tone, &main.glass_regions);
                 }
                 let changed = main.glass_appearance != appearance;
                 main.glass_appearance = appearance;
@@ -514,12 +532,19 @@ impl Screen {
         }
     }
 
-    /// Sets the floating glass rectangles over the window, in CSS pixels, so
-    /// the compositor refracts and blurs the GPU canvas underneath them.
+    /// Sets the native `NSGlassEffectView` regions over the window, in CSS pixels (DIPs).
     pub fn set_glass_regions(&self, regions: Vec<GlassRegion>) {
         self.change(move |main| {
             if main.glass_regions != regions {
                 main.glass_regions = regions;
+                if let Some(window) = main.window() {
+                    main.glass.sync(
+                        window.as_ref(),
+                        main.glass_style,
+                        main.glass_tone,
+                        &main.glass_regions,
+                    );
+                }
             }
         });
     }
@@ -593,18 +618,18 @@ struct Main {
     /// The frames a second CEF renders the page at, and the pacer paces
     /// by: that monitor's refresh rate.
     frame_rate: i32,
-    /// Liquid Glass mode for window chrome and floating overlays.
+    /// Liquid Glass style for native macOS `NSGlassEffectView` surfaces.
     glass_style: GlassStyle,
-    /// Custom Liquid Glass frost/tint level (`0.0` = clearest .. `1.0` = heaviest tint).
-    glass_tint: f32,
     /// Last synced OS window appearance for traffic lights and native glass.
     glass_appearance: GlassAppearance,
-    /// Whether the active UI theme is dark or OLED.
-    glass_dark: bool,
-    /// Floating glass rectangles over the window, in CSS pixels.
+    /// Visual tone for the opaque window backing layer beneath native glass.
+    glass_tone: GlassTone,
+    /// Native Liquid Glass regions over the window, in CSS pixels (DIPs).
     glass_regions: Vec<GlassRegion>,
-    /// Native behind-window Liquid Glass view on macOS.
-    backdrop: WindowBackdrop,
+    /// Native AppKit `NSGlassEffectContainerView` + Layer 2 UI overlay host on macOS.
+    glass: NativeGlassHost,
+    /// Last reported `SystemGlass` snapshot for this window (to emit live updates on change).
+    last_system_glass: Option<SystemGlass>,
     /// Whether native traffic lights should remain visible.
     controls_visible: bool,
 }
@@ -905,9 +930,12 @@ impl Main {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let resolved_glass = self.glass_style.resolve(self.glass_tint);
-        self.backdrop
-            .apply(window.as_ref(), resolved_glass, self.glass_dark);
+        let native_glass = self.glass.sync(
+            window.as_ref(),
+            self.glass_style,
+            self.glass_tone,
+            &self.glass_regions,
+        );
         // What the window made on a lost GPU goes with it, to be made again
         // on the process's new one: the surface below, and CEF's frames,
         // which CEF paints again after this call returns.
@@ -949,19 +977,22 @@ impl Main {
                 }
             }
         }
-        let scale = window.scale_factor();
         let viewport = self.physical_viewport();
         let Some(compositor) = self.compositor.as_mut() else {
             return;
         };
+        if native_glass
+            && let Some(overlay_handle) = self.glass.overlay_handle()
+            && let Err(error) = compositor.ensure_overlay(&self.gpu, overlay_handle)
+        {
+            tracing::error!("failed to create the Liquid Glass UI overlay surface: {error:#}");
+        }
         let canvas = self.lockstep.picture(self.canvas.as_mut(), viewport);
         if let Err(error) = compositor.present(
             &self.gpu,
             (size.width, size.height),
-            scale,
-            resolved_glass,
-            self.glass_dark,
-            &self.glass_regions,
+            native_glass,
+            self.glass_tone,
             &mut self.painted,
             canvas,
             std::mem::take(&mut self.captures),
@@ -1175,12 +1206,12 @@ pub fn open(
                 shared: frames,
                 monitor: None,
                 frame_rate: refresh::FALLBACK,
-                glass_style: GlassStyle::System,
-                glass_tint: 0.5,
+                glass_style: GlassStyle::Regular,
                 glass_appearance: GlassAppearance::System,
-                glass_dark: false,
+                glass_tone: GlassTone::Light,
                 glass_regions: Vec::new(),
-                backdrop: WindowBackdrop::default(),
+                glass: NativeGlassHost::default(),
+                last_system_glass: None,
                 controls_visible: true,
             },
         );
@@ -1214,6 +1245,10 @@ pub fn open(
     {
         static CHORDS: Once = Once::new();
         CHORDS.call_once(keys::take_edit_chords);
+        static ACCESSIBILITY: Once = Once::new();
+        ACCESSIBILITY.call_once(|| {
+            glass::observe_accessibility(broadcast_system_glass);
+        });
     }
     window.show()?;
     window.set_focus()?;
@@ -1364,7 +1399,10 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
     match event {
         WindowEvent::Destroyed => {
             with(label, |main| {
-                main.backdrop.clear();
+                // Drop Compositor first so the Layer 2 overlay `wgpu::Surface`
+                // releases its `CAMetalLayer` before `NativeGlassHost` removes its NSView.
+                main.compositor = None;
+                main.glass.clear();
                 main.set_canvas(None);
             });
             WINDOWS.with_borrow_mut(|windows| windows.remove(label));
@@ -1373,7 +1411,10 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
         WindowEvent::RedrawRequested => {
             with(label, |main| main.present(&window));
         }
-        WindowEvent::SurfaceResized(_) => window.request_redraw(),
+        WindowEvent::SurfaceResized(_) => {
+            notify_system_glass_if_changed(label, window.as_ref());
+            window.request_redraw();
+        }
         WindowEvent::Moved(_) => follow_monitor(label),
         WindowEvent::ScaleFactorChanged { .. } => change(label, Main::place),
         WindowEvent::Focused(focused) => {
@@ -1428,6 +1469,44 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
                 input::pointer(app, label, window.as_ref(), pointer);
             }
         }
+    }
+}
+
+/// Emits `events::SYSTEM_GLASS` to every open window after macOS Accessibility
+/// display options (Reduce Transparency / Increase Contrast) change.
+#[cfg(target_os = "macos")]
+fn broadcast_system_glass() {
+    let updates: Vec<(AppHandle<CefRuntime>, String, SystemGlass)> =
+        WINDOWS.with_borrow_mut(|windows| {
+            windows
+                .iter_mut()
+                .map(|(label, main)| {
+                    let window = main.window();
+                    let info = glass::system_glass(window.as_deref());
+                    main.last_system_glass = Some(info);
+                    main.request_redraw();
+                    (main.handle.clone(), label.clone(), info)
+                })
+                .collect()
+        });
+    for (handle, label, info) in updates {
+        events::SYSTEM_GLASS.tell_window(&handle, &label, info);
+    }
+}
+
+/// Emits `events::SYSTEM_GLASS` for `label` when its native outer corner radius
+/// or OS accessibility state changes (e.g. entering/exiting fullscreen).
+fn notify_system_glass_if_changed(label: &str, window: &dyn Window) {
+    let update = with(label, |main| {
+        let info = glass::system_glass(Some(window));
+        (main.last_system_glass != Some(info)).then(|| {
+            main.last_system_glass = Some(info);
+            (main.handle.clone(), info)
+        })
+    })
+    .flatten();
+    if let Some((handle, info)) = update {
+        events::SYSTEM_GLASS.tell_window(&handle, label, info);
     }
 }
 

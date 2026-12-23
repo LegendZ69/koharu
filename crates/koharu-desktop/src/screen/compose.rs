@@ -2,6 +2,12 @@
 //! surface: the canvas's texture in its viewport, then CEF's paint over it,
 //! then CEF's popup. CEF's bytes and the canvas's are already sRGB-encoded,
 //! so the surface format isn't an sRGB one and nothing converts them.
+//!
+//! When native macOS 26+ Liquid Glass is active, the frame splits cleanly across
+//! two Metal layers sandwiching AppKit's `NSGlassEffectContainerView`s:
+//! - Layer 0 (`surface`, opaque): window backing tone + exact 1:1 GPU canvas.
+//! - Layer 1 (AppKit `NativeGlassHost`): real `NSGlassEffectView` panels.
+//! - Layer 2 (`overlay`, transparent): CEF's premultiplied UI paint + popup.
 
 use std::sync::Arc;
 
@@ -10,10 +16,11 @@ use image::RgbaImage;
 use koharu_renderer::Gpu;
 use kurbo::Rect;
 use tokio::sync::oneshot;
+use wgpu::rwh::{RawDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
 use super::{
-    glass::{GlassRegion, ResolvedGlass},
+    glass::GlassTone,
     paint::{Paint, Painted},
 };
 
@@ -51,180 +58,29 @@ fn fragment(vertex: Vertex) -> @location(0) vec4<f32> {
 }
 ";
 
-/// Draws a frosted, refracting Liquid Glass backdrop over the canvas texture
-/// inside a rounded rectangle, before CEF paints its floating UI on top.
-const GLASS_SHADER: &str = r"
-struct GlassUniforms {
-    // Clipped draw quad in physical window pixels: (x0, y0, x1, y1)
-    quad: vec4<f32>,
-    // Full rounded-rect region in physical window pixels: (x0, y0, x1, y1)
-    region: vec4<f32>,
-    // Canvas viewport in physical window pixels: (x0, y0, x1, y1)
-    canvas: vec4<f32>,
-    // (window_width, window_height, corner_radius_px, scale_factor)
-    metrics: vec4<f32>,
-    // (blur_radius_px, refract_px, saturation, is_dark)
-    params: vec4<f32>,
-    // (rim_intensity, chromatic_px, is_clear, _pad)
-    optics: vec4<f32>,
-}
-
-@group(0) @binding(0) var<uniform> u: GlassUniforms;
-@group(0) @binding(1) var source: texture_2d<f32>;
-@group(0) @binding(2) var linear_sampler: sampler;
-
-struct GlassVertex {
-    @builtin(position) position: vec4<f32>,
-    @location(0) pixel: vec2<f32>,
-}
-
-@vertex
-fn vertex(@builtin(vertex_index) index: u32) -> GlassVertex {
-    let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
-    let px = mix(u.quad.x, u.quad.z, uv.x);
-    let py = mix(u.quad.y, u.quad.w, uv.y);
-    let ndc = vec2<f32>(
-        px / u.metrics.x * 2.0 - 1.0,
-        1.0 - py / u.metrics.y * 2.0,
-    );
-    return GlassVertex(vec4<f32>(ndc, 0.0, 1.0), vec2<f32>(px, py));
-}
-
-// Precomputed 13-tap normalized Vogel disk Gaussian kernel: (dx, dy, weight).
-// Eliminates per-fragment sin/cos/sqrt/exp calls and halves texture bandwidth.
-const VOGEL_13: array<vec3<f32>, 13> = array<vec3<f32>, 13>(
-    vec3<f32>( 0.071068,  0.182787, 0.175086),
-    vec3<f32>(-0.304622, -0.150300, 0.147828),
-    vec3<f32>( 0.421051, -0.122571, 0.124813),
-    vec3<f32>(-0.269389,  0.443464, 0.105381),
-    vec3<f32>(-0.114429, -0.577113, 0.088975),
-    vec3<f32>( 0.524260,  0.385004, 0.075123),
-    vec3<f32>(-0.702972,  0.076361, 0.063427),
-    vec3<f32>( 0.501389, -0.570554, 0.053552),
-    vec3<f32>( 0.016709,  0.808435, 0.045215),
-    vec3<f32>(-0.590345, -0.618274, 0.038176),
-    vec3<f32>( 0.896708,  0.060055, 0.032232),
-    vec3<f32>(-0.734429,  0.587562, 0.027214),
-    vec3<f32>( 0.150811, -0.968914, 0.022977),
-);
-
-fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(p) - (half_size - vec2<f32>(radius));
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
-
-@fragment
-fn fragment(v: GlassVertex) -> @location(0) vec4<f32> {
-    let center = 0.5 * (u.region.xy + u.region.zw);
-    let half_size = 0.5 * (u.region.zw - u.region.xy);
-    let radius = min(u.metrics.z, min(half_size.x, half_size.y));
-    let rel = v.pixel - center;
-    let d = sd_rounded_box(rel, half_size, radius);
-    let mask = smoothstep(0.5, -0.5, d);
-    if mask <= 0.001 {
-        discard;
-    }
-
-    let scale = max(u.metrics.w, 1.0);
-    let gx = sd_rounded_box(rel + vec2<f32>(1.0, 0.0), half_size, radius)
-           - sd_rounded_box(rel - vec2<f32>(1.0, 0.0), half_size, radius);
-    let gy = sd_rounded_box(rel + vec2<f32>(0.0, 1.0), half_size, radius)
-           - sd_rounded_box(rel - vec2<f32>(0.0, 1.0), half_size, radius);
-    let n = normalize(vec2<f32>(gx, gy) + vec2<f32>(1e-5, 0.0));
-
-    let bevel_width = clamp(min(half_size.x, half_size.y) * 0.48, 8.0 * scale, 20.0 * scale);
-    let edge_t = clamp(1.0 + d / bevel_width, 0.0, 1.0);
-    let lens = edge_t * edge_t * (3.0 - 2.0 * edge_t);
-    let curve = lens * lens;
-
-    let canvas_size = max(u.canvas.zw - u.canvas.xy, vec2<f32>(1.0));
-    let px_to_uv = 1.0 / canvas_size;
-    let base_uv = (v.pixel - u.canvas.xy) * px_to_uv;
-    let refracted_uv = base_uv - n * (u.params.y * curve) * px_to_uv;
-
-    // 13-tap precomputed Vogel disk Gaussian blur over the refracted canvas pixels.
-    let blur_uv = u.params.x * px_to_uv;
-    var rgb = vec3<f32>(0.0);
-    for (var i: i32 = 0; i < 13; i = i + 1) {
-        let tap = VOGEL_13[i];
-        let sample_uv = clamp(refracted_uv + tap.xy * blur_uv, vec2<f32>(0.001), vec2<f32>(0.999));
-        rgb += textureSampleLevel(source, linear_sampler, sample_uv, 0.0).rgb * tap.z;
-    }
-
-    // Subtle crystal chromatic dispersion right along the curved lens rim.
-    if curve > 0.02 && u.optics.y > 0.0 {
-        let disp = n * (u.optics.y * curve) * px_to_uv;
-        let uv_r = clamp(refracted_uv + disp, vec2<f32>(0.001), vec2<f32>(0.999));
-        let uv_b = clamp(refracted_uv - disp, vec2<f32>(0.001), vec2<f32>(0.999));
-        let r_sample = textureSampleLevel(source, linear_sampler, uv_r, 0.0).r;
-        let b_sample = textureSampleLevel(source, linear_sampler, uv_b, 0.0).b;
-        let disp_mix = curve * 0.38;
-        rgb.r = mix(rgb.r, r_sample, disp_mix);
-        rgb.b = mix(rgb.b, b_sample, disp_mix);
-    }
-
-    // Vibrancy lift so artwork colors glow through the glass without turning muddy.
-    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    rgb = clamp(mix(vec3<f32>(luma), rgb, u.params.z), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    // Directional Fresnel specular highlight along the curved rim.
-    let rim = smoothstep(2.5 * scale, 0.0, -d);
-    let top_light = max(0.0, dot(n, normalize(vec2<f32>(-0.45, -0.89))));
-    let bot_light = max(0.0, dot(n, normalize(vec2<f32>(0.45, 0.89))));
-    let specular = rim * (0.24 + 0.76 * pow(top_light, 1.6) + 0.30 * pow(bot_light, 2.0)) * u.optics.x;
-    rgb = clamp(rgb + vec3<f32>(specular), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    return vec4<f32>(rgb, mask);
-}
-";
-
-const MAX_GLASS_REGIONS: usize = 24;
-const GLASS_UNIFORM_STRIDE: usize = 256;
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct GlassUniforms {
-    quad: [f32; 4],
-    region: [f32; 4],
-    canvas: [f32; 4],
-    metrics: [f32; 4],
-    params: [f32; 4],
-    optics: [f32; 4],
+struct OverlaySurface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
 }
 
 pub struct Compositor {
     surface: wgpu::Surface<'static>,
+    /// Layer 2 transparent Metal surface above AppKit's `NSGlassEffectContainerView`s
+    /// for CEF's UI paint and popup when native Liquid Glass is active on macOS 26+.
+    overlay: Option<OverlaySurface>,
     /// On X11, the window the surface is on, inside the window's own.
     #[cfg(target_os = "linux")]
     child: Option<Arc<x11::Child>>,
     config: wgpu::SurfaceConfiguration,
-    /// Preferred alpha mode when Liquid Glass makes window chrome translucent.
-    transparent_alpha: Option<wgpu::CompositeAlphaMode>,
-    /// Preferred alpha mode when Liquid Glass is disabled.
-    opaque_alpha: wgpu::CompositeAlphaMode,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The canvas, which covers its viewport.
     opaque: wgpu::RenderPipeline,
     /// CEF's premultiplied paints.
     blended: wgpu::RenderPipeline,
-    /// Liquid Glass pass refracting and blurring `canvas` under floating UI.
-    glass_pipeline: wgpu::RenderPipeline,
-    glass_layout: wgpu::BindGroupLayout,
-    glass_sampler: wgpu::Sampler,
-    glass_uniforms: wgpu::Buffer,
-    glass_uniform_cache: Vec<u8>,
-    glass_source: Option<GlassSource>,
-    glass_count: usize,
-    glass_enabled: bool,
     canvas: Layer,
     view: Layer,
     popup: Layer,
-}
-
-struct GlassSource {
-    texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
 }
 
 /// One textured rectangle of the frame.
@@ -270,12 +126,6 @@ impl Compositor {
         } else {
             wgpu::CompositeAlphaMode::Auto
         };
-        let transparent_alpha = [
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::PostMultiplied,
-        ]
-        .into_iter()
-        .find(|mode| capabilities.alpha_modes.contains(mode));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -294,7 +144,7 @@ impl Compositor {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -335,7 +185,7 @@ impl Compositor {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |blend: wgpu::BlendState| {
+        let pipeline = |blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("koharu compositor"),
                 layout: Some(&pipeline_layout),
@@ -368,106 +218,6 @@ impl Compositor {
         let opaque = pipeline(wgpu::BlendState::REPLACE);
         let blended = pipeline(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
 
-        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("koharu liquid glass"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<GlassUniforms>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let glass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("koharu liquid glass"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let glass_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("koharu liquid glass"),
-            source: wgpu::ShaderSource::Wgsl(GLASS_SHADER.into()),
-        });
-        let glass_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("koharu liquid glass"),
-                bind_group_layouts: &[Some(&glass_layout)],
-                immediate_size: 0,
-            });
-        // Blends refracted RGB over the canvas while preserving destination
-        // alpha (1.0), so the canvas viewport never leaks desktop transparency.
-        let glass_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("koharu liquid glass"),
-            layout: Some(&glass_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &glass_module,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &glass_module,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(glass_blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let glass_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("koharu liquid glass uniforms"),
-            size: (MAX_GLASS_REGIONS * GLASS_UNIFORM_STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let layer = || Layer {
             placement: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("koharu compositor placement"),
@@ -480,27 +230,64 @@ impl Compositor {
         };
         Ok(Self {
             surface,
+            overlay: None,
             #[cfg(target_os = "linux")]
             child,
             config,
-            transparent_alpha,
-            opaque_alpha,
             layout,
             sampler,
             opaque,
             blended,
-            glass_pipeline,
-            glass_layout,
-            glass_sampler,
-            glass_uniforms,
-            glass_uniform_cache: Vec::new(),
-            glass_source: None,
-            glass_count: 0,
-            glass_enabled: false,
             canvas: layer(),
             view: layer(),
             popup: layer(),
         })
+    }
+
+    /// Ensures the Layer 2 transparent UI overlay surface is attached to `handle`
+    /// (macOS pass-through `NSView` positioned above `NSGlassEffectContainerView`s).
+    pub fn ensure_overlay(&mut self, gpu: &Gpu, handle: RawWindowHandle) -> Result<()> {
+        if self.overlay.is_some() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        let display_handle = RawDisplayHandle::AppKit(wgpu::rwh::AppKitDisplayHandle::new());
+        #[cfg(not(target_os = "macos"))]
+        let display_handle = {
+            let _ = handle;
+            return Ok(());
+        };
+        // SAFETY: `handle` is our live pass-through `NSView` owned by `NativeGlassHost`,
+        // which outlives `Compositor` (`Compositor` is dropped before `NativeGlassHost::clear`).
+        let surface = unsafe {
+            gpu.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(display_handle),
+                    raw_window_handle: handle,
+                })
+        }
+        .context("failed to create the Liquid Glass UI overlay surface")?;
+        let capabilities = surface.get_capabilities(&gpu.adapter);
+        let alpha_mode = [
+            wgpu::CompositeAlphaMode::PostMultiplied,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        ]
+        .into_iter()
+        .find(|mode| capabilities.alpha_modes.contains(mode))
+        .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.config.format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 0,
+            height: 0,
+            desired_maximum_frame_latency: 2,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode,
+            view_formats: Vec::new(),
+        };
+        self.overlay = Some(OverlaySurface { surface, config });
+        Ok(())
     }
 
     /// Draws a frame of the window's `size`, from CEF's latest paints and
@@ -510,30 +297,26 @@ impl Compositor {
         &mut self,
         gpu: &Gpu,
         size: (u32, u32),
-        scale: f64,
-        glass: ResolvedGlass,
-        glass_dark: bool,
-        glass_regions: &[GlassRegion],
+        native_glass: bool,
+        tone: GlassTone,
         painted: &mut Painted,
         canvas: Option<(&wgpu::Texture, Rect)>,
         captures: Vec<oneshot::Sender<RgbaImage>>,
     ) -> Result<()> {
-        let wanted_alpha = if glass.enabled {
-            self.transparent_alpha.unwrap_or(self.opaque_alpha)
-        } else {
-            self.opaque_alpha
-        };
-        self.glass_enabled = glass.enabled;
-        let size_changed = (self.config.width, self.config.height) != size;
-        let alpha_changed = self.config.alpha_mode != wanted_alpha;
-        if size_changed || alpha_changed {
+        let split_layers = native_glass && self.overlay.is_some();
+        if (self.config.width, self.config.height) != size {
             (self.config.width, self.config.height) = size;
-            self.config.alpha_mode = wanted_alpha;
             #[cfg(target_os = "linux")]
-            if size_changed && let Some(child) = &self.child {
+            if let Some(child) = &self.child {
                 child.resize(size)?;
             }
             self.configure(gpu)?;
+        }
+        if split_layers && let Some(overlay) = &mut self.overlay {
+            if (overlay.config.width, overlay.config.height) != size {
+                (overlay.config.width, overlay.config.height) = size;
+                Self::configure_surface(gpu, &overlay.surface, &overlay.config)?;
+            }
         }
         self.view.rect = match &painted.view_frame {
             Some(frame) => self
@@ -562,31 +345,17 @@ impl Compositor {
             (None, _) => None,
         };
         self.canvas.rect = None;
-        self.glass_count = 0;
         if let Some((texture, viewport)) = canvas {
             self.canvas.show(gpu, &self.layout, &self.sampler, texture);
             self.canvas.rect = Some(viewport);
-            if glass.enabled && !glass_regions.is_empty() {
-                self.prepare_glass(
-                    gpu,
-                    texture,
-                    size,
-                    viewport,
-                    scale as f32,
-                    glass,
-                    glass_dark,
-                    glass_regions,
-                );
-            }
         }
         for layer in [&self.canvas, &self.view, &self.popup] {
             layer.place(gpu, size);
         }
 
-        let frame = match self.surface.get_current_texture() {
+        let base_frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            // Nothing to draw on now; the next redraw tries again.
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(());
             }
@@ -594,21 +363,54 @@ impl Compositor {
                 self.configure(gpu)?;
                 return Ok(());
             }
-            // A lost surface takes a new one, as wgpu documents, and so does
-            // one failing validation: the caller draws on a new one.
             wgpu::CurrentSurfaceTexture::Lost => bail!("the window's surface was lost"),
             wgpu::CurrentSurfaceTexture::Validation => {
                 bail!("the window's surface failed validation")
             }
         };
-        let target = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        self.draw(gpu, &target);
-        gpu.queue.present(frame);
+
+        let clear = tone.clear_color();
+        if split_layers {
+            let ui_frame = {
+                let overlay = self.overlay.as_ref().expect("checked above");
+                match overlay.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
+                        return Ok(());
+                    }
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        Self::configure_surface(gpu, &overlay.surface, &overlay.config)?;
+                        return Ok(());
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        bail!("the Liquid Glass overlay surface was lost")
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        bail!("the Liquid Glass overlay surface failed validation")
+                    }
+                }
+            };
+            let base_target = base_frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let ui_target = ui_frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.draw_split(gpu, &base_target, &ui_target, clear);
+            gpu.queue.present(base_frame);
+            gpu.queue.present(ui_frame);
+        } else {
+            let target = base_frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.draw_combined(gpu, &target, clear);
+            gpu.queue.present(base_frame);
+        }
 
         if !captures.is_empty() {
-            let image = self.capture(gpu, size)?;
+            let image = self.capture(gpu, size, clear)?;
             for capture in captures {
                 let _ = capture.send(image.clone());
             }
@@ -616,131 +418,93 @@ impl Compositor {
         Ok(())
     }
 
-    /// Configures the surface for `config`. wgpu reports a failed configure
+    fn configure(&self, gpu: &Gpu) -> Result<()> {
+        Self::configure_surface(gpu, &self.surface, &self.config)
+    }
+
+    /// Configures `surface` for `config`. wgpu reports a failed configure
     /// to the device rather than to the call, and drops the configuration
     /// first, so the surface it leaves unconfigured would panic on the next
     /// frame; this fails instead.
-    fn configure(&self, gpu: &Gpu) -> Result<()> {
+    fn configure_surface(
+        gpu: &Gpu,
+        surface: &wgpu::Surface<'static>,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> Result<()> {
         gpu.catch(|| {
-            self.surface.configure(&gpu.device, &self.config);
+            surface.configure(&gpu.device, config);
             Ok(())
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_glass(
-        &mut self,
+    /// Native 3-layer Liquid Glass frame: Layer 0 draws the opaque window backing
+    /// and GPU canvas; Layer 2 draws CEF's transparent UI + popup above AppKit's
+    /// `NSGlassEffectContainerView`s in a single command buffer submission.
+    fn draw_split(
+        &self,
         gpu: &Gpu,
-        canvas_texture: &wgpu::Texture,
-        (width, height): (u32, u32),
-        viewport: Rect,
-        scale: f32,
-        glass: ResolvedGlass,
-        dark: bool,
-        regions: &[GlassRegion],
+        base_target: &wgpu::TextureView,
+        ui_target: &wgpu::TextureView,
+        clear: wgpu::Color,
     ) {
-        if self
-            .glass_source
-            .as_ref()
-            .is_none_or(|source| source.texture != *canvas_texture)
-        {
-            let view = canvas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group =
-                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("koharu liquid glass"),
-                    layout: &self.glass_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.glass_uniforms,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(
-                                    std::mem::size_of::<GlassUniforms>() as u64
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.glass_sampler),
-                        },
-                    ],
-                });
-            self.glass_source = Some(GlassSource {
-                texture: canvas_texture.clone(),
-                bind_group,
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("koharu compositor (split)"),
             });
-        }
-
-        let t = glass.tint.clamp(0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        let blur_px = lerp(5.0, 22.0) * scale;
-        let refract_px = lerp(13.0, 5.5) * scale;
-        let saturation = lerp(1.10, 1.28);
-        let rim_intensity = if dark {
-            lerp(0.25, 0.13)
-        } else {
-            lerp(0.33, 0.20)
-        };
-        let chromatic_px = lerp(2.3, 0.9) * scale;
-        let clarity = 1.0 - t;
-
-        let cx0 = viewport.x0 as f32;
-        let cy0 = viewport.y0 as f32;
-        let cx1 = viewport.x1 as f32;
-        let cy1 = viewport.y1 as f32;
-        let mut staged = [0u8; MAX_GLASS_REGIONS * GLASS_UNIFORM_STRIDE];
-        let mut count = 0usize;
-
-        for region in regions {
-            if count >= MAX_GLASS_REGIONS {
-                break;
-            }
-            let rx0 = region.x * scale;
-            let ry0 = region.y * scale;
-            let rx1 = (region.x + region.width) * scale;
-            let ry1 = (region.y + region.height) * scale;
-            let qx0 = rx0.max(cx0);
-            let qy0 = ry0.max(cy0);
-            let qx1 = rx1.min(cx1);
-            let qy1 = ry1.min(cy1);
-            if qx1 - qx0 < 1.0 || qy1 - qy0 < 1.0 {
-                continue;
-            }
-            let uniforms = GlassUniforms {
-                quad: [qx0, qy0, qx1, qy1],
-                region: [rx0, ry0, rx1, ry1],
-                canvas: [cx0, cy0, cx1, cy1],
-                metrics: [width as f32, height as f32, region.radius * scale, scale],
-                params: [blur_px, refract_px, saturation, f32::from(dark)],
-                optics: [rim_intensity, chromatic_px, clarity, 0.0],
-            };
-            let bytes = bytemuck::bytes_of(&uniforms);
-            let offset = count * GLASS_UNIFORM_STRIDE;
-            staged[offset..offset + bytes.len()].copy_from_slice(bytes);
-            count += 1;
-        }
-        if count > 0 {
-            let bytes = &staged[..count * GLASS_UNIFORM_STRIDE];
-            if self.glass_uniform_cache.as_slice() != bytes {
-                gpu.queue.write_buffer(&self.glass_uniforms, 0, bytes);
-                self.glass_uniform_cache.clear();
-                self.glass_uniform_cache.extend_from_slice(bytes);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("koharu compositor layer 0 (canvas)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: base_target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
+                pass.set_pipeline(&self.opaque);
+                pass.set_bind_group(0, &source.bind_group, &[]);
+                pass.draw(0..4, 0..1);
             }
         }
-        self.glass_count = count;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("koharu compositor layer 2 (cef ui)"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ui_target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for layer in [&self.view, &self.popup] {
+                if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
+                    pass.set_pipeline(&self.blended);
+                    pass.set_bind_group(0, &source.bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                }
+            }
+        }
+        gpu.queue.submit([encoder.finish()]);
     }
 
-    fn draw(&self, gpu: &Gpu, target: &wgpu::TextureView) {
-        let clear = if self.glass_enabled && self.transparent_alpha.is_some() {
-            wgpu::Color::TRANSPARENT
-        } else {
-            wgpu::Color::BLACK
-        };
+    /// Single-layer frame used when Liquid Glass is Off, on non-macOS, and for `capture`.
+    fn draw_combined(&self, gpu: &Gpu, target: &wgpu::TextureView, clear: wgpu::Color) {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -767,16 +531,6 @@ impl Compositor {
                 pass.set_pipeline(&self.opaque);
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.draw(0..4, 0..1);
-                if self.glass_count > 0
-                    && let Some(glass) = &self.glass_source
-                {
-                    pass.set_pipeline(&self.glass_pipeline);
-                    for index in 0..self.glass_count {
-                        let offset = (index * GLASS_UNIFORM_STRIDE) as u32;
-                        pass.set_bind_group(0, &glass.bind_group, &[offset]);
-                        pass.draw(0..4, 0..1);
-                    }
-                }
             }
             for layer in [&self.view, &self.popup] {
                 if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
@@ -790,7 +544,12 @@ impl Compositor {
     }
 
     /// The frame again, drawn into a texture and read back as RGBA.
-    fn capture(&self, gpu: &Gpu, (width, height): (u32, u32)) -> Result<RgbaImage> {
+    fn capture(
+        &self,
+        gpu: &Gpu,
+        (width, height): (u32, u32),
+        clear: wgpu::Color,
+    ) -> Result<RgbaImage> {
         let texture = gpu.catch(|| {
             Ok(gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("koharu capture"),
@@ -807,9 +566,10 @@ impl Compositor {
                 view_formats: &[],
             }))
         })?;
-        self.draw(
+        self.draw_combined(
             gpu,
             &texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            clear,
         );
         let mut image = gpu.read_texture(&texture)?;
         match self.config.format {

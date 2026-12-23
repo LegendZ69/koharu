@@ -382,7 +382,8 @@ export function StartView() {
                   setGalleryOpen(next === 'gallery')
                 }}
                 aria-label={t('start.views')}
-                className='rounded-lg border border-input bg-background p-0.5'
+                data-liquid-glass='control'
+                className='liquid-glass-control rounded-xl border border-input bg-background p-0.5'
               >
                 <ToggleGroupItem
                   value='projects'
@@ -428,7 +429,7 @@ export function StartView() {
           {extensionsOpen ? <ExtensionChecker /> : galleryOpen && <Gallery />}
           <div
             hidden={galleryOpen || extensionsOpen}
-            className='liquid-glass-card mt-7 grid min-h-[390px] grow basis-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)] md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]'
+            className='mt-7 grid min-h-[390px] grow basis-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)] md:grid-cols-[300px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]'
           >
             <aside className='flex flex-col border-b border-border/80 bg-[var(--surface-titlebar)]/55 p-6 md:border-r md:border-b-0'>
               <span className='grid size-10 place-items-center rounded-xl bg-accent text-accent-foreground'>

@@ -59,7 +59,7 @@ export function Editor() {
               collapsible
               collapsedSize='48px'
               groupResizeBehavior='preserve-pixel-size'
-              className='min-h-0 overflow-hidden'
+              className='liquid-glass-sidebar-panel min-h-0 overflow-hidden'
             >
               <PageRail />
             </ResizablePanel>
@@ -80,7 +80,7 @@ export function Editor() {
               collapsible
               collapsedSize='48px'
               groupResizeBehavior='preserve-pixel-size'
-              className='min-h-0 overflow-hidden border-l border-border/40 bg-transparent'
+              className='liquid-glass-inspector-panel min-h-0 overflow-hidden border-l border-border/40 bg-transparent'
             >
               <RightSidebar />
             </ResizablePanel>

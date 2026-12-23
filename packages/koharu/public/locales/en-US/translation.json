@@ -558,19 +558,16 @@
       "interface": "Interface",
       "language": "Language",
       "liquidGlass": "Liquid Glass",
-      "liquidGlassDescription": "Translucent glass chrome with native macOS refraction and live canvas blur. System follows your OS transparency and tint preference.",
+      "liquidGlassDescription": "Native macOS Liquid Glass for floating sidebars, toolbars, and overlays. Automatically adapts to macOS Appearance and Accessibility settings.",
       "liquidGlassStyles": {
         "off": "Off",
-        "system": "System",
         "regular": "Regular",
-        "clear": "Clear",
-        "custom": "Custom"
+        "clear": "Clear"
       },
-      "liquidGlassSystemReduced": "Following system setting (Reduce Transparency is enabled).",
-      "liquidGlassSystemTint": "Following system Liquid Glass ({{percent}}% tint).",
-      "liquidGlassCustomTint": "Glass tint & frost",
-      "liquidGlassCustomClear": "Clear",
-      "liquidGlassCustomTinted": "Tinted",
+      "liquidGlassNative": "Native macOS Liquid Glass active.",
+      "liquidGlassNativeInteractive": "Native macOS Liquid Glass active with interactive controls.",
+      "liquidGlassSystemReduced": "Adapting to macOS Reduce Transparency.",
+      "liquidGlassSystemContrast": "Adapting to macOS Increase Contrast.",
       "theme": "Theme",
       "themeDescription": "System follows the operating-system setting.",
       "themes": {

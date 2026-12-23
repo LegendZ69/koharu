@@ -817,11 +817,11 @@ function ReaderBar({
     >
       <div
         data-testid='reader-bar'
-        data-liquid-glass={barVisible ? 'surface' : undefined}
+        data-liquid-glass='control'
         onPointerEnter={() => onBarHoverChange(true)}
         onPointerLeave={() => onBarHoverChange(false)}
         className={cn(
-          'liquid-glass-surface flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
+          'liquid-glass-control flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
           barVisible && 'pointer-events-auto',
         )}
       >

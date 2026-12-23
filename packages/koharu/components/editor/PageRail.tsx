@@ -252,7 +252,10 @@ export function PageRail() {
   }
 
   return (
-    <aside className='flex h-full min-h-0 flex-col bg-[var(--surface-sidebar)]'>
+    <aside
+      data-liquid-glass='chrome'
+      className='liquid-glass-chrome flex h-full min-h-0 flex-col bg-[var(--surface-sidebar)]'
+    >
       <header className='flex h-10 shrink-0 items-center px-2.5'>
         <div className='flex min-w-0 items-center gap-2'>
           <h2 className='text-[11px] font-semibold'>{t('navigator.pages')}</h2>

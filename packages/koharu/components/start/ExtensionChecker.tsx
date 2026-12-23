@@ -302,7 +302,7 @@ export function ExtensionCheckerDialog() {
 
 export function ExtensionChecker() {
   return (
-    <div className='liquid-glass-card mt-7 flex min-h-[430px] grow basis-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)]'>
+    <div className='mt-7 flex min-h-[430px] grow basis-0 flex-col overflow-hidden rounded-2xl border border-border/80 bg-[var(--surface-panel)]'>
       <ExtensionCheckerPanel embedded />
     </div>
   )

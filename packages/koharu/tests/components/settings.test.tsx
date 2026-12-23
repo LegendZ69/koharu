@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from 'next-themes'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,12 +14,7 @@ import {
   queryClient,
   vendorsKey,
 } from '@/lib/queries'
-import {
-  DEFAULT_CANVAS_SETTINGS,
-  DEFAULT_LIQUID_GLASS,
-  DEFAULT_LIQUID_GLASS_TINT,
-  useKoharuStore,
-} from '@/lib/store'
+import { DEFAULT_CANVAS_SETTINGS, DEFAULT_LIQUID_GLASS, useKoharuStore } from '@/lib/store'
 import { commands, type Model, type Preferences } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
@@ -103,8 +98,11 @@ function renderSettings(
     startup_tokio_max_blocking_threads: null,
   })
   vi.spyOn(commands, 'getSystemGlass').mockResolvedValue({
+    native_glass: true,
+    interactive_glass: true,
     reduce_transparency: false,
-    tint_amount: 0.5,
+    increase_contrast: false,
+    window_corner_radius: 16,
   })
   vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
   vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
@@ -139,7 +137,6 @@ describe('SettingsPage themes, deduplication, and resets', () => {
       settingsOpen: true,
       settingsTab: 'appearance',
       liquidGlass: DEFAULT_LIQUID_GLASS,
-      liquidGlassTint: DEFAULT_LIQUID_GLASS_TINT,
     })
   })
 
@@ -158,51 +155,136 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await waitFor(() => expect(document.documentElement.classList.contains('oled')).toBe(false))
   })
 
-  it('defaults Liquid Glass to System, supports Off/Regular/Clear/Custom slider, syncs native window glass, and resets', async () => {
+  it('defaults Liquid Glass to official Regular, switches to Clear/Off, syncs native window glass & concentric corner radius, and resets', async () => {
     const user = userEvent.setup()
     renderSettings()
 
-    expect(useKoharuStore.getState().liquidGlass).toBe('system')
-    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('system'))
-    await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('system', 0.5, 'system', false),
-    )
-
-    await user.click(await screen.findByRole('button', { name: 'Regular' }))
+    expect(useKoharuStore.getState().liquidGlass).toBe('regular')
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
+    await waitFor(() => expect(document.documentElement.dataset.nativeGlass).toBe('true'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('regular', 0.58, 'system', false),
+      expect(document.documentElement.style.getPropertyValue('--window-corner-radius')).toBe(
+        '16px',
+      ),
     )
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('regular', 'system', 'light'),
+    )
+    expect(
+      await screen.findByText('Native macOS Liquid Glass active with interactive controls.'),
+    ).toBeInTheDocument()
 
     await user.click(await screen.findByRole('button', { name: 'Clear' }))
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('clear'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('clear', 0.2, 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('clear', 'system', 'light'),
     )
 
-    await user.click(await screen.findByRole('button', { name: 'Custom' }))
-    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('custom'))
-    expect(await screen.findByText('Glass tint & frost')).toBeInTheDocument()
-    act(() => {
-      useKoharuStore.getState().setLiquidGlassTint(0.8)
-    })
+    // Switching Dark -> Light must immediately send tone 'light' (never stale DOM .dark class).
+    await user.click(await screen.findByRole('button', { name: 'Dark' }))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('custom', 0.8, 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenLastCalledWith('clear', 'dark', 'dark'),
+    )
+    await user.click(await screen.findByRole('button', { name: 'Light' }))
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenLastCalledWith('clear', 'light', 'light'),
     )
 
     await user.click(await screen.findByRole('button', { name: 'Off' }))
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('off'))
+    await waitFor(() => expect(document.documentElement.dataset.nativeGlass).toBe('false'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('off', 0.58, 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('off', 'light', 'light'),
     )
 
     const resetGlass = await screen.findByRole('button', { name: 'Reset Liquid Glass to default' })
     await user.click(resetGlass)
-    await waitFor(() => expect(useKoharuStore.getState().liquidGlass).toBe('system'))
-    await waitFor(() =>
-      expect(useKoharuStore.getState().liquidGlassTint).toBe(DEFAULT_LIQUID_GLASS_TINT),
+    await waitFor(() => expect(useKoharuStore.getState().liquidGlass).toBe('regular'))
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
+  })
+
+  it('classifies chrome, interactive control, and transient overlay glass regions and honors OS accessibility flags', async () => {
+    vi.spyOn(commands, 'getSystemGlass').mockResolvedValue({
+      native_glass: true,
+      interactive_glass: true,
+      reduce_transparency: true,
+      increase_contrast: true,
+      window_corner_radius: 0,
+    })
+    vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
+    const setGlassRegions = vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
+    queryClient.clear()
+
+    const { container } = render(
+      <ThemeProvider
+        attribute='class'
+        defaultTheme='dark'
+        enableSystem={false}
+        themes={['light', 'dark', 'oled', 'system']}
+        disableTransitionOnChange
+      >
+        <QueryClientProvider client={queryClient}>
+          <LiquidGlassBridge />
+          <aside data-liquid-glass='chrome' style={{ borderRadius: '10px' }} />
+          <div data-liquid-glass='control' style={{ borderRadius: '16px' }} />
+          <div data-slot='popover-content' style={{ borderRadius: '12px' }} />
+        </QueryClientProvider>
+      </ThemeProvider>,
     )
-    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('system'))
+
+    const nodes = container.querySelectorAll('[data-liquid-glass], [data-slot="popover-content"]')
+    nodes.forEach((node, index) => {
+      vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
+        x: index * 100,
+        y: 20,
+        left: index * 100,
+        top: 20,
+        right: index * 100 + 80,
+        bottom: 60,
+        width: 80,
+        height: 40,
+        toJSON: () => ({}),
+      } as DOMRect)
+    })
+    fireEvent(window, new Event('resize'))
+
+    await waitFor(() => {
+      expect(document.documentElement.dataset.reduceTransparency).toBe('true')
+      expect(document.documentElement.dataset.increaseContrast).toBe('true')
+      expect(document.documentElement.style.getPropertyValue('--window-corner-radius')).toBe('0px')
+      expect(setGlassRegions).toHaveBeenLastCalledWith([
+        {
+          x: 0,
+          y: 20,
+          width: 80,
+          height: 40,
+          radius: 10,
+          layer: 'chrome',
+          interactive: false,
+          force_regular: true,
+        },
+        {
+          x: 100,
+          y: 20,
+          width: 80,
+          height: 40,
+          radius: 16,
+          layer: 'chrome',
+          interactive: true,
+          force_regular: false,
+        },
+        {
+          x: 200,
+          y: 20,
+          width: 80,
+          height: 40,
+          radius: 12,
+          layer: 'overlay',
+          interactive: false,
+          force_regular: false,
+        },
+      ])
+    })
   })
 
   it('keeps translator model, batching, and reasoning only under Translation and links from Pipeline', async () => {

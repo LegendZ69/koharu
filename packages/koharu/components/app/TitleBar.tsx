@@ -782,7 +782,8 @@ export function TitleBar() {
               value={[reading ? 'read' : 'edit']}
               onValueChange={([next]) => next && updateReading(next === 'read')}
               aria-label={t('reader.mode')}
-              className='rounded-md border border-input bg-background p-0.5'
+              data-liquid-glass={borderlessReading ? undefined : 'control'}
+              className='liquid-glass-control rounded-lg border border-input bg-background p-0.5'
             >
               {(
                 [

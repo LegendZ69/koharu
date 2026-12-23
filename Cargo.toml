@@ -131,15 +131,19 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSPanel",
     "NSResponder",
     "NSView",
-    "NSVisualEffectView",
     "NSWindow",
     "NSWorkspace",
     "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "block2",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
     "NSString",
-    "NSUserDefaults",
+    "objc2-core-foundation",
 ] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",

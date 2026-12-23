@@ -12,7 +12,7 @@ use specta::{Type, Types, datatype::DataType};
 use tauri::{AppHandle, Emitter as _};
 use tauri_runtime_cef::CefRuntime;
 
-use crate::{gallery::Loading, resources::SystemResources};
+use crate::{gallery::Loading, resources::SystemResources, screen::SystemGlass};
 
 /// An event's name, typed by what it carries, so a send and the bindings
 /// agree.
@@ -95,6 +95,8 @@ pub const CHAPTER: Event<Loading> = Event::new("chapter");
 pub const STEP_PAGE: Event<i8> = Event::new("step_page");
 /// Live CPU, RAM, GPU/VRAM, and loaded ML model snapshot.
 pub const RESOURCES: Event<SystemResources> = Event::new("resources");
+/// Live macOS Liquid Glass capabilities, accessibility options, and window corner radius.
+pub const SYSTEM_GLASS: Event<SystemGlass> = Event::new("system_glass");
 
 /// Every event's name and payload, for the bindings.
 pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
@@ -119,5 +121,6 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
         CHAPTER.binding(types),
         STEP_PAGE.binding(types),
         RESOURCES.binding(types),
+        SYSTEM_GLASS.binding(types),
     ]
 }
