@@ -9,6 +9,7 @@ import { toHex } from './color'
 import i18n from './i18n'
 import {
   deletedProjectsKey,
+  displayHdrKey,
   pageKey,
   pagesKey,
   projectKey,
@@ -74,6 +75,7 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.stepPage, receiveStepPage),
     listen(events.resources, receiveResources),
     listen(events.systemGlass, (glass) => queryClient.setQueryData(systemGlassKey, glass)),
+    listen(events.displayHdr, (hdr) => queryClient.setQueryData(displayHdrKey, hdr)),
   ])
     .then(() =>
       Promise.all([commands.getPipelineEvents(), commands.getSystemResources().catch(() => null)]),

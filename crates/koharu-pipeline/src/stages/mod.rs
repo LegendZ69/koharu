@@ -254,6 +254,8 @@ impl Task {
         let _ = self.progress.send(StepDone {
             run: member.run,
             job: member.job,
+            page: member.page,
+            stage: self.stage,
             metrics: Arc::clone(&member.metrics),
             reason,
         });

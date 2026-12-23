@@ -89,7 +89,7 @@ export function PreferenceRow({
   align = 'center',
   stacked = false,
 }: {
-  title: string
+  title: React.ReactNode
   description?: string
   onReset?: () => void
   resetLabel?: string
@@ -98,7 +98,11 @@ export function PreferenceRow({
   stacked?: boolean
 }) {
   const { t } = useTranslation()
-  const label = resetLabel ?? t('settings.resetSetting', { setting: title })
+  const label =
+    resetLabel ??
+    (typeof title === 'string'
+      ? t('settings.resetSetting', { setting: title })
+      : t('settings.resetToDefault'))
   return (
     <div
       className={
@@ -109,7 +113,7 @@ export function PreferenceRow({
     >
       <div>
         <div className='flex items-center gap-1.5'>
-          <p className='text-[12px] font-medium'>{title}</p>
+          <div className='text-[12px] font-medium'>{title}</div>
           {onReset && (
             <Tooltip>
               <TooltipTrigger
@@ -172,6 +176,7 @@ export function NumberField({
   step,
   integer = false,
   placeholder,
+  disabled = false,
   onChange,
 }: {
   label: string
@@ -182,6 +187,7 @@ export function NumberField({
   /** Whole numbers only. */
   integer?: boolean
   placeholder?: string
+  disabled?: boolean
   onChange: (value: number | null) => void
 }) {
   // The label takes the room a wrapped neighbour's label adds, so inputs side by side line up. Its
@@ -194,6 +200,7 @@ export function NumberField({
         min={min}
         max={max}
         step={step}
+        disabled={disabled}
         format={integer ? { maximumFractionDigits: 0, useGrouping: false } : undefined}
         onValueChange={onChange}
       >

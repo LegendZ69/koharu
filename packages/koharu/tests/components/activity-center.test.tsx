@@ -415,4 +415,61 @@ describe('pipeline job actions', () => {
       vi.useRealTimers()
     }
   })
+
+  it('shows Resume on a stopped run with unfinished steps and resumes via retryPipeline', async () => {
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 2, translated: 0 },
+        { id: 'p2', size: { width: 100, height: 100 }, background: null, texts: 0, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    const retry = vi.spyOn(commands, 'retryPipeline').mockResolvedValue(55)
+
+    receivePipeline({
+      kind: 'queued',
+      run: 51,
+      pages: ['p1', 'p2'],
+      stages: ['detect', 'translate'],
+      stage_steps: { detect: 2, translate: 2 },
+      page_stages: { p1: ['detect', 'translate'], p2: ['detect', 'translate'] },
+      steps: 4,
+      started_at_ms: 0,
+    })
+    receivePipeline({
+      kind: 'finished',
+      run: 51,
+      page: 'p1',
+      stage: 'detect',
+      batch_id: null,
+      elapsed_ms: 100,
+      queue_wait_ms: 0,
+      inference_ms: 100,
+      tokens: null,
+      resources: { cpu_percent: null, ram_bytes: null, vram_bytes: null },
+      skipped: false,
+    })
+    receivePipeline({
+      kind: 'ended',
+      run: 51,
+      outcome: { kind: 'stopped' },
+      elapsed_ms: 120,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    show()
+
+    const resumeBtn = screen.getByRole('button', { name: translations.activity.resume })
+    expect(resumeBtn).toBeInTheDocument()
+    fireEvent.click(resumeBtn)
+    await waitFor(() => expect(retry).toHaveBeenCalledWith(51))
+    await waitFor(() => expect(useKoharuStore.getState().jobs['51']).toBeUndefined())
+  })
 })

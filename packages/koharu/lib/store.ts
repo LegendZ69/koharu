@@ -74,6 +74,7 @@ export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
 export const DEFAULT_LIQUID_GLASS: GlassStyle = 'regular'
+export const DEFAULT_HDR_ENABLED = true
 
 export const DEFAULT_CANVAS_SETTINGS = {
   rulers: false,
@@ -200,6 +201,81 @@ export function retryPlanForJobs(
           }
         }
       }
+    }
+
+    if (contributed) {
+      includedJobs.push(job)
+    }
+  }
+
+  const pages = [...validPageIds].filter((id) => pageSet.has(id))
+  const stages = pipelineStages.filter((stage) => stageSet.has(stage))
+
+  return {
+    jobIds: includedJobs.map((job) => String(job.id)),
+    runIds: includedJobs.map((job) => job.id),
+    pages,
+    stages,
+  }
+}
+
+/** Summarizes stopped runs that still have unfinished steps so the UI can
+ * offer a direct Resume action continuing strictly from what did not finish. */
+export function resumePlanForJobs(
+  jobs: readonly Job[],
+  validPageIds: ReadonlySet<PageId>,
+): RetryPlan {
+  const stoppedJobs = jobs.filter(
+    (job) =>
+      job.state === 'stopped' &&
+      (job.pages.some((id) => validPageIds.has(id)) ||
+        (job.pages.length === 0 && job.total > 0 && job.completed < effectiveJobTotal(job))),
+  )
+  if (stoppedJobs.length === 0) {
+    return { jobIds: [], runIds: [], pages: [], stages: [] }
+  }
+
+  const pageSet = new Set<PageId>()
+  const stageSet = new Set<Stage>()
+  const includedJobs: Job[] = []
+
+  for (const job of stoppedJobs) {
+    const runStages =
+      job.stages.length > 0
+        ? pipelineStages.filter((stage) => job.stages.includes(stage))
+        : [...pipelineStages]
+    const candidatePages = job.pages.filter((id) => validPageIds.has(id))
+    let contributed = false
+
+    for (const pageId of candidatePages) {
+      const pageStat = job.pageStats[pageId]
+      const plannedForPage =
+        job.pageStages[pageId] && job.pageStages[pageId].length > 0
+          ? pipelineStages.filter((stage) => job.pageStages[pageId].includes(stage))
+          : runStages
+      if (plannedForPage.length === 0) continue
+
+      const pageIncompleteStages = plannedForPage.filter((stage) => {
+        const step = pageStat?.stages[stage]
+        return !step || (step.state !== 'done' && step.state !== 'skipped')
+      })
+      if (pageIncompleteStages.length === 0) continue
+
+      contributed = true
+      pageSet.add(pageId)
+      for (const stage of pageIncompleteStages) {
+        stageSet.add(stage)
+      }
+    }
+
+    if (
+      !contributed &&
+      candidatePages.length === 0 &&
+      job.total > 0 &&
+      job.completed < effectiveJobTotal(job)
+    ) {
+      contributed = true
+      for (const stage of runStages) stageSet.add(stage)
     }
 
     if (contributed) {
@@ -373,6 +449,8 @@ interface KoharuStore {
   reading: boolean
   /** Liquid Glass material style matching AppKit `NSGlassEffectViewStyle`. */
   liquidGlass: GlassStyle
+  /** Whether HDR / Dolby Vision (EDR) display compositing is enabled when supported. */
+  hdrEnabled: boolean
   /** Last remembered Read/Edit mode per project name. */
   projectReadingModes: Record<string, boolean>
   /** How pages are laid out in Read mode (continuous vertical scroll by default). */
@@ -408,6 +486,7 @@ interface KoharuStore {
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
   setLiquidGlass: (style: GlassStyle) => void
+  setHdrEnabled: (enabled: boolean) => void
   setProjectReadingMode: (projectName: string, reading: boolean) => void
   restoreProjectReadingMode: (projectName: string, reading: boolean) => void
   forgetProjectReadingMode: (projectName: string) => void
@@ -467,6 +546,7 @@ export const useKoharuStore = create<KoharuStore>()(
       galleryOpen: false,
       reading: false,
       liquidGlass: DEFAULT_LIQUID_GLASS,
+      hdrEnabled: DEFAULT_HDR_ENABLED,
       projectReadingModes: {},
       readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
       readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
@@ -497,6 +577,7 @@ export const useKoharuStore = create<KoharuStore>()(
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
       setLiquidGlass: (liquidGlass) => set({ liquidGlass }),
+      setHdrEnabled: (hdrEnabled) => set({ hdrEnabled }),
       setProjectReadingMode: (projectName, reading) =>
         set((state) => ({
           reading,
@@ -559,6 +640,7 @@ export const useKoharuStore = create<KoharuStore>()(
           canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
           customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
           liquidGlass: DEFAULT_LIQUID_GLASS,
+          hdrEnabled: DEFAULT_HDR_ENABLED,
           shortcuts: {},
           processingScope: 'project',
           processingStages: [...pipelineStages],
@@ -598,6 +680,7 @@ export const useKoharuStore = create<KoharuStore>()(
         canvasColor,
         customCanvasColor,
         liquidGlass,
+        hdrEnabled,
         shortcuts,
         processingScope,
         processingStages,
@@ -620,6 +703,7 @@ export const useKoharuStore = create<KoharuStore>()(
         canvasColor,
         customCanvasColor,
         liquidGlass,
+        hdrEnabled,
         shortcuts,
         processingScope,
         processingStages,

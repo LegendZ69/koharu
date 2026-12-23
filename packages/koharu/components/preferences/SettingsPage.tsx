@@ -50,6 +50,7 @@ import {
   refresh,
   refreshLiveModels,
   useDefaultPreferences,
+  useDisplayHdr,
   useEditPreferences,
   useModels,
   usePreferences,
@@ -59,6 +60,7 @@ import {
 } from '@/lib/queries'
 import {
   DEFAULT_CANVAS_SETTINGS,
+  DEFAULT_HDR_ENABLED,
   DEFAULT_LIQUID_GLASS,
   useKoharuStore,
   type CanvasColor,
@@ -67,6 +69,7 @@ import {
   type SettingsTab,
 } from '@/lib/store'
 import { commands, type GlassStyle } from '@koharu/ipc/protocol'
+import { Badge } from '@koharu/ui/components/badge'
 import { Button } from '@koharu/ui/components/button'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { Switch } from '@koharu/ui/components/switch'
@@ -276,7 +279,10 @@ function AppearancePreferences() {
   const { t, i18n } = useTranslation()
   const liquidGlass = useKoharuStore((state) => state.liquidGlass)
   const setLiquidGlass = useKoharuStore((state) => state.setLiquidGlass)
+  const hdrEnabled = useKoharuStore((state) => state.hdrEnabled)
+  const setHdrEnabled = useKoharuStore((state) => state.setHdrEnabled)
   const systemGlass = useSystemGlass().data
+  const displayHdr = useDisplayHdr().data
   const themes = [
     ['light', Sun],
     ['dark', Moon],
@@ -290,7 +296,26 @@ function AppearancePreferences() {
   ] as const satisfies ReadonlyArray<readonly [GlassStyle, typeof Sparkles]>
   const themeModified = (theme ?? 'system') !== 'system'
   const glassModified = liquidGlass !== DEFAULT_LIQUID_GLASS
+  const hdrModified = hdrEnabled !== DEFAULT_HDR_ENABLED
   const languageModified = (i18n.resolvedLanguage ?? i18n.language) !== 'en-US'
+
+  const hdrDetectedSummary = (() => {
+    if (!displayHdr) return t('settings.appearance.hdrDetecting')
+    if (!displayHdr.hdr_supported) {
+      return displayHdr.wide_gamut_supported
+        ? t('settings.appearance.hdrSdrWideGamut')
+        : t('settings.appearance.hdrSdrOnly')
+    }
+    const headroom = displayHdr.max_potential_edr_headroom.toFixed(1)
+    if (hdrEnabled) {
+      return displayHdr.dolby_vision_supported
+        ? t('settings.appearance.hdrActiveDolbyVision', { headroom })
+        : t('settings.appearance.hdrActive', { headroom })
+    }
+    return displayHdr.dolby_vision_supported
+      ? t('settings.appearance.hdrOffDolbyVision', { headroom })
+      : t('settings.appearance.hdrOff', { headroom })
+  })()
 
   return (
     <PreferencePage
@@ -299,9 +324,10 @@ function AppearancePreferences() {
       onReset={() => {
         setTheme('system')
         setLiquidGlass(DEFAULT_LIQUID_GLASS)
+        setHdrEnabled(DEFAULT_HDR_ENABLED)
         void i18n.changeLanguage('en-US')
       }}
-      resetDisabled={!themeModified && !glassModified && !languageModified}
+      resetDisabled={!themeModified && !glassModified && !hdrModified && !languageModified}
     >
       <PreferenceSection title={t('settings.appearance.interface')}>
         <PreferenceRow
@@ -367,6 +393,38 @@ function AppearancePreferences() {
               </p>
             )}
           </div>
+        </PreferenceRow>
+        <PreferenceRow
+          title={
+            <span className='inline-flex flex-wrap items-center gap-1.5'>
+              <span>{t('settings.appearance.hdrTitle')}</span>
+              {displayHdr?.dolby_vision_supported && (
+                <Badge variant='secondary' className='h-4 px-1.5 text-[9px] font-medium'>
+                  {t('settings.appearance.hdrBadgeDolbyVision')}
+                </Badge>
+              )}
+              {displayHdr?.hdr_supported && (
+                <Badge variant='outline' className='h-4 px-1.5 text-[9px] font-medium'>
+                  {t('settings.appearance.hdrBadgeEdr', {
+                    headroom: displayHdr.max_potential_edr_headroom.toFixed(1),
+                  })}
+                </Badge>
+              )}
+              {displayHdr && !displayHdr.hdr_supported && (
+                <Badge variant='outline' className='h-4 px-1.5 text-[9px] font-medium'>
+                  {t('settings.appearance.hdrBadgeSdr')}
+                </Badge>
+              )}
+            </span>
+          }
+          description={hdrDetectedSummary}
+          onReset={hdrModified ? () => setHdrEnabled(DEFAULT_HDR_ENABLED) : undefined}
+        >
+          <Switch
+            aria-label={t('settings.appearance.hdrTitle')}
+            checked={hdrEnabled}
+            onCheckedChange={setHdrEnabled}
+          />
         </PreferenceRow>
         <PreferenceRow
           title={t('settings.appearance.language')}

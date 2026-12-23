@@ -15,6 +15,7 @@ import {
   Layers,
   LoaderCircle,
   MemoryStick,
+  Play,
   Sparkles,
   Square,
   X,
@@ -24,12 +25,13 @@ import { useTranslation } from 'react-i18next'
 
 import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { cldrLocales } from '@/lib/i18n'
-import { retryPipelineRun, send, usePages } from '@/lib/queries'
+import { resumePipelineRun, retryPipelineRun, send, usePages } from '@/lib/queries'
 import {
   effectiveJobTotal,
   estimateJobEtaMs,
   jobHasHaltedStage,
   pipelineStages,
+  resumePlanForJobs,
   retryPlanForJobs,
   useKoharuStore,
   type BatchTelemetry,
@@ -483,14 +485,26 @@ function JobItem({
     () => retryPlanForJobs([job], new Set(pageNumberById.keys())),
     [job, pageNumberById],
   )
+  const resumePlan = useMemo(
+    () => resumePlanForJobs([job], new Set(pageNumberById.keys())),
+    [job, pageNumberById],
+  )
   const canRetry =
     retryPlan.runIds.length > 0 ||
     (job.state === 'failed' && job.failed.length > 0) ||
     (job.state === 'running' && hasHaltedStage)
+  const canResume =
+    job.state === 'stopped' &&
+    (resumePlan.runIds.length > 0 || (job.total > 0 && job.completed < effectiveJobTotal(job)))
 
   const retryFailed = () => {
     if (!canRetry) return
     retryPipelineRun(job.id)
+  }
+
+  const resumeStopped = () => {
+    if (!canResume) return
+    resumePipelineRun(job.id, { pages: resumePlan.pages, stages: resumePlan.stages })
   }
 
   const elapsedMs =
@@ -671,7 +685,7 @@ function JobItem({
 
   if (job.state === 'done' || job.state === 'stopped') {
     return (
-      <div className='grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-2.5 border-b p-3 last:border-b-0'>
+      <div className='grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5 border-b p-3 last:border-b-0'>
         {job.state === 'done' ? (
           <CircleCheck className='mt-0.5 size-3.5 justify-self-center text-emerald-500' />
         ) : (
@@ -694,15 +708,27 @@ function JobItem({
           </div>
           {summaryFooter}
         </div>
-        <Button
-          size='icon-xs'
-          variant='ghost'
-          className='-mt-1'
-          aria-label={t('activity.dismiss')}
-          onClick={() => dismiss(String(job.id))}
-        >
-          <X />
-        </Button>
+        <div className='-mt-1 flex items-center gap-1'>
+          {canResume && (
+            <Button
+              size='xs'
+              variant='outline'
+              className='h-5 gap-1 px-1.5 text-[10px]'
+              onClick={resumeStopped}
+            >
+              <Play className='size-2.5 fill-current' aria-hidden='true' />
+              {t('activity.resume')}
+            </Button>
+          )}
+          <Button
+            size='icon-xs'
+            variant='ghost'
+            aria-label={t('activity.dismiss')}
+            onClick={() => dismiss(String(job.id))}
+          >
+            <X />
+          </Button>
+        </div>
       </div>
     )
   }

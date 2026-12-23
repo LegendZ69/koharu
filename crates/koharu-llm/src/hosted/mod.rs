@@ -3,6 +3,7 @@
 
 #[path = "anthropic.rs"]
 mod anthropic_live;
+pub mod batch_api;
 pub(crate) mod catalog;
 pub(crate) mod chatgpt;
 mod copilot;
@@ -44,6 +45,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::Model as KoharuModel;
+pub use batch_api::{batch_api_capability, batch_api_capability_static, run_provider_batch};
 pub(crate) use http::{Http, SignIn, reqwest};
 pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
 pub use tokens::TokenCountRequest;
@@ -221,6 +223,41 @@ pub(crate) fn provider_location(vendor: &str) -> Option<String> {
         .and_then(|ep| ep.location)
         .map(|loc| loc.trim().to_owned())
         .filter(|loc| !loc.is_empty())
+}
+
+/// Live Gemini/Vertex route hint so `Auto` batching dynamically detects
+/// whether `gcp.gemini` routes through Vertex Express / Vertex OAuth vs
+/// Generative Language API, and whether `vertexai` uses Express Mode API keys.
+pub(crate) async fn live_gemini_route_hint(vendor: &str) -> Option<crate::GeminiRouteHint> {
+    match vendor {
+        gemini::PROVIDER_NAME => {
+            let ep = endpoint(vendor).ok().flatten();
+            match gemini::resolve_target(ep.as_ref()).await.ok().flatten()? {
+                gemini::ResolvedGeminiTarget::VertexExpress { .. } => {
+                    Some(crate::GeminiRouteHint::VertexExpress)
+                }
+                gemini::ResolvedGeminiTarget::VertexOAuth { .. } => {
+                    Some(crate::GeminiRouteHint::VertexOAuth)
+                }
+                gemini::ResolvedGeminiTarget::GenerativeLanguage { .. } => {
+                    Some(crate::GeminiRouteHint::GenerativeLanguage)
+                }
+            }
+        }
+        vertex::PROVIDER_NAME => {
+            let cred = google_auth::load_credential(vendor).await.ok().flatten()?;
+            match cred {
+                google_auth::GoogleCredential::ApiKey(_) => {
+                    Some(crate::GeminiRouteHint::VertexExpress)
+                }
+                google_auth::GoogleCredential::ServiceAccount(_)
+                | google_auth::GoogleCredential::AuthorizedUser(_) => {
+                    Some(crate::GeminiRouteHint::VertexOAuth)
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The `[providers]` entry for `vendor`, if set.

@@ -54,6 +54,23 @@ function makeModel(
     local: false,
     input_price: null,
     output_price: null,
+    batch_api: {
+      supported: false,
+      api_name: null,
+      discount: null,
+      requires_gcs_bucket: false,
+      max_requests: null,
+      max_input_mb: null,
+      unavailable_reason: null,
+    },
+    auto_batch: {
+      provider_label: model.vendor,
+      remote_token_count: false,
+      unified_context: true,
+      max_images: null,
+      max_texts: 120,
+      max_request_mb: null,
+    },
   }
 }
 

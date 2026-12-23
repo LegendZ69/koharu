@@ -52,11 +52,59 @@ fn vertex(@builtin(vertex_index) index: u32) -> Vertex {
     return Vertex(vec4<f32>(position, 0.0, 1.0), uv);
 }
 
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(rgb.r),
+        srgb_to_linear_channel(rgb.g),
+        srgb_to_linear_channel(rgb.b),
+    );
+}
+
 @fragment
 fn fragment(vertex: Vertex) -> @location(0) vec4<f32> {
     return textureSample(source, pixels, vertex.uv);
 }
+
+@fragment
+fn fragment_hdr_opaque(vertex: Vertex) -> @location(0) vec4<f32> {
+    let c = textureSample(source, pixels, vertex.uv);
+    return vec4<f32>(srgb_to_linear(max(c.rgb, vec3<f32>(0.0))), c.a);
+}
+
+@fragment
+fn fragment_hdr_premul(vertex: Vertex) -> @location(0) vec4<f32> {
+    let c = textureSample(source, pixels, vertex.uv);
+    if (c.a <= 0.0001) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb_to_linear(straight) * c.a, c.a);
+}
 ";
+
+fn srgb_to_linear_f64(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_color(color: wgpu::Color) -> wgpu::Color {
+    wgpu::Color {
+        r: srgb_to_linear_f64(color.r),
+        g: srgb_to_linear_f64(color.g),
+        b: srgb_to_linear_f64(color.b),
+        a: color.a,
+    }
+}
 
 struct OverlaySurface {
     surface: wgpu::Surface<'static>,
@@ -72,12 +120,18 @@ pub struct Compositor {
     #[cfg(target_os = "linux")]
     child: Option<Arc<x11::Child>>,
     config: wgpu::SurfaceConfiguration,
+    sdr_format: wgpu::TextureFormat,
+    supports_hdr_surface: bool,
+    hdr_active: bool,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// The canvas, which covers its viewport.
+    /// The canvas, which covers its viewport (SDR).
     opaque: wgpu::RenderPipeline,
-    /// CEF's premultiplied paints.
+    /// CEF's premultiplied paints (SDR).
     blended: wgpu::RenderPipeline,
+    /// HDR/EDR linear 16-bit floating-point pipelines (used when `hdr_active`).
+    hdr_opaque: Option<wgpu::RenderPipeline>,
+    hdr_blended: Option<wgpu::RenderPipeline>,
     canvas: Layer,
     view: Layer,
     popup: Layer,
@@ -116,8 +170,18 @@ impl Compositor {
             .formats
             .iter()
             .copied()
-            .find(|format| !format.is_srgb())
+            .find(|format| !format.is_srgb() && *format != wgpu::TextureFormat::Rgba16Float)
+            .or_else(|| {
+                capabilities
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|format| !format.is_srgb())
+            })
             .context("the window's surface has no format without sRGB encoding")?;
+        let supports_hdr_surface = capabilities
+            .formats
+            .contains(&wgpu::TextureFormat::Rgba16Float);
         let opaque_alpha = if capabilities
             .alpha_modes
             .contains(&wgpu::CompositeAlphaMode::Opaque)
@@ -185,7 +249,7 @@ impl Compositor {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |blend| {
+        let pipeline = |target_format, entry, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("koharu compositor"),
                 layout: Some(&pipeline_layout),
@@ -203,10 +267,10 @@ impl Compositor {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some("fragment"),
+                    entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: target_format,
                         blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -215,8 +279,28 @@ impl Compositor {
                 cache: None,
             })
         };
-        let opaque = pipeline(wgpu::BlendState::REPLACE);
-        let blended = pipeline(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let opaque = pipeline(format, "fragment", wgpu::BlendState::REPLACE);
+        let blended = pipeline(
+            format,
+            "fragment",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let (hdr_opaque, hdr_blended) = if supports_hdr_surface {
+            (
+                Some(pipeline(
+                    wgpu::TextureFormat::Rgba16Float,
+                    "fragment_hdr_opaque",
+                    wgpu::BlendState::REPLACE,
+                )),
+                Some(pipeline(
+                    wgpu::TextureFormat::Rgba16Float,
+                    "fragment_hdr_premul",
+                    wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                )),
+            )
+        } else {
+            (None, None)
+        };
 
         let layer = || Layer {
             placement: device.create_buffer(&wgpu::BufferDescriptor {
@@ -234,14 +318,31 @@ impl Compositor {
             #[cfg(target_os = "linux")]
             child,
             config,
+            sdr_format: format,
+            supports_hdr_surface,
+            hdr_active: false,
             layout,
             sampler,
             opaque,
             blended,
+            hdr_opaque,
+            hdr_blended,
             canvas: layer(),
             view: layer(),
             popup: layer(),
         })
+    }
+
+    /// Whether this window's GPU surface supports 16-bit floating-point HDR/EDR output.
+    #[must_use]
+    pub fn supports_hdr(&self) -> bool {
+        self.supports_hdr_surface
+    }
+
+    /// Whether the primary window surface is currently presenting in 16-bit HDR/EDR mode.
+    #[must_use]
+    pub fn hdr_active(&self) -> bool {
+        self.hdr_active
     }
 
     /// Ensures the Layer 2 transparent UI overlay surface is attached to `handle`
@@ -277,7 +378,7 @@ impl Compositor {
         .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: self.config.format,
+            format: self.sdr_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: 0,
             height: 0,
@@ -296,21 +397,34 @@ impl Compositor {
     pub fn present(
         &mut self,
         gpu: &Gpu,
+        window: &dyn Window,
         size: (u32, u32),
         native_glass: bool,
+        want_hdr: bool,
         tone: GlassTone,
         painted: &mut Painted,
         canvas: Option<(&wgpu::Texture, Rect)>,
         captures: Vec<oneshot::Sender<RgbaImage>>,
     ) -> Result<()> {
         let split_layers = native_glass && self.overlay.is_some();
-        if (self.config.width, self.config.height) != size {
+        let next_hdr = want_hdr && self.supports_hdr_surface;
+        let next_format = if next_hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            self.sdr_format
+        };
+        let needs_reconfigure =
+            (self.config.width, self.config.height) != size || self.config.format != next_format;
+        if needs_reconfigure {
             (self.config.width, self.config.height) = size;
+            self.config.format = next_format;
+            self.hdr_active = next_hdr;
             #[cfg(target_os = "linux")]
             if let Some(child) = &self.child {
                 child.resize(size)?;
             }
             self.configure(gpu)?;
+            super::hdr::apply_metal_layer(window, self.hdr_active);
         }
         if split_layers && let Some(overlay) = &mut self.overlay {
             if (overlay.config.width, overlay.config.height) != size {
@@ -369,7 +483,12 @@ impl Compositor {
             }
         };
 
-        let clear = tone.clear_color();
+        let sdr_clear = tone.clear_color();
+        let surface_clear = if self.hdr_active {
+            linear_color(sdr_clear)
+        } else {
+            sdr_clear
+        };
         if split_layers {
             let ui_frame = {
                 let overlay = self.overlay.as_ref().expect("checked above");
@@ -398,19 +517,19 @@ impl Compositor {
             let ui_target = ui_frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.draw_split(gpu, &base_target, &ui_target, clear);
+            self.draw_split(gpu, &base_target, &ui_target, surface_clear);
             gpu.queue.present(base_frame);
             gpu.queue.present(ui_frame);
         } else {
             let target = base_frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            self.draw_combined(gpu, &target, clear);
+            self.draw_combined(gpu, &target, surface_clear, self.hdr_active);
             gpu.queue.present(base_frame);
         }
 
         if !captures.is_empty() {
-            let image = self.capture(gpu, size, clear)?;
+            let image = self.capture(gpu, size, sdr_clear)?;
             for capture in captures {
                 let _ = capture.send(image.clone());
             }
@@ -470,7 +589,12 @@ impl Compositor {
                 multiview_mask: None,
             });
             if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
-                pass.set_pipeline(&self.opaque);
+                let opaque = if self.hdr_active {
+                    self.hdr_opaque.as_ref().unwrap_or(&self.opaque)
+                } else {
+                    &self.opaque
+                };
+                pass.set_pipeline(opaque);
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
@@ -504,7 +628,17 @@ impl Compositor {
     }
 
     /// Single-layer frame used when Liquid Glass is Off, on non-macOS, and for `capture`.
-    fn draw_combined(&self, gpu: &Gpu, target: &wgpu::TextureView, clear: wgpu::Color) {
+    fn draw_combined(&self, gpu: &Gpu, target: &wgpu::TextureView, clear: wgpu::Color, hdr: bool) {
+        let opaque = if hdr {
+            self.hdr_opaque.as_ref().unwrap_or(&self.opaque)
+        } else {
+            &self.opaque
+        };
+        let blended = if hdr {
+            self.hdr_blended.as_ref().unwrap_or(&self.blended)
+        } else {
+            &self.blended
+        };
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -528,13 +662,13 @@ impl Compositor {
                 multiview_mask: None,
             });
             if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
-                pass.set_pipeline(&self.opaque);
+                pass.set_pipeline(opaque);
                 pass.set_bind_group(0, &source.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
             for layer in [&self.view, &self.popup] {
                 if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
-                    pass.set_pipeline(&self.blended);
+                    pass.set_pipeline(blended);
                     pass.set_bind_group(0, &source.bind_group, &[]);
                     pass.draw(0..4, 0..1);
                 }
@@ -561,7 +695,7 @@ impl Compositor {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
+                format: self.sdr_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             }))
@@ -570,9 +704,10 @@ impl Compositor {
             gpu,
             &texture.create_view(&wgpu::TextureViewDescriptor::default()),
             clear,
+            false,
         );
         let mut image = gpu.read_texture(&texture)?;
-        match self.config.format {
+        match self.sdr_format {
             wgpu::TextureFormat::Rgba8Unorm => {}
             wgpu::TextureFormat::Bgra8Unorm => {
                 for pixel in image.pixels_mut() {

@@ -37,26 +37,28 @@ use koharu_llm::{
     },
 };
 use koharu_scene::{Block, LayerId, Op, PageId, Project};
+use rayon::prelude::*;
 use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
 use tokio::sync::OwnedMutexGuard;
 use tracing::{Instrument as _, Span, info_span};
 
-pub(crate) use self::conversation::{Conversation, Conversations};
+pub(crate) use self::conversation::{Conversation, Conversations, MAX_PARALLEL_TRANSLATE};
 use self::{conversation::Exchange, turn::Turn};
 use super::{Failed, Member, Stopped, Task, action, amortize, key, writable};
 use crate::{Event, PipelineConfig, Stage, TokenUsage, event::now_ms};
 
-/// How pages are grouped into LLM translation requests.
+/// How pages are grouped into real-time LLM translation requests when an
+/// official asynchronous Batch API is not active.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Batching {
     /// One page per request (default).
     #[default]
     Single,
-    /// Sized from each provider's official limits and live token-counting API,
-    /// halving on overflow or cut-off.
+    /// Dynamically detects the active provider and sizes batches strictly
+    /// from its official limits and live token-counting API, halving on overflow.
     Auto,
     /// All ready pages together, halving on overflow or cut-off down to one page.
     Halving,
@@ -64,13 +66,10 @@ pub enum Batching {
     All,
     /// Fixed number of pages per request.
     Custom { pages: u32 },
-    /// Asynchronous Google Cloud Vertex AI Batch Inference job over Cloud Storage
-    /// (50% token discount, up to 200,000 requests / 1 GB JSONL per job).
-    VertexBatch,
 }
 
-/// Pages packed per rolling chunk when streaming `Batching::Auto` while
-/// earlier pages are still being detected / OCR'd.
+/// Fallback rolling chunk size when streaming `Batching::Auto` while earlier
+/// pages are still being detected / OCR'd and no provider policy is available.
 pub(crate) const AUTO_STREAM_PAGES: usize = 6;
 
 impl Batching {
@@ -78,7 +77,7 @@ impl Batching {
         match self {
             Self::Single => 1,
             Self::Custom { pages } => pages.max(1) as usize,
-            Self::Auto | Self::Halving | Self::All | Self::VertexBatch => usize::MAX,
+            Self::Auto | Self::Halving | Self::All => usize::MAX,
         }
     }
 
@@ -89,9 +88,7 @@ impl Batching {
             Self::Single => 1,
             Self::Auto => AUTO_STREAM_PAGES,
             Self::Custom { pages } => pages.max(1) as usize,
-            // Wait for all OCR to finish so Halving / All / VertexBatch submit
-            // one combined job (per Vertex AI Batch Inference best practices).
-            Self::Halving | Self::All | Self::VertexBatch => usize::MAX,
+            Self::Halving | Self::All => usize::MAX,
         }
     }
 
@@ -108,6 +105,20 @@ pub(crate) const AUTO_MAX_TEXTS: usize = DEFAULT_AUTO_MAX_TEXTS;
 pub(crate) fn auto_stream_max_texts(config: &TranslatorConfig) -> usize {
     koharu_llm::auto_batch_policy_for_reference(&config.model, config.reasoning, &config.generation)
         .map_or(AUTO_MAX_TEXTS, |policy| policy.max_texts_per_request)
+}
+
+/// Returns the provider-specific rolling page target for `Batching::Auto`
+/// while OCR is still streaming pages (respecting tight provider image caps
+/// such as Groq's 5-image limit).
+pub(crate) fn auto_stream_pages(config: &TranslatorConfig) -> usize {
+    koharu_llm::auto_batch_policy_for_reference(&config.model, config.reasoning, &config.generation)
+        .map_or(AUTO_STREAM_PAGES, |policy| {
+            policy.stream_page_target(config.vision)
+        })
+}
+
+fn default_use_batch_api() -> bool {
+    true
 }
 
 /// Built-in system prompt for translating a single page (`{target}` is replaced with the language name).
@@ -141,8 +152,31 @@ pub struct TranslatorConfig {
     pub generation: GenerationSettings,
     /// Adjustable provider safety filter level (for Gemini and Vertex AI).
     pub safety_filter: SafetyFilter,
-    /// How ready pages are grouped into translation requests.
+    /// Use the selected model/provider's official asynchronous Batch API when
+    /// supported (Vertex AI Batch Prediction, Gemini Batch API, Anthropic
+    /// Message Batches, OpenAI Batch API, OpenRouter Batch API, Groq/Mistral/xAI).
+    /// When unsupported, automatically falls back to `batching`.
+    #[serde(default = "default_use_batch_api")]
+    pub use_batch_api: bool,
+    /// How ready pages are grouped into real-time translation requests when an
+    /// official asynchronous Batch API is not active.
     pub batching: Batching,
+}
+
+impl TranslatorConfig {
+    /// Synchronous estimate of whether this config will dispatch through an
+    /// official asynchronous Batch API (used by the scheduler to coalesce all
+    /// pages into one batch job before dispatch).
+    #[must_use]
+    pub(crate) fn uses_official_batch_api_sync(&self) -> bool {
+        if !self.use_batch_api {
+            return false;
+        }
+        let Some((vendor, id)) = self.model.split_once('/') else {
+            return false;
+        };
+        koharu_llm::batch_api_capability_static(vendor, id, None, None).supported
+    }
 }
 
 impl Default for TranslatorConfig {
@@ -157,6 +191,7 @@ impl Default for TranslatorConfig {
             reasoning: None,
             generation: GenerationSettings::default(),
             safety_filter: SafetyFilter::Default,
+            use_batch_api: true,
             batching: Batching::Single,
         }
     }
@@ -206,12 +241,20 @@ pub(crate) async fn translate(
     let (vision, target) = (translator.vision, translator.target.clone());
     let (loaded, skipped): (Vec<(Member, Page)>, Vec<Member>) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut out = Vec::with_capacity(members.len());
+            let results: Vec<(Member, Option<Page>)> = members
+                .into_par_iter()
+                .map(|member| {
+                    let _span =
+                        info_span!("read", stage = %Stage::Translate, page = member.index + 1)
+                            .entered();
+                    let read = page(&member, vision, &target)?;
+                    Ok((member, read))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut out = Vec::with_capacity(results.len());
             let mut skipped = Vec::new();
-            for member in members {
-                let _span = info_span!("read", stage = %Stage::Translate, page = member.index + 1)
-                    .entered();
-                match page(&member, vision, &target)? {
+            for (member, read) in results {
+                match read {
                     Some(page) => out.push((member, page)),
                     None => skipped.push(member),
                 }
@@ -228,8 +271,21 @@ pub(crate) async fn translate(
         return Ok(());
     }
     let single_sys = system(&translator)?;
-    if translator.batching == Batching::VertexBatch {
-        return translate_vertex_batch(task, &loaded, &translator, &single_sys).await;
+    if translator.use_batch_api {
+        let capability = koharu_llm::batch_api_capability(&translator.model).await;
+        if capability.supported {
+            return translate_provider_batch(
+                task,
+                &loaded,
+                &translator,
+                &single_sys,
+                capability
+                    .api_name
+                    .as_deref()
+                    .unwrap_or("Official Batch API"),
+            )
+            .await;
+        }
     }
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
@@ -658,20 +714,24 @@ async fn take_turn(
     .await
 }
 
-/// Runs an asynchronous Google Cloud Vertex AI Batch Inference job over Cloud
-/// Storage JSONL for all pages in `loaded`, committing each succeeded page as
-/// its own undo step while isolating per-row errors.
-async fn translate_vertex_batch(
+/// Runs an asynchronous official provider Batch API job (Vertex AI Batch
+/// Prediction, Gemini Batch API, Anthropic Message Batches, OpenAI Batch API,
+/// OpenRouter Batch API, Groq/Mistral/xAI Batch API) for all pages in `loaded`,
+/// committing each succeeded page as its own undo step while isolating per-row
+/// errors.
+async fn translate_provider_batch(
     task: &Task,
     loaded: &[(Member, Page)],
     translator: &TranslatorConfig,
     single_sys: &str,
+    api_label: &str,
 ) -> Result<()> {
-    let policy = koharu_llm::auto_batch_policy_for_reference(
+    let policy = koharu_llm::auto_batch_policy_for_reference_async(
         &translator.model,
         translator.reasoning,
         &translator.generation,
-    );
+    )
+    .await;
     let supports_image = policy.as_ref().is_none_or(|p| p.supports_image);
     let page_width = loaded.len().max(1).to_string().len().max(4);
     let items: Vec<VertexBatchItem> = loaded
@@ -718,14 +778,15 @@ async fn translate_vertex_batch(
 
     let inf_started = Instant::now();
     let mut poll_attempt: u32 = 0;
-    let batch_result = koharu_llm::run_vertex_batch(
+    let api_label = api_label.to_owned();
+    let batch_result = koharu_llm::run_provider_batch(
         &options,
         &items,
         move |progress| {
             poll_attempt = poll_attempt.saturating_add(1);
             let wait_ms = progress.poll_wait.as_millis().min(u64::MAX as u128) as u64;
             let reason = format!(
-                "Vertex AI Batch ({}) — {}/{} done",
+                "{api_label} ({}) — {}/{} done",
                 progress.state, progress.completed, progress.total
             );
             events.send(Event::StageRetrying {
@@ -855,18 +916,20 @@ async fn auto_chunks(
     single_sys: &str,
     batch_sys: &str,
 ) -> VecDeque<Vec<usize>> {
-    let policy = model
-        .spec()
-        .map(|spec| {
-            koharu_llm::auto_batch_policy(spec, translator.reasoning, &translator.generation)
-        })
-        .or_else(|| {
-            koharu_llm::auto_batch_policy_for_reference(
+    let policy = match model.spec() {
+        Some(spec) => Some(
+            koharu_llm::auto_batch_policy_async(spec, translator.reasoning, &translator.generation)
+                .await,
+        ),
+        None => {
+            koharu_llm::auto_batch_policy_for_reference_async(
                 &translator.model,
                 translator.reasoning,
                 &translator.generation,
             )
-        });
+            .await
+        }
+    };
     let Some(policy) = policy else {
         // Completely unknown model without spec: fall back to safe local packing.
         let system_tokens = estimate_message_tokens(&Message::System {
@@ -1710,9 +1773,6 @@ mod tests {
         assert!(Batching::Halving.halves());
         assert!(!Batching::Single.halves());
         assert!(!Batching::Custom { pages: 4 }.halves());
-        assert!(!Batching::VertexBatch.halves());
-        assert_eq!(Batching::VertexBatch.limit(), usize::MAX);
-        assert_eq!(Batching::VertexBatch.stream_target(), usize::MAX);
     }
 
     #[test]

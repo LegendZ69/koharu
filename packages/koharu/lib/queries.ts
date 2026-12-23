@@ -17,6 +17,7 @@ import { useDebouncedCallback } from 'use-debounce'
 import {
   commands,
   type DeletedProject,
+  type DisplayHdrInfo,
   type FontFamily,
   type History,
   type LayerId,
@@ -27,6 +28,7 @@ import {
   type ProjectAnswer,
   type RestoredProject,
   type RunId,
+  type Stage,
   type SystemGlass,
 } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
@@ -53,6 +55,7 @@ export const defaultPromptsKey = ['default-prompts'] as const
 export const hardwareKey = ['hardware'] as const
 export const hardwareCapabilitiesKey = ['hardware-capabilities'] as const
 export const systemGlassKey = ['system-glass'] as const
+export const displayHdrKey = ['display-hdr'] as const
 
 /** The open project as the editor lists it: its name, the page the canvas shows, its pages, and
  * its history, read through the scene's own queries. */
@@ -145,6 +148,28 @@ export function retryPipelineRun(runId: RunId): void {
   send(async () => {
     const nextId = await commands.retryPipeline(runId)
     if (nextId !== runId) {
+      useKoharuStore.getState().dismissJob(String(runId))
+    }
+  })
+}
+
+/** Resumes a stopped pipeline run from strictly its unfinished steps, falling
+ * back to `runPipeline(..., skip_completed: true)` if the backend's in-memory
+ * stop snapshot is no longer present. */
+export function resumePipelineRun(
+  runId: RunId,
+  fallback?: { pages: PageId[]; stages: Stage[] },
+): void {
+  send(async () => {
+    const nextId = await commands.retryPipeline(runId)
+    if (nextId !== null) {
+      if (nextId !== runId) {
+        useKoharuStore.getState().dismissJob(String(runId))
+      }
+      return
+    }
+    if (fallback && fallback.pages.length > 0 && fallback.stages.length > 0) {
+      await commands.runPipeline({ pages: fallback.pages }, fallback.stages, true)
       useKoharuStore.getState().dismissJob(String(runId))
     }
   })
@@ -245,6 +270,28 @@ export const DEFAULT_SYSTEM_GLASS: SystemGlass = {
   reduce_transparency: false,
   increase_contrast: false,
   window_corner_radius: 0,
+}
+
+export const DEFAULT_DISPLAY_HDR: DisplayHdrInfo = {
+  hdr_supported: false,
+  dolby_vision_supported: false,
+  wide_gamut_supported: false,
+  current_edr_headroom: 1.0,
+  max_potential_edr_headroom: 1.0,
+  enabled: true,
+  active: false,
+}
+
+/** Live display HDR / Dolby Vision / EDR capabilities and active output state
+ * (also updated live via `events.displayHdr`). */
+export function useDisplayHdr() {
+  return useQuery({
+    queryKey: displayHdrKey,
+    queryFn: () => commands.getDisplayHdr().catch(() => DEFAULT_DISPLAY_HDR),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  })
 }
 
 /** Current OS Liquid Glass capabilities, public Accessibility display options,

@@ -28,6 +28,7 @@ function makeDefaults(): Preferences {
         model: undefined,
         vision: true,
         reasoning: null,
+        use_batch_api: true,
         batching: { mode: 'auto' },
         target: 'en-US',
       },
@@ -47,6 +48,7 @@ function makeDefaults(): Preferences {
       flush_gpu_cache_after_stage: false,
       cudnn_enabled: null,
       cudnn_benchmark: false,
+      parallel_stages: false,
     },
   }
 }
@@ -106,6 +108,24 @@ function renderSettings(
   })
   vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
   vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
+  vi.spyOn(commands, 'getDisplayHdr').mockResolvedValue({
+    hdr_supported: true,
+    dolby_vision_supported: true,
+    wide_gamut_supported: true,
+    current_edr_headroom: 2.0,
+    max_potential_edr_headroom: 8.0,
+    enabled: true,
+    active: true,
+  })
+  vi.spyOn(commands, 'setHdrEnabled').mockImplementation(async (enabled) => ({
+    hdr_supported: true,
+    dolby_vision_supported: true,
+    wide_gamut_supported: true,
+    current_edr_headroom: 2.0,
+    max_potential_edr_headroom: 8.0,
+    enabled,
+    active: enabled,
+  }))
   queryClient.setQueryData(preferencesKey, prefs)
   queryClient.setQueryData(defaultPreferencesKey, defaults)
   queryClient.setQueryData(modelsKey, models)
@@ -302,7 +322,8 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await user.click(screen.getByRole('button', { name: 'More translation settings…' }))
     await waitFor(() => expect(useKoharuStore.getState().settingsTab).toBe('translation'))
     expect(await screen.findByRole('button', { name: 'Translation model' })).toBeInTheDocument()
-    expect(screen.getByText('Batching mode')).toBeInTheDocument()
+    expect(screen.getByText('Official Batch API')).toBeInTheDocument()
+    expect(screen.getByText('Standard batching mode')).toBeInTheDocument()
     expect(screen.getByText('Reasoning')).toBeInTheDocument()
   })
 
@@ -586,15 +607,165 @@ describe('HardwarePreferences customization and upstream defaults', () => {
       ),
     )
   })
+
+  it('stacks Parallel processing stages/processes orthogonally with Koharu Defaults and presets', async () => {
+    const user = userEvent.setup()
+    const saveSpy = vi.spyOn(commands, 'savePreferences').mockImplementation(async (prefs) => prefs)
+    renderSettings()
+
+    const parallelToggle = await screen.findByRole('switch', {
+      name: 'Parallel processing stages & processes',
+    })
+    expect(parallelToggle).not.toBeChecked()
+
+    // Turning parallel processing on stacks on top of Koharu Defaults (all preset fields stay null/default)
+    await user.click(parallelToggle)
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: null,
+            max_in_flight_pages: null,
+            parallel_stages: true,
+          }),
+        }),
+      ),
+    )
+
+    // Switching presets preserves parallel_stages = true
+    await user.click(screen.getByRole('button', { name: /^Performance\b/i }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            max_in_flight_pages: 6,
+            parallel_stages: true,
+          }),
+        }),
+      ),
+    )
+
+    // Switching back to Koharu Defaults (upstream) keeps parallel_stages = true
+    await user.click(screen.getByRole('button', { name: 'Koharu Defaults (upstream)' }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: null,
+            max_in_flight_pages: null,
+            parallel_stages: true,
+          }),
+        }),
+      ),
+    )
+  })
 })
 
-describe('Vertex AI Batch settings, live model capabilities, and GCS bucket configuration', () => {
+describe('Appearance HDR & Dolby Vision detection and toggle', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'appearance', hdrEnabled: true })
+  })
+
+  it('displays detected HDR / Dolby Vision capabilities and toggles HDR output cleanly', async () => {
+    const user = userEvent.setup()
+    renderSettings()
+
+    expect(await screen.findByText('HDR / Dolby Vision')).toBeInTheDocument()
+    expect(await screen.findByText('Dolby Vision')).toBeInTheDocument()
+    expect(screen.getByText('HDR · 8.0× EDR')).toBeInTheDocument()
+
+    const hdrSwitch = screen.getByRole('switch', { name: 'HDR / Dolby Vision' })
+    expect(hdrSwitch).toBeChecked()
+
+    await user.click(hdrSwitch)
+    await waitFor(() => expect(useKoharuStore.getState().hdrEnabled).toBe(false))
+    await waitFor(() => expect(commands.setHdrEnabled).toHaveBeenCalledWith(false))
+  })
+})
+
+describe('Official Batch API, dynamic provider Auto batching, and live model capabilities', () => {
   beforeEach(() => {
     localStorage.clear()
     useKoharuStore.setState({ settingsOpen: true, settingsTab: 'translation' })
   })
 
-  it('shows Cloud Storage bucket input in Vertex AI Batch mode and saves providers.vertexai.batch_bucket', async () => {
+  const vertexModel: Model = {
+    reference: 'vertexai/gemini-3.8-flash',
+    name: 'Gemini 3.8 Flash',
+    vendor: 'vertexai',
+    images: true,
+    tools: true,
+    context_window: 1048576,
+    max_output_tokens: 65536,
+    reasoning: true,
+    reasoning_levels: ['low', 'medium', 'high'],
+    reasoning_default: 'high',
+    reasoning_source: 'live',
+    sampling: {
+      mode: 'any',
+      supported: ['temperature', 'top_p', 'max_tokens'],
+      max_temperature: 2,
+      default_temperature: null,
+      default_top_p: null,
+      default_top_k: null,
+      default_min_p: null,
+      default_repeat_penalty: null,
+      default_frequency_penalty: null,
+      default_presence_penalty: null,
+    },
+    safety_filters: ['default', 'off'],
+    metadata_source: 'live',
+    kind: null,
+    local: false,
+    input_price: 0.5,
+    output_price: 3.0,
+    batch_api: {
+      supported: true,
+      api_name: 'Vertex AI Batch Prediction',
+      discount: '50% off',
+      requires_gcs_bucket: true,
+      max_requests: 200000,
+      max_input_mb: 1024,
+      unavailable_reason: null,
+    },
+    auto_batch: {
+      provider_label: 'Google Vertex AI (Gemini)',
+      remote_token_count: true,
+      unified_context: false,
+      max_images: 3000,
+      max_texts: 200,
+      max_request_mb: 18,
+    },
+  }
+
+  const deepseekModel: Model = {
+    ...vertexModel,
+    reference: 'deepseek/deepseek-chat',
+    name: 'DeepSeek Chat',
+    vendor: 'deepseek',
+    images: false,
+    batch_api: {
+      supported: false,
+      api_name: null,
+      discount: null,
+      requires_gcs_bucket: false,
+      max_requests: null,
+      max_input_mb: null,
+      unavailable_reason:
+        'DeepSeek does not offer an asynchronous Batch API; uses real-time batching with off-peak discounts.',
+    },
+    auto_batch: {
+      provider_label: 'DeepSeek API',
+      remote_token_count: false,
+      unified_context: true,
+      max_images: null,
+      max_texts: 120,
+      max_request_mb: 8,
+    },
+  }
+
+  it('uses Official Batch API + shows GCS bucket + greys out standard batching when supported', async () => {
     const user = userEvent.setup()
     const defaults = makeDefaults()
     const prefs: Preferences = {
@@ -604,12 +775,21 @@ describe('Vertex AI Batch settings, live model capabilities, and GCS bucket conf
         translator: {
           ...defaults.pipeline.translator,
           model: 'vertexai/gemini-3.8-flash',
-          batching: { mode: 'vertex_batch' },
+          use_batch_api: true,
+          batching: { mode: 'auto' },
         },
       },
     }
     const saveSpy = vi.spyOn(commands, 'savePreferences').mockImplementation(async (next) => next)
-    renderSettings(prefs, defaults, [{ name: 'vertexai', connected: true }])
+    renderSettings(prefs, defaults, [{ name: 'vertexai', connected: true }], [vertexModel])
+
+    const batchToggle = await screen.findByRole('switch', { name: 'Official Batch API' })
+    expect(batchToggle).not.toHaveAttribute('aria-disabled', 'true')
+    expect(batchToggle).toBeChecked()
+    expect(screen.getAllByText(/Vertex AI Batch Prediction/).length).toBeGreaterThanOrEqual(1)
+
+    // Standard batching dropdown is disabled/greyed out while Official Batch API is active
+    expect(screen.getByRole('combobox', { name: 'Standard batching mode' })).toBeDisabled()
 
     const bucketInput = await screen.findByLabelText('Cloud Storage bucket')
     await user.type(bucketInput, 'gs://manga-batch/koharu{Enter}')
@@ -624,6 +804,31 @@ describe('Vertex AI Batch settings, live model capabilities, and GCS bucket conf
         }),
       ),
     )
+  })
+
+  it('greys out Official Batch API and keeps dynamic provider Auto batching active when unsupported', async () => {
+    const defaults = makeDefaults()
+    const prefs: Preferences = {
+      ...defaults,
+      pipeline: {
+        ...defaults.pipeline,
+        translator: {
+          ...defaults.pipeline.translator,
+          model: 'deepseek/deepseek-chat',
+          use_batch_api: true,
+          batching: { mode: 'auto' },
+        },
+      },
+    }
+    renderSettings(prefs, defaults, [{ name: 'deepseek', connected: true }], [deepseekModel])
+
+    const batchToggle = await screen.findByRole('switch', { name: 'Official Batch API' })
+    expect(batchToggle).toHaveAttribute('aria-disabled', 'true')
+    expect(batchToggle).not.toBeChecked()
+
+    // Standard batching dropdown stays enabled and shows detected DeepSeek policy
+    expect(screen.getByRole('combobox', { name: 'Standard batching mode' })).toBeEnabled()
+    expect(screen.getByText(/DeepSeek API/)).toBeInTheDocument()
   })
 
   it('adapts Translation controls from live model metadata for Vertex Gemini Helium', async () => {
@@ -665,6 +870,8 @@ describe('Vertex AI Batch settings, live model capabilities, and GCS bucket conf
       local: false,
       input_price: 1.5,
       output_price: 7.5,
+      batch_api: vertexModel.batch_api,
+      auto_batch: vertexModel.auto_batch,
     }
     const prefs: Preferences = {
       ...defaults,

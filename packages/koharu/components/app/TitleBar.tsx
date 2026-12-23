@@ -29,6 +29,7 @@ import { zoomStep } from '@/components/editor/CanvasWorkspace'
 import { openExtensionChecker } from '@/components/start/ExtensionChecker'
 import { allLayers, removableLayers } from '@/lib/document'
 import {
+  resumePipelineRun,
   retryPipelineRun,
   send,
   undoDeleteProject,
@@ -43,7 +44,13 @@ import {
 } from '@/lib/queries'
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
 import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
-import { pipelineStages, retryPlanForJobs, untranslatedPageIds, useKoharuStore } from '@/lib/store'
+import {
+  pipelineStages,
+  resumePlanForJobs,
+  retryPlanForJobs,
+  untranslatedPageIds,
+  useKoharuStore,
+} from '@/lib/store'
 import {
   commands,
   type ImageFormat,
@@ -127,6 +134,10 @@ export function TitleBar() {
   const activeRuns = Object.values(jobs).filter((job) => job.state === 'running')
   const retryPlan = useMemo(
     () => retryPlanForJobs(Object.values(jobs), new Set((project?.pages ?? []).map((p) => p.id))),
+    [jobs, project?.pages],
+  )
+  const resumePlan = useMemo(
+    () => resumePlanForJobs(Object.values(jobs), new Set((project?.pages ?? []).map((p) => p.id))),
     [jobs, project?.pages],
   )
   const untranslatedPages = untranslatedPageIds(pages, pipelineStages)
@@ -500,6 +511,19 @@ export function TitleBar() {
                 </MenubarItem>
               ))}
               <MenubarSeparator />
+              <MenubarItem
+                disabled={resumePlan.runIds.length === 0}
+                onClick={() => {
+                  const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+                  for (const id of resumePlan.runIds) {
+                    const job = jobs[String(id)]
+                    const plan = job ? resumePlanForJobs([job], pageIds) : resumePlan
+                    resumePipelineRun(id, { pages: plan.pages, stages: plan.stages })
+                  }
+                }}
+              >
+                {t('menu.resumeStopped', { count: resumePlan.pages.length })}
+              </MenubarItem>
               <MenubarItem
                 disabled={retryPlan.runIds.length === 0}
                 onClick={() => {

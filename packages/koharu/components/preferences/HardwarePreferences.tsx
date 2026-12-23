@@ -53,6 +53,7 @@ export const DEFAULT_HARDWARE_CONFIG: HardwareConfig = {
   max_in_flight_pages: null,
   model_keep_alive_secs: null,
   flush_gpu_cache_after_stage: false,
+  parallel_stages: false,
   cudnn_enabled: null,
   cudnn_benchmark: false,
 }
@@ -68,6 +69,7 @@ function normalized(value?: HardwareConfig): Required<HardwareConfig> {
     max_in_flight_pages: value?.max_in_flight_pages ?? null,
     model_keep_alive_secs: value?.model_keep_alive_secs ?? null,
     flush_gpu_cache_after_stage: value?.flush_gpu_cache_after_stage ?? false,
+    parallel_stages: value?.parallel_stages ?? false,
     cudnn_enabled: value?.cudnn_enabled ?? null,
     cudnn_benchmark: value?.cudnn_benchmark ?? false,
   }
@@ -123,8 +125,14 @@ export function HardwarePreferences({
     current.max_in_flight_pages !== baseline.max_in_flight_pages ||
     current.model_keep_alive_secs !== baseline.model_keep_alive_secs ||
     current.flush_gpu_cache_after_stage !== baseline.flush_gpu_cache_after_stage ||
+    current.parallel_stages !== baseline.parallel_stages ||
     current.cudnn_enabled !== baseline.cudnn_enabled ||
     current.cudnn_benchmark !== baseline.cudnn_benchmark
+
+  // Whether hardware/threading/in-flight knobs match upstream Koharu defaults,
+  // independent of the orthogonal `parallel_stages` switch so toggling parallel
+  // processing stacks cleanly on top of Koharu Defaults or any preset.
+  const isUpstreamPreset = matchesPreset(current, baseline)
 
   const needsRestart =
     caps !== undefined &&
@@ -234,6 +242,20 @@ export function HardwarePreferences({
   ]
 
   const resetHardware = () => onChange({ ...baseline })
+  const applyUpstreamPreset = () =>
+    onChange({
+      ...baseline,
+      device: current.device,
+      parallel_stages: current.parallel_stages,
+    })
+  const activePresetLabel = isUpstreamPreset
+    ? t('settings.hardware.upstreamPreset')
+    : (() => {
+        const matched = presets.find((p) => matchesPreset(current, p.config))
+        return matched
+          ? t(`settings.hardware.presetProfiles.${matched.id}.label`)
+          : t('settings.hardware.customProfile')
+      })()
 
   const cpuSummary =
     perfCores > 0 && perfCores < physicalCores
@@ -380,12 +402,14 @@ export function HardwarePreferences({
             <Button
               type='button'
               size='sm'
-              variant={!isModified ? 'secondary' : 'outline'}
+              variant={isUpstreamPreset ? 'secondary' : 'outline'}
+              aria-pressed={isUpstreamPreset}
               className='h-8 gap-1.5 text-[11px]'
-              onClick={resetHardware}
+              onClick={applyUpstreamPreset}
             >
               <Sparkles className='size-3.5' />
               {t('settings.hardware.upstreamPreset')}
+              {isUpstreamPreset && <Check className='size-3 text-primary' />}
             </Button>
             <div className='flex items-center gap-1.5 text-[10px] text-muted-foreground'>
               <Cpu className='size-3.5' />
@@ -393,6 +417,30 @@ export function HardwarePreferences({
             </div>
           </div>
         </div>
+
+        <PreferenceRow
+          title={t('settings.hardware.parallelStages')}
+          description={
+            current.parallel_stages
+              ? t('settings.hardware.parallelStagesActiveDescription', {
+                  preset: activePresetLabel,
+                })
+              : t('settings.hardware.parallelStagesInactiveDescription', {
+                  preset: activePresetLabel,
+                })
+          }
+          onReset={
+            current.parallel_stages !== baseline.parallel_stages
+              ? () => onChange({ ...current, parallel_stages: baseline.parallel_stages })
+              : undefined
+          }
+        >
+          <Switch
+            aria-label={t('settings.hardware.parallelStages')}
+            checked={current.parallel_stages}
+            onCheckedChange={(parallel_stages) => onChange({ ...current, parallel_stages })}
+          />
+        </PreferenceRow>
       </PreferenceSection>
 
       <PreferenceSection

@@ -1,9 +1,10 @@
 //! Provider-specific official limits and token estimation policies for
-//! `Batching::Auto` and Vertex AI Batch Inference.
+//! `Batching::Auto` and Official Batch APIs.
 //!
-//! Every limit in this module follows the active provider's official API
+//! Every limit in this module dynamically detects the active provider and
+//! underlying transport/model family and follows its respective official API
 //! documentation rather than one-size-fits-all heuristics:
-//! - **Google Cloud Vertex AI (Gemini & Claude & MaaS)**:
+//! - **Google Cloud Vertex AI (Gemini, Claude, and Model Garden MaaS)**:
 //!   - Gemini 4 (`gemini-4-*`, `gemini-argon*`, `gemini-carbon*`, `gemini-hydrogen*`,
 //!     `gemini-neon*`, `gemini-helium*`): unified 1,048,576-token context window
 //!     shared across input + thinking + output, 65,536-token single foreground
@@ -18,31 +19,46 @@
 //!     input tokens; pairing `response_schema` with `application/json` is required
 //!     for guaranteed valid JSON, bounded by `GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES`.
 //!   - Vertex AI Anthropic Claude (`vertexai/claude-*`): max 100 images/request,
-//!     5 MB max per image, 32 MB `rawPredict` payload limit, `(w * h) / 750` vision
-//!     tokens (~3.5 chars/token for Latin text).
+//!     5 MB max per image, 32 MB `rawPredict` payload limit (28 MiB safe JSON),
+//!     `(w * h) / 750` vision tokens (~3.5 chars/token for Latin text).
+//!   - Vertex AI OpenAI-compatible MaaS (`deepseek-ai/*`, `meta/*`, `qwen/*`,
+//!     `zai-org/*`, `openai/*`, etc.): live/catalog context & output limits,
+//!     28 MiB safe on `global` / 24 MiB on regional endpoints.
 //! - **Gemini Developer API (`gcp.gemini`)**:
-//!   - Max 3,600 images/prompt (`image-understanding.md`), 100 MB inline data limit
-//!     (Jan 2026 update), same Gemini 4 unified vs Gemini 2.5/3 separate context rules
-//!     and image tokenization.
+//!   - Dynamically checks whether the active credential routes to Vertex AI
+//!     Express/OAuth vs `generativelanguage.googleapis.com`.
+//!   - Generative Language API: max 3,600 images/prompt (`image-understanding.md`),
+//!     100 MB inline data limit (90 MiB safe JSON), same Gemini 4 unified vs
+//!     Gemini 2.5/3 separate context rules and image tokenization.
 //! - **Anthropic Direct (`anthropic`)**:
-//!   - Max 100 images/request, 10 MB/image, 128 MB Messages/CountTokens request limit,
-//!     `(w * h) / 750` vision tokens.
+//!   - Official Messages API docs: max 100 images/request, 5 MB/image, 32 MB
+//!     standard Messages API request limit (28 MiB safe JSON), `(w * h) / 750`
+//!     vision tokens, ~3.5 chars/token, free `/v1/messages/count_tokens`.
+//! - **OpenRouter (`openrouter`)**:
+//!   - Live `/api/v1/models` context & output limits; dynamically inspects the
+//!     underlying provider slug (`anthropic/*`, `google/gemini-*`, `openai/*`,
+//!     `x-ai/*`, `mistralai/*`, `deepseek/*`, etc.) for exact image tokenization,
+//!     text ratio, unified vs separate context, and image count caps within
+//!     OpenRouter's request payload bounds.
 //! - **OpenAI (`openai`, `chatgpt`)**:
 //!   - Unified context window, max 500 images/request, 20 MB/image, 50 MB request
-//!     payload limit, 512x512 high-detail vision tiling (`85 + 170 * tiles`).
-//! - **Other hosted & local providers**:
-//!   - Catalog context/output limits with conservative documented payload and image caps.
+//!     payload limit (45 MiB safe JSON), 512x512 high-detail vision tiling
+//!     (`85 + 170 * tiles`), free `/v1/responses/input_tokens` on `openai`.
+//! - **Groq (`groq`), Mistral (`mistral`), xAI (`xai`, `grok`), DeepSeek (`deepseek`),
+//!   and other hosted / local providers**:
+//!   - Official per-provider documented image, payload, and context bounds.
 
 use rig_core::{
     catalog::ModelSpec,
     completion::{Effort, Reasoning},
     providers::{
-        anthropic, chatgpt, deepseek, gemini, groq, mistral, openai, registry::ProviderId, xai,
+        anthropic, chatgpt, deepseek, gemini, groq, mistral, openai, openrouter,
+        registry::ProviderId, xai,
     },
 };
 
 use crate::{
-    KOHARU,
+    KOHARU, ModelAutoBatchPolicy,
     hosted::{grok, vertex},
     model::{GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES, GenerationSettings},
 };
@@ -56,6 +72,14 @@ pub const DEFAULT_AUTO_MAX_TEXTS: usize = 200;
 /// limit documented for Gemini 4 models (longer decodes require continuation
 /// tokens / background Interactions).
 const GEMINI_4_SINGLE_TURN_OUTPUT_CAP: u64 = 65_536;
+
+/// Effective Gemini transport when dynamically resolving `gcp.gemini` routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeminiRouteHint {
+    GenerativeLanguage,
+    VertexExpress,
+    VertexOAuth,
+}
 
 /// How a provider's vision encoder converts an `(width, height)` image into tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +160,8 @@ impl ImageTokenModel {
 pub struct AutoBatchPolicy {
     pub vendor: String,
     pub model_id: String,
+    /// Human-readable detected provider/wire label shown in UI & diagnostics.
+    pub provider_label: String,
     /// Maximum input (or unified) context tokens.
     pub input_token_limit: Option<u64>,
     /// Maximum output tokens allowed in a single foreground response.
@@ -181,6 +207,20 @@ impl AutoBatchPolicy {
         reasoning: Option<Reasoning>,
         generation: &GenerationSettings,
     ) -> Self {
+        Self::for_spec_with_route(spec, location, None, reasoning, generation)
+    }
+
+    /// Like [`AutoBatchPolicy::for_spec`], taking an optional live Gemini route
+    /// hint so `gcp.gemini` credentials that route through Vertex AI strictly
+    /// inherit official Vertex AI limits rather than Gemini Developer API limits.
+    #[must_use]
+    pub fn for_spec_with_route(
+        spec: &ModelSpec,
+        location: Option<&str>,
+        gemini_route: Option<GeminiRouteHint>,
+        reasoning: Option<Reasoning>,
+        generation: &GenerationSettings,
+    ) -> Self {
         let vendor = spec.provider.vendor();
         let id = spec.id.as_str();
         let catalog_input = spec.input_limit().or(spec.context_window).map(u64::from);
@@ -198,56 +238,72 @@ impl AutoBatchPolicy {
                     || loc.eq_ignore_ascii_case("eu")
             });
 
+        // Dynamically detect `gcp.gemini` credentials routing through Vertex AI.
+        let effective_vertex_gemini = (vendor == vertex::PROVIDER_NAME && is_gemini_model(id))
+            || (vendor == gemini::PROVIDER_NAME
+                && matches!(
+                    gemini_route,
+                    Some(GeminiRouteHint::VertexExpress | GeminiRouteHint::VertexOAuth)
+                ));
+
+        if effective_vertex_gemini {
+            let is_v4 = is_gemini_4(id);
+            let is_v3_plus = is_v4 || is_gemini_3(id);
+            let input_token_limit = catalog_input.or(Some(1_048_576));
+            let raw_output = catalog_output.or(Some(65_536));
+            let output_token_limit = if is_v4 {
+                raw_output.map(|out| out.min(GEMINI_4_SINGLE_TURN_OUTPUT_CAP))
+            } else {
+                raw_output
+            };
+            let max_images = gemini_max_images(id, true);
+            let payload_cap = if is_global_vertex
+                || matches!(gemini_route, Some(GeminiRouteHint::VertexExpress))
+            {
+                // Official Vertex AI GenerateContent: 256 MB inline part / 500 MiB compressed.
+                // Uncompressed base64 JSON stays safely under 192 MiB.
+                192 * 1024 * 1024
+            } else {
+                // Non-migrated regional Vertex endpoints enforce a 30 MiB inline limit.
+                24 * 1024 * 1024
+            };
+            let thinking = thinking_reserve(
+                vertex::PROVIDER_NAME,
+                id,
+                spec.reasoning.supported(),
+                reasoning,
+                output_token_limit,
+            );
+            let provider_label = match gemini_route {
+                Some(GeminiRouteHint::VertexExpress) => "Google Vertex AI (Express)",
+                _ => "Google Vertex AI (Gemini)",
+            };
+            return Self {
+                vendor: vendor.to_owned(),
+                model_id: id.to_owned(),
+                provider_label: provider_label.to_owned(),
+                input_token_limit,
+                output_token_limit,
+                unified_context: is_v4,
+                thinking_reserve_tokens: thinking,
+                user_max_tokens_per_page,
+                max_images_per_request: Some(max_images),
+                max_inline_image_bytes: Some(payload_cap),
+                max_request_bytes: Some(payload_cap),
+                max_texts_per_request: GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES,
+                enforces_native_schema_cap: true,
+                image_tokens: if is_v3_plus {
+                    ImageTokenModel::Gemini3Default
+                } else {
+                    ImageTokenModel::Gemini25Tiled
+                },
+                chars_per_latin_token: 4.0,
+                supports_remote_token_count: true,
+                supports_image: spec.input.image,
+            };
+        }
+
         if vendor == vertex::PROVIDER_NAME {
-            if is_gemini_model(id) {
-                let is_v4 = is_gemini_4(id);
-                let is_v3_plus = is_v4 || is_gemini_3(id);
-                let input_token_limit = catalog_input.or(Some(1_048_576));
-                let raw_output = catalog_output.or(Some(65_536));
-                let output_token_limit = if is_v4 {
-                    raw_output.map(|out| out.min(GEMINI_4_SINGLE_TURN_OUTPUT_CAP))
-                } else {
-                    raw_output
-                };
-                let max_images = gemini_max_images(id, true);
-                let payload_cap = if is_global_vertex {
-                    // Official Vertex AI GenerateContent: 256 MB inline part / 500 MiB compressed.
-                    // Uncompressed base64 JSON stays safely under 192 MiB.
-                    192 * 1024 * 1024
-                } else {
-                    // Non-migrated regional Vertex endpoints enforce a 30 MiB inline limit.
-                    24 * 1024 * 1024
-                };
-                let thinking = thinking_reserve(
-                    vendor,
-                    id,
-                    spec.reasoning.supported(),
-                    reasoning,
-                    output_token_limit,
-                );
-                return Self {
-                    vendor: vendor.to_owned(),
-                    model_id: id.to_owned(),
-                    input_token_limit,
-                    output_token_limit,
-                    unified_context: is_v4,
-                    thinking_reserve_tokens: thinking,
-                    user_max_tokens_per_page,
-                    max_images_per_request: Some(max_images),
-                    max_inline_image_bytes: Some(payload_cap),
-                    max_request_bytes: Some(payload_cap),
-                    max_texts_per_request: GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES,
-                    enforces_native_schema_cap: true,
-                    image_tokens: if is_v3_plus {
-                        ImageTokenModel::Gemini3Default
-                    } else {
-                        ImageTokenModel::Gemini25Tiled
-                    },
-                    chars_per_latin_token: 4.0,
-                    supports_remote_token_count: true,
-                    supports_image: spec.input.image,
-                };
-            }
             if id.starts_with("claude-") {
                 let input_token_limit = catalog_input.or(Some(200_000));
                 let output_token_limit = catalog_output.or(Some(64_000));
@@ -261,6 +317,7 @@ impl AutoBatchPolicy {
                 return Self {
                     vendor: vendor.to_owned(),
                     model_id: id.to_owned(),
+                    provider_label: "Google Vertex AI (Claude)".to_owned(),
                     input_token_limit,
                     output_token_limit,
                     unified_context: true,
@@ -279,7 +336,8 @@ impl AutoBatchPolicy {
                     supports_image: spec.input.image,
                 };
             }
-            // Vertex AI OpenAI-compatible MaaS (DeepSeek, Llama, Qwen, GLM, Gemma, GPT-OSS, etc.)
+            // Vertex AI OpenAI-compatible Model Garden MaaS (DeepSeek, Llama,
+            // Qwen, GLM, Kimi, Gemma, GPT-OSS, etc.)
             let thinking = thinking_reserve(
                 vendor,
                 id,
@@ -287,9 +345,15 @@ impl AutoBatchPolicy {
                 reasoning,
                 catalog_output,
             );
+            let payload_cap = if is_global_vertex {
+                28 * 1024 * 1024
+            } else {
+                24 * 1024 * 1024
+            };
             return Self {
                 vendor: vendor.to_owned(),
                 model_id: id.to_owned(),
+                provider_label: "Google Vertex AI (Model Garden MaaS)".to_owned(),
                 input_token_limit: catalog_input,
                 output_token_limit: catalog_output,
                 unified_context: true,
@@ -297,7 +361,7 @@ impl AutoBatchPolicy {
                 user_max_tokens_per_page,
                 max_images_per_request: spec.input.image.then_some(32),
                 max_inline_image_bytes: Some(10 * 1024 * 1024),
-                max_request_bytes: Some(24 * 1024 * 1024),
+                max_request_bytes: Some(payload_cap),
                 max_texts_per_request: DEFAULT_AUTO_MAX_TEXTS,
                 enforces_native_schema_cap: false,
                 image_tokens: ImageTokenModel::OpenAiHighDetail,
@@ -327,6 +391,7 @@ impl AutoBatchPolicy {
             return Self {
                 vendor: vendor.to_owned(),
                 model_id: id.to_owned(),
+                provider_label: "Gemini Developer API".to_owned(),
                 input_token_limit,
                 output_token_limit,
                 unified_context: is_v4,
@@ -363,20 +428,163 @@ impl AutoBatchPolicy {
             return Self {
                 vendor: vendor.to_owned(),
                 model_id: id.to_owned(),
+                provider_label: "Anthropic Messages API".to_owned(),
                 input_token_limit,
                 output_token_limit,
                 unified_context: true,
                 thinking_reserve_tokens: thinking,
                 user_max_tokens_per_page,
-                // Official Anthropic Messages API docs: 100 images, 10 MB/image, 128 MB request.
+                // Official Anthropic Messages API docs: max 100 images/request,
+                // 5 MB/image, 32 MB standard Messages API payload (28 MiB safe JSON).
                 max_images_per_request: Some(100),
-                max_inline_image_bytes: Some(10 * 1024 * 1024),
-                max_request_bytes: Some(112 * 1024 * 1024),
+                max_inline_image_bytes: Some(5 * 1024 * 1024),
+                max_request_bytes: Some(28 * 1024 * 1024),
                 max_texts_per_request: DEFAULT_AUTO_MAX_TEXTS,
                 enforces_native_schema_cap: false,
                 image_tokens: ImageTokenModel::AnthropicVision,
                 chars_per_latin_token: 3.5,
                 supports_remote_token_count: true,
+                supports_image: spec.input.image,
+            };
+        }
+
+        if vendor == openrouter::PROVIDER_NAME {
+            // Official OpenRouter docs + dynamic underlying provider detection from model slug.
+            let lower = id.to_ascii_lowercase();
+            let (upstream_vendor, upstream_id) = lower.split_once('/').unwrap_or(("", &lower));
+            let (
+                provider_label,
+                unified_context,
+                max_images,
+                max_image_bytes,
+                image_tokens,
+                chars_per_latin_token,
+                max_texts,
+                enforces_schema,
+                effective_output,
+            ) = match upstream_vendor {
+                "anthropic" => (
+                    "OpenRouter (Anthropic)",
+                    true,
+                    spec.input.image.then_some(100),
+                    Some(5 * 1024 * 1024),
+                    ImageTokenModel::AnthropicVision,
+                    3.5,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+                "google" if is_gemini_model(upstream_id) => {
+                    let is_v4 = is_gemini_4(upstream_id);
+                    let is_v3_plus = is_v4 || is_gemini_3(upstream_id);
+                    let out = if is_v4 {
+                        catalog_output.map(|o| o.min(GEMINI_4_SINGLE_TURN_OUTPUT_CAP))
+                    } else {
+                        catalog_output
+                    };
+                    (
+                        "OpenRouter (Google Gemini)",
+                        is_v4,
+                        spec.input
+                            .image
+                            .then_some(gemini_max_images(upstream_id, true)),
+                        Some(20 * 1024 * 1024),
+                        if is_v3_plus {
+                            ImageTokenModel::Gemini3Default
+                        } else {
+                            ImageTokenModel::Gemini25Tiled
+                        },
+                        4.0,
+                        GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES,
+                        false,
+                        out,
+                    )
+                }
+                "openai" => (
+                    "OpenRouter (OpenAI)",
+                    true,
+                    spec.input.image.then_some(500),
+                    Some(20 * 1024 * 1024),
+                    ImageTokenModel::OpenAiHighDetail,
+                    4.0,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+                "x-ai" => (
+                    "OpenRouter (xAI)",
+                    true,
+                    spec.input.image.then_some(10),
+                    Some(20 * 1024 * 1024),
+                    ImageTokenModel::OpenAiHighDetail,
+                    4.0,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+                "mistralai" => (
+                    "OpenRouter (Mistral)",
+                    true,
+                    spec.input.image.then_some(8),
+                    Some(10 * 1024 * 1024),
+                    ImageTokenModel::OpenAiHighDetail,
+                    4.0,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+                "deepseek" => (
+                    "OpenRouter (DeepSeek)",
+                    true,
+                    spec.input.image.then_some(16),
+                    Some(10 * 1024 * 1024),
+                    ImageTokenModel::OpenAiHighDetail,
+                    4.0,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+                _ => (
+                    "OpenRouter",
+                    true,
+                    spec.input.image.then_some(32),
+                    Some(10 * 1024 * 1024),
+                    ImageTokenModel::OpenAiHighDetail,
+                    4.0,
+                    DEFAULT_AUTO_MAX_TEXTS,
+                    false,
+                    catalog_output,
+                ),
+            };
+            let thinking = thinking_reserve(
+                match upstream_vendor {
+                    "anthropic" => anthropic::PROVIDER_NAME,
+                    "google" => gemini::PROVIDER_NAME,
+                    _ => vendor,
+                },
+                upstream_id,
+                spec.reasoning.supported(),
+                reasoning,
+                effective_output,
+            );
+            return Self {
+                vendor: vendor.to_owned(),
+                model_id: id.to_owned(),
+                provider_label: provider_label.to_owned(),
+                input_token_limit: catalog_input,
+                output_token_limit: effective_output,
+                unified_context,
+                thinking_reserve_tokens: thinking,
+                user_max_tokens_per_page,
+                max_images_per_request: max_images,
+                max_inline_image_bytes: max_image_bytes,
+                // OpenRouter request body limit across routed upstream gateways.
+                max_request_bytes: Some(24 * 1024 * 1024),
+                max_texts_per_request: max_texts,
+                enforces_native_schema_cap: enforces_schema,
+                image_tokens,
+                chars_per_latin_token,
+                supports_remote_token_count: false,
                 supports_image: spec.input.image,
             };
         }
@@ -392,6 +600,11 @@ impl AutoBatchPolicy {
             return Self {
                 vendor: vendor.to_owned(),
                 model_id: id.to_owned(),
+                provider_label: if vendor == openai::PROVIDER_NAME {
+                    "OpenAI API".to_owned()
+                } else {
+                    "ChatGPT".to_owned()
+                },
                 input_token_limit: catalog_input,
                 output_token_limit: catalog_output,
                 unified_context: true,
@@ -421,6 +634,7 @@ impl AutoBatchPolicy {
             return Self {
                 vendor: vendor.to_owned(),
                 model_id: id.to_owned(),
+                provider_label: "Koharu Local".to_owned(),
                 input_token_limit: catalog_input,
                 output_token_limit: catalog_output,
                 unified_context: true,
@@ -438,25 +652,44 @@ impl AutoBatchPolicy {
             };
         }
 
-        // Other hosted providers with documented official image/payload bounds.
-        let (max_images, max_image_bytes, max_req_bytes) = match vendor {
+        // Other hosted & local-server providers with documented official image/payload bounds.
+        let (provider_label, max_images, max_image_bytes, max_req_bytes) = match vendor {
             v if v == groq::PROVIDER_NAME => (
+                "Groq API",
                 spec.input.image.then_some(5),
                 Some(4 * 1024 * 1024),
                 Some(16 * 1024 * 1024),
             ),
             v if v == mistral::PROVIDER_NAME => (
+                "Mistral AI API",
                 spec.input.image.then_some(8),
                 Some(10 * 1024 * 1024),
                 Some(24 * 1024 * 1024),
             ),
             v if v == xai::PROVIDER_NAME || v == grok::PROVIDER_NAME => (
+                "xAI API",
                 spec.input.image.then_some(10),
                 Some(20 * 1024 * 1024),
                 Some(24 * 1024 * 1024),
             ),
-            v if v == deepseek::PROVIDER_NAME => (None, None, Some(18 * 1024 * 1024)),
+            v if v == deepseek::PROVIDER_NAME => {
+                ("DeepSeek API", None, None, Some(18 * 1024 * 1024))
+            }
+            "ollama" => ("Ollama (Local)", spec.input.image.then_some(16), None, None),
+            "lmstudio" => (
+                "LM Studio (Local)",
+                spec.input.image.then_some(16),
+                None,
+                None,
+            ),
+            "openai-compatible" => (
+                "OpenAI-Compatible",
+                spec.input.image.then_some(32),
+                Some(10 * 1024 * 1024),
+                Some(24 * 1024 * 1024),
+            ),
             _ => (
+                vendor,
                 spec.input.image.then_some(32),
                 Some(10 * 1024 * 1024),
                 Some(18 * 1024 * 1024),
@@ -472,6 +705,7 @@ impl AutoBatchPolicy {
         Self {
             vendor: vendor.to_owned(),
             model_id: id.to_owned(),
+            provider_label: provider_label.to_owned(),
             input_token_limit: catalog_input,
             output_token_limit: catalog_output,
             unified_context: true,
@@ -498,12 +732,30 @@ impl AutoBatchPolicy {
         reasoning: Option<Reasoning>,
         generation: &GenerationSettings,
     ) -> Option<Self> {
+        Self::for_reference_with_route(reference, location, None, reasoning, generation)
+    }
+
+    /// Like [`AutoBatchPolicy::for_reference`], passing an optional live Gemini route hint.
+    #[must_use]
+    pub fn for_reference_with_route(
+        reference: &str,
+        location: Option<&str>,
+        gemini_route: Option<GeminiRouteHint>,
+        reasoning: Option<Reasoning>,
+        generation: &GenerationSettings,
+    ) -> Option<Self> {
         let (vendor, id) = reference.split_once('/')?;
         if vendor == KOHARU {
             let spec = crate::local::specs()
                 .into_iter()
                 .find(|spec| spec.reference() == reference || spec.id == id)?;
-            return Some(Self::for_spec(&spec, location, reasoning, generation));
+            return Some(Self::for_spec_with_route(
+                &spec,
+                location,
+                gemini_route,
+                reasoning,
+                generation,
+            ));
         }
         let catalog = crate::hosted::catalog::current();
         let spec = ProviderId::catalog(vendor)
@@ -520,7 +772,51 @@ impl AutoBatchPolicy {
                     ProviderId::catalog(vendor).or_else(|| ProviderId::declare(vendor).ok())?;
                 Some(ModelSpec::new(provider, id))
             })?;
-        Some(Self::for_spec(&spec, location, reasoning, generation))
+        Some(Self::for_spec_with_route(
+            &spec,
+            location,
+            gemini_route,
+            reasoning,
+            generation,
+        ))
+    }
+
+    /// Compact IPC summary shown in Translation settings when `Batching::Auto` is active.
+    #[must_use]
+    pub fn summary(&self) -> ModelAutoBatchPolicy {
+        ModelAutoBatchPolicy {
+            provider_label: self.provider_label.clone(),
+            remote_token_count: self.supports_remote_token_count,
+            unified_context: self.unified_context,
+            max_images: self
+                .max_images_per_request
+                .and_then(|n| u32::try_from(n).ok()),
+            max_texts: self.max_texts_per_request as u32,
+            max_request_mb: self
+                .max_request_bytes
+                .map(|bytes| (bytes / (1024 * 1024)).max(1) as u32),
+        }
+    }
+
+    /// Responsive streaming page window while OCR is still producing pages,
+    /// respecting the detected provider's official per-request image cap.
+    #[must_use]
+    pub fn stream_page_target(&self, vision: bool) -> usize {
+        let base = if self.enforces_native_schema_cap {
+            // Gemini native schema caps at 64 text blocks per call (~4-6 dense pages).
+            6
+        } else if self.input_token_limit.is_some_and(|ctx| ctx >= 200_000) {
+            8
+        } else {
+            6
+        };
+        if vision
+            && self.supports_image
+            && let Some(max_images) = self.max_images_per_request
+        {
+            return base.min(max_images.max(1));
+        }
+        base
     }
 
     /// Estimates text tokens using official per-provider character ratios for
@@ -631,6 +927,27 @@ pub fn auto_batch_policy(
     AutoBatchPolicy::for_spec(spec, location.as_deref(), reasoning, generation)
 }
 
+/// Async version of [`auto_batch_policy`] that also inspects live credential
+/// routing (e.g., whether `gcp.gemini` routes to Vertex AI Express/OAuth vs
+/// Generative Language API) so `Batching::Auto` dynamically applies the exact
+/// active provider's official limits.
+pub async fn auto_batch_policy_async(
+    spec: &ModelSpec,
+    reasoning: Option<Reasoning>,
+    generation: &GenerationSettings,
+) -> AutoBatchPolicy {
+    let vendor = spec.provider.vendor();
+    let location = crate::hosted::provider_location(vendor);
+    let gemini_route = crate::hosted::live_gemini_route_hint(vendor).await;
+    AutoBatchPolicy::for_spec_with_route(
+        spec,
+        location.as_deref(),
+        gemini_route,
+        reasoning,
+        generation,
+    )
+}
+
 /// Resolves the [`AutoBatchPolicy`] for a `vendor/model` reference, reading any
 /// configured provider location from `koharu_config`.
 #[must_use]
@@ -642,6 +959,25 @@ pub fn auto_batch_policy_for_reference(
     let vendor = reference.split_once('/').map(|(v, _)| v)?;
     let location = crate::hosted::provider_location(vendor);
     AutoBatchPolicy::for_reference(reference, location.as_deref(), reasoning, generation)
+}
+
+/// Async version of [`auto_batch_policy_for_reference`] with dynamic live route
+/// detection (Vertex AI Express/OAuth vs Gemini Developer API, OpenRouter, etc.).
+pub async fn auto_batch_policy_for_reference_async(
+    reference: &str,
+    reasoning: Option<Reasoning>,
+    generation: &GenerationSettings,
+) -> Option<AutoBatchPolicy> {
+    let vendor = reference.split_once('/').map(|(v, _)| v)?;
+    let location = crate::hosted::provider_location(vendor);
+    let gemini_route = crate::hosted::live_gemini_route_hint(vendor).await;
+    AutoBatchPolicy::for_reference_with_route(
+        reference,
+        location.as_deref(),
+        gemini_route,
+        reasoning,
+        generation,
+    )
 }
 
 pub(crate) fn is_gemini_model(id: &str) -> bool {
@@ -801,6 +1137,7 @@ mod tests {
             None,
             &GenerationSettings::default(),
         );
+        assert_eq!(policy.provider_label, "Google Vertex AI (Gemini)");
         assert_eq!(policy.input_token_limit, Some(1_048_576));
         assert_eq!(policy.output_token_limit, Some(65_536));
         assert!(policy.unified_context);
@@ -830,18 +1167,64 @@ mod tests {
     }
 
     #[test]
-    fn gemini_developer_api_uses_3600_images_and_90mib_inline_cap() {
-        let policy = AutoBatchPolicy::for_spec(
+    fn gemini_developer_api_detects_vertex_express_route_dynamically() {
+        let direct = AutoBatchPolicy::for_spec_with_route(
             &spec("gcp.gemini", "gemini-3.8-flash"),
+            None,
+            Some(GeminiRouteHint::GenerativeLanguage),
+            None,
+            &GenerationSettings::default(),
+        );
+        assert_eq!(direct.provider_label, "Gemini Developer API");
+        assert_eq!(direct.max_images_per_request, Some(3_600));
+        assert_eq!(direct.max_request_bytes, Some(90 * 1024 * 1024));
+
+        let express = AutoBatchPolicy::for_spec_with_route(
+            &spec("gcp.gemini", "gemini-3.8-flash"),
+            None,
+            Some(GeminiRouteHint::VertexExpress),
+            None,
+            &GenerationSettings::default(),
+        );
+        assert_eq!(express.provider_label, "Google Vertex AI (Express)");
+        assert_eq!(express.max_images_per_request, Some(3_000));
+        assert_eq!(express.max_request_bytes, Some(192 * 1024 * 1024));
+    }
+
+    #[test]
+    fn openrouter_detects_underlying_provider_family_rules() {
+        let claude = AutoBatchPolicy::for_spec(
+            &spec("openrouter", "anthropic/claude-sonnet-4-6"),
             None,
             None,
             &GenerationSettings::default(),
         );
-        assert_eq!(policy.max_images_per_request, Some(3_600));
-        assert_eq!(policy.max_request_bytes, Some(90 * 1024 * 1024));
-        assert_eq!(policy.max_texts_per_request, 64);
-        assert_eq!(policy.image_tokens.estimate(1280, 900), 1_120);
-        assert!(policy.supports_remote_token_count);
+        assert_eq!(claude.provider_label, "OpenRouter (Anthropic)");
+        assert_eq!(claude.image_tokens, ImageTokenModel::AnthropicVision);
+        assert_eq!(claude.chars_per_latin_token, 3.5);
+        assert_eq!(claude.max_images_per_request, Some(100));
+        assert_eq!(claude.max_inline_image_bytes, Some(5 * 1024 * 1024));
+
+        let gemini = AutoBatchPolicy::for_spec(
+            &spec("openrouter", "google/gemini-2.5-flash"),
+            None,
+            None,
+            &GenerationSettings::default(),
+        );
+        assert_eq!(gemini.provider_label, "OpenRouter (Google Gemini)");
+        assert!(!gemini.unified_context);
+        assert_eq!(gemini.image_tokens, ImageTokenModel::Gemini25Tiled);
+        assert_eq!(gemini.max_images_per_request, Some(3_000));
+
+        let openai = AutoBatchPolicy::for_spec(
+            &spec("openrouter", "openai/gpt-5"),
+            None,
+            None,
+            &GenerationSettings::default(),
+        );
+        assert_eq!(openai.provider_label, "OpenRouter (OpenAI)");
+        assert_eq!(openai.image_tokens, ImageTokenModel::OpenAiHighDetail);
+        assert_eq!(openai.max_images_per_request, Some(500));
     }
 
     #[test]
@@ -852,6 +1235,7 @@ mod tests {
             None,
             &GenerationSettings::default(),
         );
+        assert_eq!(vertex_claude.provider_label, "Google Vertex AI (Claude)");
         assert_eq!(vertex_claude.max_images_per_request, Some(100));
         assert_eq!(vertex_claude.max_inline_image_bytes, Some(5 * 1024 * 1024));
         assert_eq!(vertex_claude.max_request_bytes, Some(28 * 1024 * 1024));
@@ -864,10 +1248,22 @@ mod tests {
             None,
             &GenerationSettings::default(),
         );
+        assert_eq!(direct_claude.provider_label, "Anthropic Messages API");
         assert_eq!(direct_claude.max_images_per_request, Some(100));
-        assert_eq!(direct_claude.max_inline_image_bytes, Some(10 * 1024 * 1024));
-        assert_eq!(direct_claude.max_request_bytes, Some(112 * 1024 * 1024));
+        assert_eq!(direct_claude.max_inline_image_bytes, Some(5 * 1024 * 1024));
+        assert_eq!(direct_claude.max_request_bytes, Some(28 * 1024 * 1024));
         assert!(direct_claude.supports_remote_token_count);
+    }
+
+    #[test]
+    fn groq_streaming_window_respects_official_5_image_limit() {
+        let groq = AutoBatchPolicy::for_spec(
+            &spec("groq", "meta-llama/llama-4-scout-17b-16e-instruct"),
+            None,
+            None,
+            &GenerationSettings::default(),
+        );
+        assert_eq!(groq.stream_page_target(true), 5);
     }
 
     #[test]

@@ -13,15 +13,17 @@ use anyhow::{Context as _, Result};
 use rig_core::{catalog::ModelSpec, driver::DynModel, operation::Completion};
 
 pub use batch_policy::{
-    AutoBatchPolicy, DEFAULT_AUTO_MAX_TEXTS, ImageTokenModel, auto_batch_policy,
-    auto_batch_policy_for_reference,
+    AutoBatchPolicy, DEFAULT_AUTO_MAX_TEXTS, GeminiRouteHint, ImageTokenModel, auto_batch_policy,
+    auto_batch_policy_async, auto_batch_policy_for_reference,
+    auto_batch_policy_for_reference_async,
 };
 pub use context::{Context, compaction};
 pub use hosted::{
     Endpoint, Providers, RetryNotice, SignInPrompt, TokenCountRequest, VENDORS, VertexBatchItem,
     VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress, VertexBatchRunResult,
-    notify_retry, parse_gcs_bucket, rate_limit_wait, run_vertex_batch, sign_in, sign_out,
-    validate_api_key, with_retry_observer,
+    batch_api_capability, batch_api_capability_static, notify_retry, parse_gcs_bucket,
+    rate_limit_wait, run_provider_batch, run_vertex_batch, sign_in, sign_out, validate_api_key,
+    with_retry_observer,
 };
 pub use local::{Local, Quantization, Sampling, Size, local};
 pub use model::{
@@ -93,6 +95,45 @@ pub struct ModelSampling {
     pub default_presence_penalty: Option<f32>,
 }
 
+/// Official asynchronous Batch API support metadata for a model/provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
+pub struct ModelBatchApi {
+    /// Whether this model/provider + active credential supports an official
+    /// asynchronous Batch API.
+    pub supported: bool,
+    /// Official Batch API display name (e.g. `"Vertex AI Batch Prediction"`,
+    /// `"Anthropic Message Batches API"`, `"OpenAI Batch API"`).
+    pub api_name: Option<String>,
+    /// Official pricing discount note (e.g. `"50% off"`).
+    pub discount: Option<String>,
+    /// Whether a Cloud Storage `gs://` bucket must be configured (Vertex AI).
+    pub requires_gcs_bucket: bool,
+    /// Maximum requests per batch job when bounded by official docs.
+    pub max_requests: Option<u32>,
+    /// Maximum input payload size in MB when bounded by official docs.
+    pub max_input_mb: Option<u32>,
+    /// Human-readable reason when `supported` is `false`.
+    pub unavailable_reason: Option<String>,
+}
+
+/// Dynamically detected provider policy summary used by `Batching::Auto`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, specta::Type)]
+pub struct ModelAutoBatchPolicy {
+    /// Detected effective provider/wire (e.g. `"Google Vertex AI (Gemini)"`,
+    /// `"OpenRouter (Anthropic)"`, `"Anthropic Messages API"`).
+    pub provider_label: String,
+    /// Whether a free server-side token-counting API is used.
+    pub remote_token_count: bool,
+    /// Whether input, thinking, and output share one unified context window.
+    pub unified_context: bool,
+    /// Maximum images per request when vision is supported.
+    pub max_images: Option<u32>,
+    /// Maximum text blocks packed per request.
+    pub max_texts: u32,
+    /// Safe max uncompressed JSON request payload size in MB.
+    pub max_request_mb: Option<u32>,
+}
+
 /// A model the translator or the agent can use, combining live provider
 /// metadata with the live `models.dev` + built-in catalog.
 #[derive(Clone, Debug, serde::Serialize, specta::Type)]
@@ -123,6 +164,10 @@ pub struct Model {
     /// Configurable safety filter levels supported by this model (empty when
     /// the provider does not expose adjustable safety thresholds).
     pub safety_filters: Vec<String>,
+    /// Official asynchronous Batch API support for this model/provider.
+    pub batch_api: ModelBatchApi,
+    /// Dynamically detected provider policy used by `Batching::Auto`.
+    pub auto_batch: ModelAutoBatchPolicy,
     /// Where this model's metadata came from: `"live"`, `"catalog"`, or `"local"`.
     pub metadata_source: String,
     /// Catalog model kind (e.g. `"translation"`), if specified.
@@ -388,6 +433,8 @@ impl From<&ModelSpec> for Model {
         let metadata_source = if vendor == KOHARU { "local" } else { "catalog" }.to_owned();
         let sampling = default_sampling_for(spec);
         let safety_filters = safety_filters_for(&vendor, &spec.id);
+        let batch_api = hosted::batch_api_capability_static(&vendor, &spec.id, None, None);
+        let auto_batch = auto_batch_policy(spec, None, &GenerationSettings::default()).summary();
         Self {
             reference: spec.reference(),
             name: spec.display_name.clone(),
@@ -402,12 +449,50 @@ impl From<&ModelSpec> for Model {
             reasoning_source,
             sampling,
             safety_filters,
+            batch_api,
+            auto_batch,
             metadata_source,
             kind: spec.details.kind.clone(),
             local,
             input_price: spec.pricing.as_ref().map(|pricing| pricing.input),
             output_price: spec.pricing.as_ref().map(|pricing| pricing.output),
         }
+    }
+}
+
+/// Refreshes live provider-detected `batch_api` and `auto_batch` metadata on
+/// `model` (e.g. Vertex AI Express API key vs OAuth/SA, `gcp.gemini` live route).
+async fn enrich_model_batch_metadata(model: &mut Model) {
+    let Some((_, id)) = model.reference.split_once('/') else {
+        return;
+    };
+    let vendor = model.vendor.as_str();
+    let route = hosted::live_gemini_route_hint(vendor).await;
+    let vertex_express = route.map(|r| matches!(r, GeminiRouteHint::VertexExpress));
+    if vendor == rig_core::providers::gemini::PROVIDER_NAME
+        && matches!(route, Some(GeminiRouteHint::VertexOAuth))
+    {
+        model.batch_api = ModelBatchApi {
+            supported: true,
+            api_name: Some("Vertex AI Batch Prediction".to_owned()),
+            discount: Some("50% off".to_owned()),
+            requires_gcs_bucket: true,
+            max_requests: Some(hosted::vertex_batch::MAX_BATCH_REQUESTS as u32),
+            max_input_mb: Some(1_000),
+            unavailable_reason: None,
+        };
+    } else if vendor != rig_core::providers::openrouter::PROVIDER_NAME {
+        model.batch_api = hosted::batch_api_capability_static(vendor, id, vertex_express, None);
+    }
+    let location = hosted::provider_location(vendor);
+    if let Some(policy) = AutoBatchPolicy::for_reference_with_route(
+        &model.reference,
+        location.as_deref(),
+        route,
+        None,
+        &GenerationSettings::default(),
+    ) {
+        model.auto_batch = policy.summary();
     }
 }
 
@@ -448,10 +533,12 @@ pub async fn inspect_model(reference: &str) -> Option<Model> {
         return catalog_model(reference);
     }
     let live_catalog = hosted::catalog::refresh(true).await;
-    if let Ok(Some(live)) = hosted::inspect_model(vendor, id, &live_catalog).await {
-        return Some(live);
-    }
-    catalog_model(reference)
+    let mut model = match hosted::inspect_model(vendor, id, &live_catalog).await {
+        Ok(Some(live)) => live,
+        _ => catalog_model(reference)?,
+    };
+    enrich_model_batch_metadata(&mut model).await;
+    Some(model)
 }
 
 /// Every model the user can pick: Koharu's own, and each vendor's that has a
@@ -477,7 +564,49 @@ async fn models_with_refresh(force_catalog: bool) -> Vec<Model> {
     .await;
     for (vendor, listed) in listed {
         match listed {
-            Ok(listed) => models.extend(listed),
+            Ok(mut listed) => {
+                if matches!(vendor, "vertexai" | "gcp.gemini") {
+                    let route = hosted::live_gemini_route_hint(vendor).await;
+                    let vertex_express = route.map(|r| matches!(r, GeminiRouteHint::VertexExpress));
+                    let location = hosted::provider_location(vendor);
+                    for m in &mut listed {
+                        if let Some((_, id)) = m.reference.split_once('/') {
+                            if vendor == "gcp.gemini"
+                                && matches!(route, Some(GeminiRouteHint::VertexOAuth))
+                            {
+                                m.batch_api = ModelBatchApi {
+                                    supported: true,
+                                    api_name: Some("Vertex AI Batch Prediction".to_owned()),
+                                    discount: Some("50% off".to_owned()),
+                                    requires_gcs_bucket: true,
+                                    max_requests: Some(
+                                        hosted::vertex_batch::MAX_BATCH_REQUESTS as u32,
+                                    ),
+                                    max_input_mb: Some(1_000),
+                                    unavailable_reason: None,
+                                };
+                            } else {
+                                m.batch_api = hosted::batch_api_capability_static(
+                                    vendor,
+                                    id,
+                                    vertex_express,
+                                    None,
+                                );
+                            }
+                            if let Some(policy) = AutoBatchPolicy::for_reference_with_route(
+                                &m.reference,
+                                location.as_deref(),
+                                route,
+                                None,
+                                &GenerationSettings::default(),
+                            ) {
+                                m.auto_batch = policy.summary();
+                            }
+                        }
+                    }
+                }
+                models.extend(listed);
+            }
             Err(error) => tracing::warn!("couldn't list {vendor}'s models: {error:#}"),
         }
     }

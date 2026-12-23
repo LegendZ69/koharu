@@ -13,7 +13,7 @@ use tauri_runtime_cef::CefRuntime;
 
 use crate::{
     app::App,
-    screen::{GlassAppearance, GlassRegion, GlassStyle, GlassTone, SystemGlass},
+    screen::{DisplayHdrInfo, GlassAppearance, GlassRegion, GlassStyle, GlassTone, SystemGlass},
 };
 
 /// A canvas element's rectangle, in CSS pixels from the window's corner.
@@ -221,6 +221,29 @@ pub fn set_glass_regions(
     regions: Vec<GlassRegion>,
 ) {
     app.screen(window.label()).set_glass_regions(regions);
+}
+
+/// Detects HDR, Dolby Vision, wide color gamut, and EDR headroom for the
+/// calling window's active display.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_display_hdr(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+) -> super::Result<DisplayHdrInfo> {
+    Ok(app.screen(window.label()).display_hdr().await)
+}
+
+/// Enables or disables HDR / Dolby Vision (EDR) compositing live on the
+/// calling window.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_hdr_enabled(
+    app: State<'_, Arc<App>>,
+    window: Window<CefRuntime>,
+    enabled: bool,
+) -> super::Result<DisplayHdrInfo> {
+    Ok(app.screen(window.label()).set_hdr_enabled(enabled).await)
 }
 
 /// The type bar's character settings for the text being typed.

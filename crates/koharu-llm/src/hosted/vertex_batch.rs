@@ -218,6 +218,48 @@ where
     .await
 }
 
+/// Runs Vertex AI Batch Prediction using an already-authorized OAuth `Http`
+/// client (used when `gcp.gemini` routes through Vertex AI OAuth).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_vertex_batch_with_http<F, C>(
+    http: &Http,
+    vertex_host: &str,
+    project: &str,
+    location: &str,
+    bucket_raw: &str,
+    kind: RouteKind,
+    model_id: &str,
+    options: &VertexBatchOptions,
+    items: &[VertexBatchItem],
+    on_progress: F,
+    cancel: C,
+) -> Result<VertexBatchRunResult>
+where
+    F: FnMut(VertexBatchProgress) + Send,
+    C: Future<Output = ()> + Send,
+{
+    validate_batch_location(kind, location)?;
+    let (bucket, bucket_prefix) = parse_gcs_bucket(bucket_raw)?;
+    run_vertex_batch_with_hosts(
+        http,
+        vertex_host,
+        STORAGE_HOST,
+        project,
+        location,
+        &bucket,
+        &bucket_prefix,
+        kind,
+        model_id,
+        options,
+        items,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
 fn validate_batch_location(kind: RouteKind, location: &str) -> Result<()> {
     let is_global_or_multi = location.eq_ignore_ascii_case(DEFAULT_LOCATION)
         || location.eq_ignore_ascii_case("us")
@@ -447,7 +489,9 @@ fn build_input_jsonl(
     Ok(out)
 }
 
-fn build_gemini_batch_line(
+/// Builds the inner Gemini `GenerateContentRequest` JSON shared by Vertex AI
+/// Batch Prediction JSONL lines and Gemini Developer API `:batchGenerateContent`.
+pub(super) fn build_gemini_request_body(
     model_id: &str,
     options: &VertexBatchOptions,
     item: &VertexBatchItem,
@@ -525,7 +569,15 @@ fn build_gemini_batch_line(
             ]),
         );
     }
-    json!({ "request": Value::Object(req) })
+    Value::Object(req)
+}
+
+fn build_gemini_batch_line(
+    model_id: &str,
+    options: &VertexBatchOptions,
+    item: &VertexBatchItem,
+) -> Value {
+    json!({ "request": build_gemini_request_body(model_id, options, item) })
 }
 
 fn is_gemini_36_plus(id: &str) -> bool {

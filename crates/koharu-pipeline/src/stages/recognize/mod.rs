@@ -8,6 +8,7 @@ mod model;
 
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 use koharu_scene::{LayerId, Rect};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -25,13 +26,23 @@ pub struct RecognizerConfig {
 pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::Result<()> {
     let members = task.members.clone();
     let (read, skipped) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut read = Vec::new();
+        let results: Vec<(Member, Option<Vec<(LayerId, DynamicImage)>>)> = members
+            .into_par_iter()
+            .map(|member| {
+                let _span = tracing::info_span!(
+                    "read",
+                    stage = %Stage::Recognize,
+                    page = member.index + 1
+                )
+                .entered();
+                let cropped = crops(&member)?;
+                Ok((member, cropped))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut read = Vec::with_capacity(results.len());
         let mut skipped = Vec::new();
-        for member in members {
-            let _span =
-                tracing::info_span!("read", stage = %Stage::Recognize, page = member.index + 1)
-                    .entered();
-            match crops(&member)? {
+        for (member, cropped) in results {
+            match cropped {
                 Some(crops) => read.push((member, crops)),
                 None => skipped.push(member),
             }

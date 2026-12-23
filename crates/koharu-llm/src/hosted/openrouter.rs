@@ -3,7 +3,11 @@
 //! effort levels, supported sampling parameters, default sampling values,
 //! modalities, and pricing.
 
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    sync::{OnceLock, RwLock},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, bail};
 use rig_core::{
@@ -12,13 +16,59 @@ use rig_core::{
 };
 use serde_json::Value;
 
-use super::{catalog, key, reqwest, unlisted};
+use super::{batch_api, catalog, key, reqwest, unlisted};
 use crate::{Model, ModelSampling, canonical_reasoning_levels};
 
 pub(super) use openrouter::PROVIDER_NAME;
 
 const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
+const BATCH_LIST_TIMEOUT: Duration = Duration::from_secs(6);
+
+static BATCH_MODELS: OnceLock<RwLock<Option<HashSet<String>>>> = OnceLock::new();
+
+fn batch_cache() -> &'static RwLock<Option<HashSet<String>>> {
+    BATCH_MODELS.get_or_init(|| RwLock::new(None))
+}
+
+/// Returns whether OpenRouter's live `/models?variant=batch` listing confirmed
+/// official Batch API support for `model_id`, or `None` if not yet fetched.
+pub(super) fn cached_batch_support(model_id: &str) -> Option<bool> {
+    let guard = batch_cache().read().ok()?;
+    let set = guard.as_ref()?;
+    let base = model_id
+        .strip_suffix(":batch")
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
+    Some(set.contains(&base))
+}
+
+async fn fetch_batch_model_ids(root: &str, api_key: &str) -> Option<HashSet<String>> {
+    let url = format!("{root}/models?variant=batch");
+    let response = reqwest()
+        .ok()?
+        .get(&url)
+        .bearer_auth(api_key)
+        .timeout(BATCH_LIST_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    let rows = body.get("data").and_then(Value::as_array)?;
+    let mut set = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim)
+            && !id.is_empty()
+        {
+            let base = id.strip_suffix(":batch").unwrap_or(id).to_ascii_lowercase();
+            set.insert(base);
+        }
+    }
+    Some(set)
+}
 
 pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> Result<Vec<Model>> {
     let Some(api_key) = key(PROVIDER_NAME).await? else {
@@ -29,13 +79,19 @@ pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> 
         .unwrap_or(DEFAULT_BASE_URL)
         .trim_end_matches('/');
     let url = format!("{root}/models");
-    let response = reqwest()?
-        .get(&url)
-        .bearer_auth(&api_key)
-        .timeout(LIST_TIMEOUT)
-        .send()
-        .await
-        .context("couldn't reach OpenRouter's /models endpoint")?;
+    let (response_res, live_batch_ids) = tokio::join!(
+        async {
+            reqwest()?
+                .get(&url)
+                .bearer_auth(&api_key)
+                .timeout(LIST_TIMEOUT)
+                .send()
+                .await
+                .context("couldn't reach OpenRouter's /models endpoint")
+        },
+        fetch_batch_model_ids(root, &api_key),
+    );
+    let response = response_res?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -45,7 +101,26 @@ pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> 
         .json()
         .await
         .context("OpenRouter /models response was not valid JSON")?;
-    parse_models(&body, live_catalog)
+    let mut listed = parse_models(&body, live_catalog)?;
+    if let Some(batch_ids) = live_batch_ids {
+        if let Ok(mut guard) = batch_cache().write() {
+            *guard = Some(batch_ids.clone());
+        }
+        for model in &mut listed {
+            let id = model
+                .reference
+                .strip_prefix(&format!("{PROVIDER_NAME}/"))
+                .unwrap_or(&model.reference);
+            let base = id.strip_suffix(":batch").unwrap_or(id).to_ascii_lowercase();
+            model.batch_api = batch_api::batch_api_capability_static(
+                PROVIDER_NAME,
+                id,
+                None,
+                Some(batch_ids.contains(&base)),
+            );
+        }
+    }
+    Ok(listed)
 }
 
 pub(super) async fn inspect_model(

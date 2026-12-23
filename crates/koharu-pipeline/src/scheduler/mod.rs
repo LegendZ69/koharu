@@ -39,7 +39,9 @@ use crate::{
     stages::{
         self, Failed, Inputs, Member, MemberMetrics, Task,
         inpaint::AreaWork,
-        translate::{Conversations, auto_stream_max_texts},
+        translate::{
+            Conversations, MAX_PARALLEL_TRANSLATE, auto_stream_max_texts, auto_stream_pages,
+        },
     },
 };
 
@@ -91,13 +93,13 @@ pub(crate) struct Priority {
 
 #[derive(Clone, Copy)]
 enum SlotKind {
-    Batch(ProjectId),
-    Interactive,
+    Batch(ProjectId, Stage),
+    Interactive(Stage),
 }
 
-/// Tracks local-GPU tasks currently admitted globally (capped at `AHEAD`) and
-/// per project so multiple open projects share the `AHEAD` slots fairly without
-/// ever exceeding upstream's bounded pages-in-flight envelope.
+/// Tracks local-GPU tasks currently admitted globally, per project, and per
+/// stage so default mode strictly respects the global `AHEAD` cap while
+/// `parallel_stages` grants distinct pipeline stages concurrent lanes.
 #[derive(Default)]
 struct InFlight {
     state: Mutex<InFlightState>,
@@ -106,6 +108,7 @@ struct InFlight {
 #[derive(Default)]
 struct InFlightState {
     batch: HashMap<ProjectId, usize>,
+    stages: HashMap<Stage, usize>,
     interactive: usize,
 }
 
@@ -114,24 +117,32 @@ impl InFlight {
         self.state.lock().batch.clone()
     }
 
+    fn stage_counts(&self) -> HashMap<Stage, usize> {
+        self.state.lock().stages.clone()
+    }
+
     fn total(&self) -> usize {
         let state = self.state.lock();
         state.interactive + state.batch.values().sum::<usize>()
     }
 
-    fn acquire_batch(self: &Arc<Self>, project: ProjectId) -> Slot {
-        *self.state.lock().batch.entry(project).or_insert(0) += 1;
+    fn acquire_batch(self: &Arc<Self>, project: ProjectId, stage: Stage) -> Slot {
+        let mut state = self.state.lock();
+        *state.batch.entry(project).or_insert(0) += 1;
+        *state.stages.entry(stage).or_insert(0) += 1;
         Slot {
             in_flight: Arc::clone(self),
-            kind: SlotKind::Batch(project),
+            kind: SlotKind::Batch(project, stage),
         }
     }
 
-    fn acquire_interactive(self: &Arc<Self>) -> Slot {
-        self.state.lock().interactive += 1;
+    fn acquire_interactive(self: &Arc<Self>, stage: Stage) -> Slot {
+        let mut state = self.state.lock();
+        state.interactive += 1;
+        *state.stages.entry(stage).or_insert(0) += 1;
         Slot {
             in_flight: Arc::clone(self),
-            kind: SlotKind::Interactive,
+            kind: SlotKind::Interactive(stage),
         }
     }
 }
@@ -145,8 +156,8 @@ pub(crate) struct Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut state = self.in_flight.state.lock();
-        match self.kind {
-            SlotKind::Batch(project) => {
+        let stage = match self.kind {
+            SlotKind::Batch(project, stage) => {
                 if let Some(count) = state.batch.get_mut(&project) {
                     if *count <= 1 {
                         state.batch.remove(&project);
@@ -154,9 +165,18 @@ impl Drop for Slot {
                         *count -= 1;
                     }
                 }
+                stage
             }
-            SlotKind::Interactive => {
+            SlotKind::Interactive(stage) => {
                 state.interactive = state.interactive.saturating_sub(1);
+                stage
+            }
+        };
+        if let Some(count) = state.stages.get_mut(&stage) {
+            if *count <= 1 {
+                state.stages.remove(&stage);
+            } else {
+                *count -= 1;
             }
         }
     }
@@ -176,6 +196,8 @@ struct Candidate {
 pub(crate) struct StepDone {
     pub(crate) run: RunId,
     pub(crate) job: NodeIndex,
+    pub(crate) page: PageId,
+    pub(crate) stage: Stage,
     pub(crate) metrics: Arc<MemberMetrics>,
     pub(crate) reason: Option<String>,
 }
@@ -299,6 +321,44 @@ impl Scheduler {
         self.hardware.read().resolved_max_in_flight_pages()
     }
 
+    fn parallel_stages(&self) -> bool {
+        self.hardware.read().parallel_stages
+    }
+
+    /// Global local-stage admission cap: exact `ahead()` when `parallel_stages`
+    /// is off (preserving upstream Koharu defaults & preset limits), or up to
+    /// 3 concurrent stage lanes (Detect / Recognize / Inpaint) stacked on top
+    /// of the active preset's `ahead()` limit when `parallel_stages` is on.
+    fn local_in_flight_cap(&self) -> usize {
+        let ahead = self.ahead();
+        if self.parallel_stages() {
+            ahead.saturating_mul(3).min(24)
+        } else {
+            ahead
+        }
+    }
+
+    /// Concurrent translation conversation slots allowed for `run`: always 1
+    /// when `parallel_stages` is off, when running a local model, or when
+    /// running a unified whole-chapter batch (`All`, `Halving`, or Official
+    /// Batch API); up to `MAX_PARALLEL_TRANSLATE` for hosted real-time batches.
+    fn translate_concurrency(&self, run: &Run) -> usize {
+        if !self.parallel_stages() {
+            return 1;
+        }
+        if stages::key(Stage::Translate, &run.config).is_some() {
+            return 1;
+        }
+        let translator = &run.config.translator;
+        if translator.uses_official_batch_api_sync() {
+            return 1;
+        }
+        match translator.batching {
+            Batching::Single | Batching::Auto | Batching::Custom { .. } => MAX_PARALLEL_TRANSLATE,
+            Batching::Halving | Batching::All => 1,
+        }
+    }
+
     fn keep_alive(&self) -> Duration {
         Duration::from_secs(self.hardware.read().resolved_model_keep_alive_secs())
     }
@@ -318,13 +378,17 @@ impl Scheduler {
                 let _ = reply.send(result);
             }
             Command::Stop(target) => {
-                // Each stopped task's call waiting for the GPU is dropped unrun.
+                // Drain completed incremental steps first so finished work is
+                // recorded before we snapshot remaining unfinished steps.
+                while let Ok(step) = self.progress_rx.try_recv() {
+                    self.complete_step(step);
+                }
+                // Each stopped task's call waiting for the GPU is dropped unrun,
+                // while unfinished steps are saved so the user can resume cleanly.
                 let mut stopped = false;
                 for run in std::mem::take(&mut self.runs) {
                     if target.is_none_or(|id| id == run.id) {
-                        self.clear_run_active_steps(&run);
-                        run.cancel.cancel();
-                        self.events.end_run(run.id, Outcome::Stopped);
+                        self.stop_and_save_run(run);
                         stopped = true;
                     } else {
                         self.runs.push(run);
@@ -335,12 +399,13 @@ impl Scheduler {
                 }
             }
             Command::StopProject(project) => {
+                while let Ok(step) = self.progress_rx.try_recv() {
+                    self.complete_step(step);
+                }
                 let mut stopped = false;
                 for run in std::mem::take(&mut self.runs) {
                     if run.project == project {
-                        self.clear_run_active_steps(&run);
-                        run.cancel.cancel();
-                        self.events.end_run(run.id, Outcome::Stopped);
+                        self.stop_and_save_run(run);
                         stopped = true;
                     } else {
                         self.runs.push(run);
@@ -408,6 +473,63 @@ impl Scheduler {
                 self.remove_active_step(run.project, job.page, job.stage);
             }
         }
+    }
+
+    /// Cancels `run`, emits `Outcome::Stopped`, and snapshots every remaining
+    /// unfinished (plus any halted/failed) step into `self.retryable` so
+    /// resuming continues strictly from what did not finish.
+    fn stop_and_save_run(&mut self, mut run: Run) {
+        self.clear_run_active_steps(&run);
+        run.cancel.cancel();
+        let mut already_committed: HashSet<(PageId, Stage)> = HashSet::new();
+        for task in self.running.values() {
+            for (run_id, _, page, metrics, _, committed) in &task.jobs {
+                if *run_id == run.id && (committed.load(Ordering::Relaxed) || metrics.is_skipped())
+                {
+                    if task.stage == Stage::Detect && run.region.is_none() {
+                        Self::record_detection_for(&run.session, *page);
+                    }
+                    already_committed.insert((*page, task.stage));
+                }
+            }
+        }
+        let mut saved = run.take_retry_jobs();
+        for idx in run.graph.node_indices().collect::<Vec<_>>() {
+            if let Some(Job {
+                page,
+                index,
+                stage,
+                blocks,
+                ..
+            }) = run.graph.remove_node(idx)
+            {
+                if already_committed.contains(&(page, stage)) {
+                    continue;
+                }
+                saved.push(SavedJob {
+                    page,
+                    index,
+                    stage,
+                    blocks,
+                    was_failed: false,
+                });
+            }
+        }
+        if !saved.is_empty() {
+            saved.sort_by_key(|job| (job.index, job.stage));
+            self.retryable.insert(
+                run.id,
+                RetryRecord {
+                    project: run.project,
+                    session: Arc::clone(&run.session),
+                    mode: run.mode,
+                    area: run.area.clone(),
+                    region: run.region,
+                    jobs: saved,
+                },
+            );
+        }
+        self.events.end_run(run.id, Outcome::Stopped);
     }
 
     /// Retries a live run's halted stage(s) in-place without restarting
@@ -614,7 +736,11 @@ impl Scheduler {
     fn complete_step(&mut self, step: StepDone) {
         let resources = self.events.sample_resources();
         let runs = self.runs.len();
+        let mut handled_active = false;
         for mut run in std::mem::take(&mut self.runs) {
+            if run.id == step.run {
+                handled_active = true;
+            }
             if run.id == step.run
                 && let Some(Job {
                     page,
@@ -668,6 +794,20 @@ impl Scheduler {
                 self.finish_run(run);
             } else {
                 self.runs.push(run);
+            }
+        }
+        if !handled_active
+            && step.reason.is_none()
+            && let Some(record) = self.retryable.get_mut(&step.run)
+        {
+            if step.stage == Stage::Detect && record.region.is_none() {
+                Self::record_detection_for(&record.session, step.page);
+            }
+            record
+                .jobs
+                .retain(|job| !(job.page == step.page && job.stage == step.stage));
+            if record.jobs.is_empty() {
+                self.retryable.remove(&step.run);
             }
         }
         if self.runs.len() < runs {
@@ -1076,8 +1216,16 @@ impl Scheduler {
     /// to dispatch now without waiting for the entire run's `Detect`/`Recognize`.
     fn translate_batch_ready(&self, run_idx: usize, job: NodeIndex, pending_ocr: bool) -> bool {
         let run = &self.runs[run_idx];
-        let batching = run.config.translator.batching;
-        let target = batching.stream_target();
+        let translator = &run.config.translator;
+        let uses_batch_api = translator.uses_official_batch_api_sync();
+        let batching = translator.batching;
+        let target = if uses_batch_api {
+            usize::MAX
+        } else if matches!(batching, Batching::Auto) {
+            auto_stream_pages(translator)
+        } else {
+            batching.stream_target()
+        };
         if target <= 1 || !pending_ocr {
             return true;
         }
@@ -1088,8 +1236,9 @@ impl Scheduler {
         // For `Auto`, also dispatch early if the consecutive ready pages already
         // reached the active provider's per-request text/schema cap (e.g. 64 for
         // Vertex AI / Gemini native `response_schema`, 200 for other providers).
-        if matches!(batching, Batching::Auto)
-            && Self::chain_text_count(run, &chain) >= auto_stream_max_texts(&run.config.translator)
+        if !uses_batch_api
+            && matches!(batching, Batching::Auto)
+            && Self::chain_text_count(run, &chain) >= auto_stream_max_texts(translator)
         {
             return true;
         }
@@ -1108,26 +1257,30 @@ impl Scheduler {
 
     fn translate_candidates(&self, first: Candidate) -> Vec<Candidate> {
         let run = &self.runs[first.run];
-        let batching = run.config.translator.batching;
-        let limit = match batching {
-            // In `Auto`, cap each admitted task to a responsive streaming chunk
-            // while OCR is still running, or pack all remaining ready pages once
-            // OCR is done (auto_chunks still respects exact model token budgets).
-            Batching::Auto => {
-                let pending_ocr = self.runs.iter().any(|other| {
-                    other.project == run.project
-                        && other
-                            .graph
-                            .node_weights()
-                            .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
-                });
-                if pending_ocr {
-                    batching.stream_target()
-                } else {
-                    usize::MAX
+        let translator = &run.config.translator;
+        let limit = if translator.uses_official_batch_api_sync() {
+            usize::MAX
+        } else {
+            match translator.batching {
+                // In `Auto`, cap each admitted task to a responsive streaming chunk
+                // while OCR is still running, or pack all remaining ready pages once
+                // OCR is done (auto_chunks still respects exact model token budgets).
+                Batching::Auto => {
+                    let pending_ocr = self.runs.iter().any(|other| {
+                        other.project == run.project
+                            && other
+                                .graph
+                                .node_weights()
+                                .any(|job| matches!(job.stage, Stage::Detect | Stage::Recognize))
+                    });
+                    if pending_ocr {
+                        auto_stream_pages(translator)
+                    } else {
+                        usize::MAX
+                    }
                 }
+                batching => batching.limit(),
             }
-            _ => batching.limit(),
         };
         if limit <= 1 {
             return vec![first];
@@ -1172,13 +1325,35 @@ impl Scheduler {
             .enumerate()
             .flat_map(|(at, run)| {
                 let pending_ocr = pending_ocr_projects.contains(&run.project);
-                run.graph.externals(Incoming).filter_map(move |job| {
+                let translate_limit = self.translate_concurrency(run);
+                let parallel_translate = translate_limit > 1;
+                run.graph.node_indices().filter_map(move |job| {
                     let node = &run.graph[job];
+                    if node.running {
+                        return None;
+                    }
+                    let mut incoming = run.graph.neighbors_directed(job, Incoming);
+                    let deps_ready = if parallel_translate && node.stage == Stage::Translate {
+                        // Allow the next unstarted translation chunk to start in
+                        // parallel once its prior page's Translate node is already
+                        // running and its own Detect/Recognize edges have drained.
+                        incoming.all(|pred| {
+                            let pred_node = &run.graph[pred];
+                            pred_node.stage == Stage::Translate && pred_node.running
+                        })
+                    } else {
+                        incoming.next().is_none()
+                    };
+                    if !deps_ready {
+                        return None;
+                    }
                     let blocked = self.blocked_by_other_run(at, node.page, node.stage);
                     let held = node.stage == Stage::Translate
-                        && (self.conversations.busy(run.project)
+                        && (self
+                            .conversations
+                            .busy_with_limit(run.project, translate_limit)
                             || !self.translate_batch_ready(at, job, pending_ocr));
-                    (!node.running && !blocked && !held).then_some(Candidate {
+                    (!blocked && !held).then_some(Candidate {
                         run: at,
                         job,
                         stage: node.stage,
@@ -1195,13 +1370,51 @@ impl Scheduler {
     }
 
     /// Selects the next ready local `Mode::Batch` candidate fairly across all
-    /// open projects while strictly honoring the global `AHEAD` cap: projects
-    /// with fewer in-flight tasks go first, breaking ties in round-robin order.
+    /// open projects. When `parallel_stages` is off, strictly honors upstream
+    /// `AHEAD` and priority order; when on, distributes slots across distinct
+    /// ready stages (`Detect`, `Recognize`, `Inpaint`) so stages pipeline in
+    /// parallel up to `ahead()` per stage.
     fn next_batch_candidate(&self, ready: &[Candidate]) -> Option<Candidate> {
-        if self.in_flight.total() >= self.ahead() {
+        let parallel = self.parallel_stages();
+        let per_stage_cap = self.ahead();
+        if self.in_flight.total() >= self.local_in_flight_cap() {
             return None;
         }
         let in_flight = self.in_flight.batch_counts();
+        let stage_counts = self.in_flight.stage_counts();
+
+        if parallel {
+            let mut best_per_project_stage: HashMap<(ProjectId, Stage), Candidate> = HashMap::new();
+            for &candidate in ready
+                .iter()
+                .filter(|candidate| candidate.priority.mode == Mode::Batch)
+            {
+                if stage_counts.get(&candidate.stage).copied().unwrap_or(0) >= per_stage_cap {
+                    continue;
+                }
+                let project = self.runs[candidate.run].project;
+                best_per_project_stage
+                    .entry((project, candidate.stage))
+                    .and_modify(|existing| {
+                        if candidate.priority < existing.priority {
+                            *existing = candidate;
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+            return best_per_project_stage
+                .into_iter()
+                .min_by_key(|&((project, stage), candidate)| {
+                    (
+                        stage_counts.get(&stage).copied().unwrap_or(0),
+                        in_flight.get(&project).copied().unwrap_or(0),
+                        self.last_admitted.get(&project).copied().unwrap_or(0),
+                        candidate.priority,
+                    )
+                })
+                .map(|(_, candidate)| candidate);
+        }
+
         let mut best_per_project: HashMap<ProjectId, Candidate> = HashMap::new();
         for &candidate in ready
             .iter()
@@ -1279,18 +1492,18 @@ impl Scheduler {
                 continue;
             }
 
-            if self.in_flight.total() >= self.ahead() {
+            if self.in_flight.total() >= self.local_in_flight_cap() {
                 return;
             }
 
             // Interactive local work goes ahead of batch work whenever a global
-            // `AHEAD` slot is free, matching upstream koharu-rs/koharu.
+            // admission slot is free, matching upstream koharu-rs/koharu.
             if let Some(&first) = ready
                 .iter()
                 .filter(|candidate| candidate.priority.mode == Mode::Interactive)
                 .min_by_key(|candidate| candidate.priority)
             {
-                let slot = self.in_flight.acquire_interactive();
+                let slot = self.in_flight.acquire_interactive(first.stage);
                 let chosen = self.group_candidates(first, &ready);
                 self.start(chosen, Some(slot));
                 continue;
@@ -1302,7 +1515,7 @@ impl Scheduler {
             let project = self.runs[first.run].project;
             self.admit_seq += 1;
             self.last_admitted.insert(project, self.admit_seq);
-            let slot = self.in_flight.acquire_batch(project);
+            let slot = self.in_flight.acquire_batch(project, first.stage);
             let chosen = self.group_candidates(first, &ready);
             self.start(chosen, Some(slot));
         }
@@ -1330,6 +1543,7 @@ impl Scheduler {
             })
             .collect();
         let first = chosen[0];
+        let translate_limit = self.translate_concurrency(&self.runs[first.run]);
         let run = &self.runs[first.run];
         let inputs = Inputs {
             config: Arc::clone(&run.config),
@@ -1337,8 +1551,8 @@ impl Scheduler {
             region: run.region,
             conversation: (first.stage == Stage::Translate).then(|| {
                 self.conversations
-                    .lock(run.project)
-                    .expect("a translation is ready only while its conversation is free")
+                    .lock_with_limit(run.project, translate_limit)
+                    .expect("a translation is ready only while a conversation slot is free")
             }),
         };
         let running = Running {
@@ -1561,7 +1775,7 @@ mod tests {
         // Hold the project's conversation as if Translate(0) were in flight.
         let _guard = scheduler
             .conversations
-            .lock(project.id())
+            .lock_with_limit(project.id(), 1)
             .expect("conversation free");
         let ready: Vec<(usize, Stage)> = scheduler
             .ready()
@@ -2131,9 +2345,9 @@ mod tests {
 
         // While Project A holds all AHEAD (3) slots, global cap prevents over-admission;
         // the instant one slot frees, Project B (with 0 in-flight) takes it ahead of A.
-        let slot_a1 = scheduler.in_flight.acquire_batch(project_a);
-        let slot_a2 = scheduler.in_flight.acquire_batch(project_a);
-        let slot_a3 = scheduler.in_flight.acquire_batch(project_a);
+        let slot_a1 = scheduler.in_flight.acquire_batch(project_a, Stage::Detect);
+        let slot_a2 = scheduler.in_flight.acquire_batch(project_a, Stage::Detect);
+        let slot_a3 = scheduler.in_flight.acquire_batch(project_a, Stage::Detect);
         let ready = scheduler.ready();
         assert!(scheduler.next_batch_candidate(&ready).is_none());
         drop(slot_a3);
@@ -2155,7 +2369,7 @@ mod tests {
             scheduler.runs[candidate.run].graph[candidate.job].running = true;
             scheduler.admit_seq += 1;
             scheduler.last_admitted.insert(project, scheduler.admit_seq);
-            slots.push(scheduler.in_flight.acquire_batch(project));
+            slots.push(scheduler.in_flight.acquire_batch(project, candidate.stage));
             admitted_projects.push(project);
         }
         assert_eq!(admitted_projects, vec![project_a, project_b, project_a]);
@@ -2191,7 +2405,7 @@ mod tests {
             scheduler.runs[candidate.run].graph[candidate.job].running = true;
             scheduler.admit_seq += 1;
             scheduler.last_admitted.insert(project, scheduler.admit_seq);
-            slots.push(scheduler.in_flight.acquire_batch(project));
+            slots.push(scheduler.in_flight.acquire_batch(project, candidate.stage));
             admitted.push(project);
         }
         // Global cap holds at AHEAD (3), never oversubscribing CPU/RAM across 6 projects.
@@ -2210,7 +2424,7 @@ mod tests {
             scheduler.runs[candidate.run].graph[candidate.job].running = true;
             scheduler.admit_seq += 1;
             scheduler.last_admitted.insert(project, scheduler.admit_seq);
-            slots.push(scheduler.in_flight.acquire_batch(project));
+            slots.push(scheduler.in_flight.acquire_batch(project, candidate.stage));
         }
         drop(slots);
         drop(dirs);
@@ -2234,6 +2448,145 @@ mod tests {
         assert_eq!(grouped.len(), 3);
         assert!(grouped.iter().all(|c| c.priority.run == RunId(0)));
 
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_saves_unfinished_steps_and_retry_resumes_only_remaining_work()
+    -> anyhow::Result<()> {
+        let (_dir, mut run) = make_test_run(
+            RunId(0),
+            3,
+            &[Stage::Detect, Stage::Recognize, Stage::Translate],
+        )?;
+        // Mark page 0's Detect as already finished by removing it from the graph.
+        let p0_detect = run
+            .graph
+            .node_indices()
+            .find(|&n| run.graph[n].index == 0 && run.graph[n].stage == Stage::Detect)
+            .expect("page 0 detect");
+        let p0_id = run.graph[p0_detect].page;
+        run.graph.remove_node(p0_detect);
+
+        let (mut scheduler, gpu, _) = test_scheduler(vec![run]);
+        let stopped_run = scheduler.runs.remove(0);
+        scheduler.stop_and_save_run(stopped_run);
+
+        let record = scheduler
+            .retryable
+            .get(&RunId(0))
+            .expect("stopped run must be saved in retryable");
+        // 3 pages * 3 stages = 9 total minus 1 completed (p0 Detect) = 8 remaining.
+        assert_eq!(record.jobs.len(), 8);
+        assert!(
+            !record
+                .jobs
+                .iter()
+                .any(|j| j.page == p0_id && j.stage == Stage::Detect),
+            "completed step must not be re-queued on resume"
+        );
+
+        let resumed_id = scheduler
+            .retry_run(RunId(0))?
+            .expect("resuming stopped run must spawn a resumed run");
+        assert_ne!(resumed_id, RunId(0));
+        assert_eq!(scheduler.runs.len(), 1);
+        assert_eq!(scheduler.runs[0].id, resumed_id);
+        assert_eq!(scheduler.runs[0].graph.node_count(), 8);
+        assert!(
+            !scheduler.runs[0]
+                .graph
+                .node_weights()
+                .any(|j| j.page == p0_id && j.stage == Stage::Detect)
+        );
+
+        gpu.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_stages_stacks_with_koharu_defaults_and_presets() -> anyhow::Result<()> {
+        let (_dir, mut run) = make_test_run(
+            RunId(0),
+            4,
+            &[
+                Stage::Detect,
+                Stage::Recognize,
+                Stage::Inpaint,
+                Stage::Translate,
+            ],
+        )?;
+        // Complete Detect on pages 0..3 so Recognize and Inpaint are ready alongside page 3's Detect.
+        for i in 0..3 {
+            let idx = run
+                .graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == i && run.graph[n].stage == Stage::Detect)
+                .expect("detect node");
+            run.graph.remove_node(idx);
+        }
+        // Also complete Recognize on pages 0..2 so Translate(0) and Translate(1) are both unlocked
+        // once Translate(0) is running.
+        for i in 0..2 {
+            let idx = run
+                .graph
+                .node_indices()
+                .find(|&n| run.graph[n].index == i && run.graph[n].stage == Stage::Recognize)
+                .expect("recognize node");
+            run.graph.remove_node(idx);
+        }
+        let cfg = Arc::make_mut(&mut run.config);
+        cfg.translator.model = "openai/gpt-5-mini".to_owned();
+        cfg.translator.use_batch_api = false;
+        cfg.translator.batching = Batching::Single;
+
+        let (mut scheduler, gpu, _) = test_scheduler(vec![run]);
+        let project = scheduler.runs[0].project;
+
+        // With parallel_stages = false (upstream Koharu Defaults): global batch cap is AHEAD (3).
+        assert!(!scheduler.parallel_stages());
+        let s1 = scheduler.in_flight.acquire_batch(project, Stage::Detect);
+        let s2 = scheduler.in_flight.acquire_batch(project, Stage::Detect);
+        let s3 = scheduler.in_flight.acquire_batch(project, Stage::Detect);
+        assert!(
+            scheduler.next_batch_candidate(&scheduler.ready()).is_none(),
+            "upstream defaults must cap total in-flight local tasks at AHEAD (3)"
+        );
+
+        // Mark Translate(0) as running: with parallel_stages = false, Translate(1) must wait.
+        let t0 = scheduler.runs[0]
+            .graph
+            .node_indices()
+            .find(|&n| {
+                scheduler.runs[0].graph[n].index == 0
+                    && scheduler.runs[0].graph[n].stage == Stage::Translate
+            })
+            .expect("translate 0");
+        scheduler.runs[0].graph[t0].running = true;
+        assert!(
+            !scheduler
+                .ready()
+                .iter()
+                .any(|c| c.stage == Stage::Translate),
+            "sequential mode must keep Translate(1) waiting while Translate(0) runs"
+        );
+
+        // Turn parallel_stages = true while keeping Koharu Defaults (max_in_flight_pages = None):
+        // Now Recognize/Inpaint have their own lanes AND hosted Translate(1) unlocks!
+        scheduler.hardware.write().parallel_stages = true;
+        assert!(scheduler.parallel_stages());
+        let ready = scheduler.ready();
+        assert!(
+            ready.iter().any(|c| c.stage == Stage::Translate),
+            "parallel mode must unlock next hosted Translate chunk while Translate(0) runs"
+        );
+        let picked = scheduler
+            .next_batch_candidate(&ready)
+            .expect("parallel mode must admit a different stage lane alongside 3 Detect slots");
+        assert_ne!(picked.stage, Stage::Detect);
+
+        drop((s1, s2, s3));
         gpu.shutdown();
         Ok(())
     }

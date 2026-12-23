@@ -177,24 +177,56 @@ impl Conversation {
     }
 }
 
-/// Each open project's conversation, which a translation holds while it
-/// runs, so a project's pages go through it one at a time.
+/// Maximum concurrent hosted real-time translation tasks per project when
+/// `[hardware].parallel_stages` is enabled.
+pub(crate) const MAX_PARALLEL_TRANSLATE: usize = 3;
+
+/// Each open project's translation conversation lane(s). With `limit = 1`
+/// (upstream default), a project's pages go through slot 0 one at a time. When
+/// parallel processing stages are enabled for a hosted real-time translator, up
+/// to `MAX_PARALLEL_TRANSLATE` slots may run concurrently.
 #[derive(Default)]
-pub(crate) struct Conversations(HashMap<ProjectId, Arc<Mutex<Conversation>>>);
+pub(crate) struct Conversations(HashMap<ProjectId, Vec<Arc<Mutex<Conversation>>>>);
 
 impl Conversations {
-    /// Whether a translation holds `project`'s conversation.
-    pub(crate) fn busy(&self, project: ProjectId) -> bool {
-        self.0
-            .get(&project)
-            .is_some_and(|conversation| conversation.try_lock().is_err())
+    /// Whether all `limit` conversation slots for `project` are currently held.
+    pub(crate) fn busy_with_limit(&self, project: ProjectId, limit: usize) -> bool {
+        let limit = limit.max(1);
+        let Some(slots) = self.0.get(&project) else {
+            return false;
+        };
+        let checked = slots.len().min(limit);
+        if checked < limit {
+            return false;
+        }
+        slots[..checked]
+            .iter()
+            .all(|conversation| conversation.try_lock().is_err())
     }
 
-    /// `project`'s conversation for a translation to hold, a new one the
-    /// first time; `None` while another holds it.
-    pub(crate) fn lock(&mut self, project: ProjectId) -> Option<OwnedMutexGuard<Conversation>> {
-        let conversation = self.0.entry(project).or_default();
-        Arc::clone(conversation).try_lock_owned().ok()
+    /// Acquires a free conversation slot for `project` within `limit`,
+    /// creating new slots up to `limit` as needed; `None` while all are held.
+    pub(crate) fn lock_with_limit(
+        &mut self,
+        project: ProjectId,
+        limit: usize,
+    ) -> Option<OwnedMutexGuard<Conversation>> {
+        let limit = limit.max(1);
+        let slots = self.0.entry(project).or_default();
+        for conversation in slots.iter().take(limit) {
+            if let Ok(guard) = Arc::clone(conversation).try_lock_owned() {
+                return Some(guard);
+            }
+        }
+        if slots.len() < limit {
+            let fresh = Arc::new(Mutex::new(Conversation::default()));
+            let guard = Arc::clone(&fresh)
+                .try_lock_owned()
+                .expect("fresh mutex is unlocked");
+            slots.push(fresh);
+            return Some(guard);
+        }
+        None
     }
 
     /// Forgets `project`'s conversation; a translation holding it drops it

@@ -11,6 +11,7 @@
 
 mod compose;
 mod glass;
+mod hdr;
 mod input;
 mod keys;
 mod lockstep;
@@ -62,6 +63,7 @@ use self::{
 };
 pub use self::{
     glass::{GlassAppearance, GlassRegion, GlassStyle, GlassTone, SystemGlass},
+    hdr::DisplayHdrInfo,
     input::Pointer,
     keys::{Place, places},
     shared::sharing,
@@ -549,6 +551,63 @@ impl Screen {
         });
     }
 
+    /// Reads current display HDR / Dolby Vision / EDR capabilities and active state.
+    pub async fn display_hdr(&self) -> DisplayHdrInfo {
+        let Some(handle) = self.handle.get().cloned() else {
+            return hdr::detect(None, true, false);
+        };
+        let label = self.label.clone();
+        let (sender, receiver) = oneshot::channel();
+        if handle
+            .run_on_main_thread(move || {
+                let info = with(&label, |main| {
+                    let info = main.current_display_hdr();
+                    main.last_display_hdr = Some(info);
+                    info
+                })
+                .unwrap_or_else(|| hdr::detect(None, true, false));
+                let _ = sender.send(info);
+            })
+            .is_err()
+        {
+            return hdr::detect(None, true, false);
+        }
+        receiver
+            .await
+            .unwrap_or_else(|_| hdr::detect(None, true, false))
+    }
+
+    /// Enables or disables HDR / Dolby Vision (EDR) compositing live for this window.
+    pub async fn set_hdr_enabled(&self, enabled: bool) -> DisplayHdrInfo {
+        let Some(handle) = self.handle.get().cloned() else {
+            return hdr::detect(None, enabled, false);
+        };
+        let label = self.label.clone();
+        let emit_handle = handle.clone();
+        let emit_label = self.label.clone();
+        let (sender, receiver) = oneshot::channel();
+        if handle
+            .run_on_main_thread(move || {
+                let info = with(&label, |main| {
+                    main.hdr_enabled = enabled;
+                    let info = main.current_display_hdr();
+                    main.last_display_hdr = Some(info);
+                    main.request_redraw();
+                    info
+                })
+                .unwrap_or_else(|| hdr::detect(None, enabled, false));
+                events::DISPLAY_HDR.tell_window(&emit_handle, &emit_label, info);
+                let _ = sender.send(info);
+            })
+            .is_err()
+        {
+            return hdr::detect(None, enabled, false);
+        }
+        receiver
+            .await
+            .unwrap_or_else(|_| hdr::detect(None, enabled, false))
+    }
+
     /// The window as its next composited frame shows it: the canvas and
     /// CEF's paint together.
     pub fn capture(&self) -> oneshot::Receiver<RgbaImage> {
@@ -630,6 +689,10 @@ struct Main {
     glass: NativeGlassHost,
     /// Last reported `SystemGlass` snapshot for this window (to emit live updates on change).
     last_system_glass: Option<SystemGlass>,
+    /// Whether HDR / Dolby Vision (EDR) output is enabled for this window.
+    hdr_enabled: bool,
+    /// Last reported `DisplayHdrInfo` snapshot for this window.
+    last_display_hdr: Option<DisplayHdrInfo>,
     /// Whether native traffic lights should remain visible.
     controls_visible: bool,
 }
@@ -891,6 +954,21 @@ impl Main {
         }
     }
 
+    fn current_display_hdr(&self) -> DisplayHdrInfo {
+        let window = self.window();
+        let supports_surface = self
+            .compositor
+            .as_ref()
+            .map_or(true, Compositor::supports_hdr);
+        let active = self
+            .compositor
+            .as_ref()
+            .map_or(self.hdr_enabled && supports_surface, |c| {
+                c.hdr_active() || (self.hdr_enabled && c.supports_hdr())
+            });
+        hdr::detect(window.as_deref(), self.hdr_enabled, active)
+    }
+
     fn apply_window_controls_visible(&self) {
         #[cfg(target_os = "macos")]
         {
@@ -988,10 +1066,18 @@ impl Main {
             tracing::error!("failed to create the Liquid Glass UI overlay surface: {error:#}");
         }
         let canvas = self.lockstep.picture(self.canvas.as_mut(), viewport);
+        let hdr_info = hdr::detect(
+            Some(window.as_ref()),
+            self.hdr_enabled,
+            compositor.supports_hdr(),
+        );
+        let want_hdr = self.hdr_enabled && hdr_info.hdr_supported;
         if let Err(error) = compositor.present(
             &self.gpu,
+            window.as_ref(),
             (size.width, size.height),
             native_glass,
+            want_hdr,
             self.glass_tone,
             &mut self.painted,
             canvas,
@@ -1001,6 +1087,16 @@ impl Main {
             // The next frame makes the surface again, and draws what
             // `painted` still holds on it, as after a lost GPU.
             self.compositor = None;
+        } else {
+            let live_hdr = hdr::detect(
+                Some(window.as_ref()),
+                self.hdr_enabled,
+                compositor.hdr_active(),
+            );
+            if self.last_display_hdr != Some(live_hdr) {
+                self.last_display_hdr = Some(live_hdr);
+                events::DISPLAY_HDR.tell_window(&self.handle, &self.label, live_hdr);
+            }
         }
     }
 }
@@ -1212,6 +1308,8 @@ pub fn open(
                 glass_regions: Vec::new(),
                 glass: NativeGlassHost::default(),
                 last_system_glass: None,
+                hdr_enabled: true,
+                last_display_hdr: None,
                 controls_visible: true,
             },
         );
@@ -1248,6 +1346,7 @@ pub fn open(
         static ACCESSIBILITY: Once = Once::new();
         ACCESSIBILITY.call_once(|| {
             glass::observe_accessibility(broadcast_system_glass);
+            hdr::observe_display_changes(broadcast_display_hdr);
         });
     }
     window.show()?;
@@ -1413,10 +1512,17 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
         }
         WindowEvent::SurfaceResized(_) => {
             notify_system_glass_if_changed(label, window.as_ref());
+            notify_display_hdr_if_changed(label);
             window.request_redraw();
         }
-        WindowEvent::Moved(_) => follow_monitor(label),
-        WindowEvent::ScaleFactorChanged { .. } => change(label, Main::place),
+        WindowEvent::Moved(_) => {
+            follow_monitor(label);
+            notify_display_hdr_if_changed(label);
+        }
+        WindowEvent::ScaleFactorChanged { .. } => {
+            change(label, Main::place);
+            notify_display_hdr_if_changed(label);
+        }
         WindowEvent::Focused(focused) => {
             if *focused {
                 enable_ime(label, window.as_ref());
@@ -1507,6 +1613,44 @@ fn notify_system_glass_if_changed(label: &str, window: &dyn Window) {
     .flatten();
     if let Some((handle, info)) = update {
         events::SYSTEM_GLASS.tell_window(&handle, label, info);
+    }
+}
+
+/// Emits `events::DISPLAY_HDR` to every open window when macOS screen
+/// parameters (connected display, HDR / EDR headroom, or color profile) change.
+#[cfg(target_os = "macos")]
+fn broadcast_display_hdr() {
+    let updates: Vec<(AppHandle<CefRuntime>, String, DisplayHdrInfo)> =
+        WINDOWS.with_borrow_mut(|windows| {
+            windows
+                .iter_mut()
+                .map(|(label, main)| {
+                    let info = main.current_display_hdr();
+                    main.last_display_hdr = Some(info);
+                    main.request_redraw();
+                    (main.handle.clone(), label.clone(), info)
+                })
+                .collect()
+        });
+    for (handle, label, info) in updates {
+        events::DISPLAY_HDR.tell_window(&handle, &label, info);
+    }
+}
+
+/// Emits `events::DISPLAY_HDR` for `label` when moving between monitors or
+/// changing scale/surface alters HDR/EDR capability.
+fn notify_display_hdr_if_changed(label: &str) {
+    let update = with(label, |main| {
+        let info = main.current_display_hdr();
+        (main.last_display_hdr != Some(info)).then(|| {
+            main.last_display_hdr = Some(info);
+            main.request_redraw();
+            (main.handle.clone(), info)
+        })
+    })
+    .flatten();
+    if let Some((handle, info)) = update {
+        events::DISPLAY_HDR.tell_window(&handle, label, info);
     }
 }
 

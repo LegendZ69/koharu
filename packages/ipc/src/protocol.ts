@@ -105,13 +105,16 @@ export type Balloon = {
   outline: Path
 }
 
-/**  How pages are grouped into LLM translation requests. */
+/**
+ *  How pages are grouped into real-time LLM translation requests when an
+ *  official asynchronous Batch API is not active.
+ */
 export type Batching =
   /**  One page per request (default). */
   | { mode: 'single' }
   /**
-   *  Sized from each provider's official limits and live token-counting API,
-   *  halving on overflow or cut-off.
+   *  Dynamically detects the active provider and sizes batches strictly
+   *  from its official limits and live token-counting API, halving on overflow.
    */
   | { mode: 'auto' }
   /**  All ready pages together, halving on overflow or cut-off down to one page. */
@@ -120,11 +123,6 @@ export type Batching =
   | { mode: 'all' }
   /**  Fixed number of pages per request. */
   | { mode: 'custom'; pages: number }
-  /**
-   *  Asynchronous Google Cloud Vertex AI Batch Inference job over Cloud Storage
-   *  (50% token discount, up to 200,000 requests / 1 GB JSONL per job).
-   */
-  | { mode: 'vertex_batch' }
 
 export type Blend =
   | 'normal'
@@ -549,6 +547,24 @@ export type DiffFile = {
 
 export type Direction = 'horizontal' | 'vertical'
 
+/**  Live display HDR / Dolby Vision / EDR capability and window output state. */
+export type DisplayHdrInfo = {
+  /**  Whether the active display supports HDR / Extended Dynamic Range (EDR). */
+  hdr_supported: boolean
+  /**  Whether the active display & OS pipeline support Dolby Vision / BT.2100 HDR. */
+  dolby_vision_supported: boolean
+  /**  Whether the display supports wide color gamut (Display P3 / Rec. 2020). */
+  wide_gamut_supported: boolean
+  /**  Current dynamic EDR headroom multiplier (`1.0` for SDR, `> 1.0` for HDR/EDR). */
+  current_edr_headroom: number
+  /**  Maximum potential EDR headroom multiplier reported by display hardware. */
+  max_potential_edr_headroom: number
+  /**  Whether the user enabled HDR / Dolby Vision output. */
+  enabled: boolean
+  /**  Whether the window surface is actively presenting in 16-bit HDR/EDR mode. */
+  active: boolean
+}
+
 /**
  *  One change to the project, committed as one undo step, from whoever made
  *  it: the editor, the pipeline, or an agent.
@@ -928,6 +944,14 @@ export type HardwareConfig = {
    */
   flush_gpu_cache_after_stage?: boolean
   /**
+   *  Enable parallel multi-stage & multi-process pipeline execution stacked on
+   *  top of the active preset or Koharu defaults (applied live).
+   *  `false` (upstream default) keeps exact upstream single-pool admission and
+   *  sequential translation; `true` runs distinct stages and hosted translation
+   *  batches concurrently while preserving all preset hardware parameters.
+   */
+  parallel_stages?: boolean
+  /**
    *  Override libtorch's cuDNN / MIOpen switch (`None` = upstream default: on,
    *  except off for ROCm on Windows).
    */
@@ -1276,6 +1300,10 @@ export type Model = {
    *  the provider does not expose adjustable safety thresholds).
    */
   safety_filters: string[]
+  /**  Official asynchronous Batch API support for this model/provider. */
+  batch_api: ModelBatchApi
+  /**  Dynamically detected provider policy used by `Batching::Auto`. */
+  auto_batch: ModelAutoBatchPolicy
   /**  Where this model's metadata came from: `"live"`, `"catalog"`, or `"local"`. */
   metadata_source: string
   /**  Catalog model kind (e.g. `"translation"`), if specified. */
@@ -1286,6 +1314,49 @@ export type Model = {
   input_price: number | null
   /**  Output price in USD per million tokens, if known. */
   output_price: number | null
+}
+
+/**  Dynamically detected provider policy summary used by `Batching::Auto`. */
+export type ModelAutoBatchPolicy = {
+  /**
+   *  Detected effective provider/wire (e.g. `"Google Vertex AI (Gemini)"`,
+   *  `"OpenRouter (Anthropic)"`, `"Anthropic Messages API"`).
+   */
+  provider_label: string
+  /**  Whether a free server-side token-counting API is used. */
+  remote_token_count: boolean
+  /**  Whether input, thinking, and output share one unified context window. */
+  unified_context: boolean
+  /**  Maximum images per request when vision is supported. */
+  max_images: number | null
+  /**  Maximum text blocks packed per request. */
+  max_texts: number
+  /**  Safe max uncompressed JSON request payload size in MB. */
+  max_request_mb: number | null
+}
+
+/**  Official asynchronous Batch API support metadata for a model/provider. */
+export type ModelBatchApi = {
+  /**
+   *  Whether this model/provider + active credential supports an official
+   *  asynchronous Batch API.
+   */
+  supported: boolean
+  /**
+   *  Official Batch API display name (e.g. `"Vertex AI Batch Prediction"`,
+   *  `"Anthropic Message Batches API"`, `"OpenAI Batch API"`).
+   */
+  api_name: string | null
+  /**  Official pricing discount note (e.g. `"50% off"`). */
+  discount: string | null
+  /**  Whether a Cloud Storage `gs://` bucket must be configured (Vertex AI). */
+  requires_gcs_bucket: boolean
+  /**  Maximum requests per batch job when bounded by official docs. */
+  max_requests: number | null
+  /**  Maximum input payload size in MB when bounded by official docs. */
+  max_input_mb: number | null
+  /**  Human-readable reason when `supported` is `false`. */
+  unavailable_reason: string | null
 }
 
 /**  Sampling parameter availability, bounds, and defaults for a model. */
@@ -2296,7 +2367,17 @@ export type TranslatorConfig = {
   generation?: GenerationSettings
   /**  Adjustable provider safety filter level (for Gemini and Vertex AI). */
   safety_filter?: SafetyFilter
-  /**  How ready pages are grouped into translation requests. */
+  /**
+   *  Use the selected model/provider's official asynchronous Batch API when
+   *  supported (Vertex AI Batch Prediction, Gemini Batch API, Anthropic
+   *  Message Batches, OpenAI Batch API, OpenRouter Batch API, Groq/Mistral/xAI).
+   *  When unsupported, automatically falls back to `batching`.
+   */
+  use_batch_api?: boolean
+  /**
+   *  How ready pages are grouped into real-time translation requests when an
+   *  official asynchronous Batch API is not active.
+   */
   batching?: Batching
 }
 
@@ -2666,6 +2747,14 @@ export const commands = {
     runner('set_glass_regions', (options) =>
       invoke<null>('set_glass_regions', { regions }, options),
     ),
+  /** Detects HDR, Dolby Vision, wide color gamut, and EDR headroom for the calling window's active display. */
+  getDisplayHdr: () =>
+    runner('get_display_hdr', (options) => invoke<DisplayHdrInfo>('get_display_hdr', {}, options)),
+  /** Enables or disables HDR / Dolby Vision (EDR) compositing live on the calling window. */
+  setHdrEnabled: (enabled: boolean) =>
+    runner('set_hdr_enabled', (options) =>
+      invoke<DisplayHdrInfo>('set_hdr_enabled', { enabled }, options),
+    ),
   /** Returns compile-time version, git commit, branch, and bundle capabilities. */
   getBuildInfo: () =>
     runner('get_build_info', (options) => invoke<BuildInfo>('get_build_info', {}, options)),
@@ -2794,4 +2883,6 @@ export const events = {
     getCurrentWindow().listen<SystemResources>('resources', (event) => handler(event.payload)),
   systemGlass: (handler: (payload: SystemGlass) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<SystemGlass>('system_glass', (event) => handler(event.payload)),
+  displayHdr: (handler: (payload: DisplayHdrInfo) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().listen<DisplayHdrInfo>('display_hdr', (event) => handler(event.payload)),
 }

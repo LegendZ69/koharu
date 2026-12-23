@@ -145,6 +145,11 @@ export function TranslationPreferences({
   const safety: SafetyFilter = value.safety_filter ?? 'default'
   const reasoning = value.reasoning ?? 'default'
   const batching: Batching = value.batching ?? { mode: 'single' }
+  const useBatchApi = value.use_batch_api ?? true
+  const batchApiMeta = selectedModel?.batch_api
+  const batchApiSupported = Boolean(batchApiMeta?.supported)
+  const effectiveBatchApi = batchApiSupported && useBatchApi
+  const autoBatchMeta = selectedModel?.auto_batch
   const customPages = batching.mode === 'custom' ? batching.pages : 4
   const languageChoices = useMemo(() => languageNames(i18n.language), [i18n.language])
   const numberFormatter = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language])
@@ -193,7 +198,6 @@ export function TranslationPreferences({
     halving: t('settings.pipeline.translator.batchModes.halving'),
     all: t('settings.pipeline.translator.batchModes.all'),
     custom: t('settings.pipeline.translator.batchModes.custom'),
-    vertex_batch: t('settings.pipeline.translator.batchModes.vertex_batch'),
   } as const
 
   const supportedSafetyFilters = useMemo(() => {
@@ -283,6 +287,7 @@ export function TranslationPreferences({
   const defaultReasoning = defaultTranslator?.reasoning || null
   const defaultSafety: SafetyFilter = defaultTranslator?.safety_filter ?? 'default'
   const defaultVision = defaultTranslator?.vision ?? false
+  const defaultUseBatchApi = defaultTranslator?.use_batch_api ?? true
   const defaultBatching: Batching = defaultTranslator?.batching ?? { mode: 'single' }
   const defaultTarget = defaultTranslator?.target ?? 'en'
 
@@ -296,6 +301,7 @@ export function TranslationPreferences({
     (generation.repeat_penalty ?? null) !== (defaultGen.repeat_penalty ?? null) ||
     (generation.frequency_penalty ?? null) !== (defaultGen.frequency_penalty ?? null) ||
     (generation.presence_penalty ?? null) !== (defaultGen.presence_penalty ?? null)
+  const batchApiModified = useBatchApi !== defaultUseBatchApi
   const batchingModified =
     batching.mode !== defaultBatching.mode ||
     (batching.mode === 'custom' &&
@@ -308,6 +314,7 @@ export function TranslationPreferences({
     currentReasoning !== defaultReasoning ||
     safety !== defaultSafety ||
     (value.vision ?? false) !== defaultVision ||
+    batchApiModified ||
     batchingModified ||
     (value.target ?? 'en') !== defaultTarget
 
@@ -663,46 +670,69 @@ export function TranslationPreferences({
         title={t('settings.translation.batching')}
         description={t('settings.translation.batchingDescription')}
       >
-        <PreferenceRow
-          title={t('settings.translation.batchingMode')}
-          description={t(`settings.translation.batchingModeDescriptions.${batching.mode}`)}
-          onReset={
-            batchingModified ? () => onChange({ ...value, batching: defaultBatching }) : undefined
-          }
+        <div
+          className={!batchApiSupported ? 'opacity-50' : undefined}
+          aria-disabled={!batchApiSupported || undefined}
         >
-          <Choice
-            value={batching.mode}
-            choices={batchChoices}
-            label={t('settings.translation.batchingMode')}
-            onChange={setBatchMode}
-          />
-        </PreferenceRow>
-        {batching.mode === 'custom' && (
-          <PreferenceRow title={t('settings.pipeline.translator.batchPages')}>
-            <NumberField
-              label={t('settings.pipeline.translator.batchPages')}
-              value={batching.pages}
-              min={1}
-              max={100}
-              step={1}
-              integer
-              onChange={(pages) =>
-                onChange({
-                  ...value,
-                  batching: { mode: 'custom', pages: Math.max(1, pages ?? 1) },
-                })
-              }
+          <PreferenceRow
+            title={
+              <span className='inline-flex flex-wrap items-center gap-1.5'>
+                <span>{t('settings.translation.officialBatchApi')}</span>
+                {batchApiSupported && batchApiMeta?.api_name && (
+                  <Badge variant='secondary' className='h-4 px-1.5 text-[9px] font-medium'>
+                    {batchApiMeta.api_name}
+                  </Badge>
+                )}
+                {batchApiSupported && batchApiMeta?.discount && (
+                  <Badge variant='outline' className='h-4 px-1.5 text-[9px] font-medium'>
+                    {batchApiMeta.discount}
+                  </Badge>
+                )}
+              </span>
+            }
+            description={
+              batchApiSupported
+                ? [
+                    t('settings.translation.officialBatchApiActiveDescription', {
+                      api: batchApiMeta?.api_name ?? t('settings.translation.officialBatchApi'),
+                    }),
+                    batchApiMeta?.max_requests
+                      ? t('settings.translation.batchApiMaxRequests', {
+                          count: numberFormatter.format(batchApiMeta.max_requests),
+                        })
+                      : null,
+                    batchApiMeta?.max_input_mb
+                      ? t('settings.translation.batchApiMaxInputMb', {
+                          mb: numberFormatter.format(batchApiMeta.max_input_mb),
+                        })
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : (batchApiMeta?.unavailable_reason ??
+                  t('settings.translation.officialBatchApiUnsupported', {
+                    provider: providerLabel,
+                  }))
+            }
+            onReset={
+              batchApiSupported && batchApiModified
+                ? () => onChange({ ...value, use_batch_api: defaultUseBatchApi })
+                : undefined
+            }
+          >
+            <Switch
+              aria-label={t('settings.translation.officialBatchApi')}
+              checked={effectiveBatchApi}
+              disabled={!batchApiSupported}
+              onCheckedChange={(next) => onChange({ ...value, use_batch_api: next })}
             />
           </PreferenceRow>
-        )}
-        {batching.mode === 'vertex_batch' && (
+        </div>
+
+        {effectiveBatchApi && batchApiMeta?.requires_gcs_bucket && (
           <PreferenceRow
             title={t('settings.translation.vertexBatchBucket')}
-            description={
-              vendorOf(modelRef) === 'vertexai'
-                ? t('settings.translation.vertexBatchBucketDescription')
-                : t('settings.translation.vertexBatchNeedsVertexModel')
-            }
+            description={t('settings.translation.vertexBatchBucketDescription')}
             align='start'
             onReset={
               vertexBatchBucket.trim()
@@ -734,6 +764,78 @@ export function TranslationPreferences({
             />
           </PreferenceRow>
         )}
+
+        <div
+          className={effectiveBatchApi ? 'pointer-events-none opacity-50 select-none' : undefined}
+          aria-disabled={effectiveBatchApi || undefined}
+        >
+          <PreferenceRow
+            title={t('settings.translation.batchingMode')}
+            description={
+              effectiveBatchApi
+                ? t('settings.translation.batchingModeDisabledByBatchApi', {
+                    api: batchApiMeta?.api_name ?? t('settings.translation.officialBatchApi'),
+                  })
+                : batching.mode === 'auto' && autoBatchMeta?.provider_label
+                  ? [
+                      t('settings.translation.autoBatchDetected', {
+                        provider: autoBatchMeta.provider_label,
+                      }),
+                      autoBatchMeta.remote_token_count
+                        ? t('settings.translation.autoBatchLiveTokenCount')
+                        : null,
+                      autoBatchMeta.max_images != null
+                        ? t('settings.translation.autoBatchMaxImages', {
+                            count: numberFormatter.format(autoBatchMeta.max_images),
+                          })
+                        : null,
+                      t('settings.translation.autoBatchMaxTexts', {
+                        count: numberFormatter.format(autoBatchMeta.max_texts),
+                      }),
+                      autoBatchMeta.max_request_mb != null
+                        ? t('settings.translation.autoBatchMaxPayloadMb', {
+                            mb: numberFormatter.format(autoBatchMeta.max_request_mb),
+                          })
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : t(`settings.translation.batchingModeDescriptions.${batching.mode}`)
+            }
+            onReset={
+              !effectiveBatchApi && batchingModified
+                ? () => onChange({ ...value, batching: defaultBatching })
+                : undefined
+            }
+          >
+            <Choice
+              value={batching.mode}
+              choices={batchChoices}
+              disabled={effectiveBatchApi}
+              label={t('settings.translation.batchingMode')}
+              onChange={setBatchMode}
+            />
+          </PreferenceRow>
+          {batching.mode === 'custom' && (
+            <PreferenceRow title={t('settings.pipeline.translator.batchPages')}>
+              <NumberField
+                label={t('settings.pipeline.translator.batchPages')}
+                value={batching.pages}
+                min={1}
+                max={100}
+                step={1}
+                integer
+                disabled={effectiveBatchApi}
+                onChange={(pages) =>
+                  onChange({
+                    ...value,
+                    batching: { mode: 'custom', pages: Math.max(1, pages ?? 1) },
+                  })
+                }
+              />
+            </PreferenceRow>
+          )}
+        </div>
       </PreferenceSection>
 
       <PreferenceSection

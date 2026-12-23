@@ -19,13 +19,20 @@ import { OutputPicker } from '@/components/controls/OutputPicker'
 import { NumberField } from '@/components/preferences/PreferenceFields'
 import { modelName, vendorOf } from '@/lib/models'
 import {
+  resumePipelineRun,
   retryPipelineRun,
   useModels,
   usePreferences,
   useProject,
   useSavePreferences,
 } from '@/lib/queries'
-import { pipelineStages, retryPlanForJobs, useKoharuStore, type PipelineScope } from '@/lib/store'
+import {
+  pipelineStages,
+  resumePlanForJobs,
+  retryPlanForJobs,
+  useKoharuStore,
+  type PipelineScope,
+} from '@/lib/store'
 import { languageName } from '@/lib/translation'
 import type { Batching, Model, Preferences, Stage, TranslatorConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -35,14 +42,7 @@ import { cn } from '@koharu/ui/lib/utils'
 
 type SelectorView = 'root' | 'model' | 'scope' | 'stages' | 'output' | 'batching'
 
-const batchModes: readonly Batching['mode'][] = [
-  'auto',
-  'single',
-  'halving',
-  'all',
-  'custom',
-  'vertex_batch',
-]
+const batchModes: readonly Batching['mode'][] = ['auto', 'single', 'halving', 'all', 'custom']
 
 export function InferenceControl({
   onRun,
@@ -73,9 +73,24 @@ export function InferenceControl({
     return retryPlanForJobs(Object.values(jobs), pageIds)
   }, [jobs, project?.pages])
 
+  const resumePlan = useMemo(() => {
+    const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+    return resumePlanForJobs(Object.values(jobs), pageIds)
+  }, [jobs, project?.pages])
+
   const retryFailed = () => {
     if (retryPlan.runIds.length === 0) return
     for (const id of retryPlan.runIds) retryPipelineRun(id)
+  }
+
+  const resumeStopped = () => {
+    if (resumePlan.runIds.length === 0) return
+    const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+    for (const id of resumePlan.runIds) {
+      const job = jobs[String(id)]
+      const plan = job ? resumePlanForJobs([job], pageIds) : resumePlan
+      resumePipelineRun(id, { pages: plan.pages, stages: plan.stages })
+    }
   }
 
   return (
@@ -101,6 +116,30 @@ export function InferenceControl({
         <Play className='size-3' />
         <span>{t('inference.run')}</span>
       </Button>
+
+      {resumePlan.runIds.length > 0 && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                className='h-7 gap-1 rounded-lg px-2 text-[11px]'
+                disabled={disabled}
+                aria-label={t('inference.resumeStopped', { count: resumePlan.pages.length })}
+                onClick={resumeStopped}
+              />
+            }
+          >
+            <Play className='size-3 fill-current' />
+            <span>{t('activity.resume')}</span>
+          </TooltipTrigger>
+          <TooltipContent side='bottom'>
+            {t('inference.resumeStopped', { count: resumePlan.pages.length })}
+          </TooltipContent>
+        </Tooltip>
+      )}
 
       {retryPlan.runIds.length > 0 && (
         <Tooltip>
@@ -158,13 +197,18 @@ function RuntimeSelector({
   const translator = preferences?.pipeline.translator ?? null
   const model = translator?.model || null
   const choices = availableModels(model, models.data ?? [])
+  const selectedModelInfo = choices.find((m) => m.reference === model) ?? null
   const modelLabel = model ? modelName(choices, model) : t('inference.noModel')
   const target = translator?.target
   const outputLabel = target ? languageName(target, i18n.language) : t('inference.notSet')
   const batching: Batching = translator?.batching ?? { mode: 'single' }
+  const useBatchApi = translator?.use_batch_api ?? true
+  const batchApiSupported = Boolean(selectedModelInfo?.batch_api?.supported)
+  const effectiveBatchApi = batchApiSupported && useBatchApi
   const customPages = batching.mode === 'custom' ? batching.pages : 4
-  const batchingLabel =
-    batching.mode === 'custom'
+  const batchingLabel = effectiveBatchApi
+    ? (selectedModelInfo?.batch_api?.api_name ?? t('settings.translation.officialBatchApi'))
+    : batching.mode === 'custom'
       ? t('inference.batchingCustomShort', { count: batching.pages })
       : t(`settings.pipeline.translator.batchModes.${batching.mode}`)
 
@@ -202,8 +246,13 @@ function RuntimeSelector({
     saveOutput.mutate(withTranslator(preferences, { target: next }))
   }
 
+  const toggleBatchApi = () => {
+    if (!preferences || saveBatching.isPending || !batchApiSupported) return
+    saveBatching.mutate(withTranslator(preferences, { use_batch_api: !effectiveBatchApi }))
+  }
+
   const chooseBatching = (mode: Batching['mode']) => {
-    if (!preferences || saveBatching.isPending) return
+    if (!preferences || saveBatching.isPending || effectiveBatchApi) return
     const next: Batching =
       mode === 'custom' ? { mode: 'custom', pages: Math.max(1, customPages) } : { mode }
     saveBatching.mutate(withTranslator(preferences, { batching: next }))
@@ -373,18 +422,48 @@ function RuntimeSelector({
         {view === 'batching' && (
           <MenuPanel title={t('inference.batching')} onBack={() => setView('root')}>
             <div className='grid min-w-0 gap-0.5'>
+              <SelectorOption
+                value='batch_api'
+                label={
+                  selectedModelInfo?.batch_api?.api_name ??
+                  t('settings.translation.officialBatchApi')
+                }
+                detail={
+                  batchApiSupported
+                    ? [
+                        selectedModelInfo?.batch_api?.discount,
+                        t('settings.translation.officialBatchApiShort'),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : (selectedModelInfo?.batch_api?.unavailable_reason ??
+                      t('settings.translation.officialBatchApiUnsupported', {
+                        provider: modelLabel,
+                      }))
+                }
+                selected={effectiveBatchApi}
+                disabled={!preferences || saveBatching.isPending || !batchApiSupported}
+                onSelect={() => toggleBatchApi()}
+              />
+              <div className='my-1 border-t border-border/70' />
               {batchModes.map((mode) => (
                 <SelectorOption
                   key={mode}
                   value={mode}
                   label={t(`settings.pipeline.translator.batchModes.${mode}`)}
-                  detail={t(`settings.translation.batchingModeDescriptions.${mode}`)}
-                  selected={batching.mode === mode}
-                  disabled={!preferences || saveBatching.isPending}
+                  detail={
+                    mode === 'auto' && selectedModelInfo?.auto_batch?.provider_label
+                      ? t('settings.translation.autoBatchDetected', {
+                          provider: selectedModelInfo.auto_batch.provider_label,
+                        })
+                      : t(`settings.translation.batchingModeDescriptions.${mode}`)
+                  }
+                  selected={!effectiveBatchApi && batching.mode === mode}
+                  disabled={!preferences || saveBatching.isPending || effectiveBatchApi}
                   onSelect={chooseBatching}
                 />
               ))}
-              {batching.mode === 'custom' && (
+              {!effectiveBatchApi && batching.mode === 'custom' && (
                 <div className='mt-1 border-t border-border/60 px-2 pt-2 pb-1'>
                   <NumberField
                     label={t('settings.pipeline.translator.batchPages')}
@@ -500,6 +579,23 @@ function availableModels(selected: string | null, models: Model[]): Model[] {
       local: vendor === 'koharu' || vendor === 'ollama' || vendor === 'lmstudio',
       input_price: null,
       output_price: null,
+      batch_api: {
+        supported: false,
+        api_name: null,
+        discount: null,
+        requires_gcs_bucket: false,
+        max_requests: null,
+        max_input_mb: null,
+        unavailable_reason: null,
+      },
+      auto_batch: {
+        provider_label: vendor,
+        remote_token_count: false,
+        unified_context: true,
+        max_images: null,
+        max_texts: 120,
+        max_request_mb: null,
+      },
     },
     ...models,
   ]

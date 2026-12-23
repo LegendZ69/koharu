@@ -45,6 +45,12 @@ pub struct HardwareConfig {
     /// Flush libtorch's GPU caching allocator after each stage call (applied live).
     /// `false` (upstream default) flushes only on load, unload, run rest, and shutdown.
     pub flush_gpu_cache_after_stage: bool,
+    /// Enable parallel multi-stage & multi-process pipeline execution stacked on
+    /// top of the active preset or Koharu defaults (applied live).
+    /// `false` (upstream default) keeps exact upstream single-pool admission and
+    /// sequential translation; `true` runs distinct stages and hosted translation
+    /// batches concurrently while preserving all preset hardware parameters.
+    pub parallel_stages: bool,
     /// Override libtorch's cuDNN / MIOpen switch (`None` = upstream default: on,
     /// except off for ROCm on Windows).
     pub cudnn_enabled: Option<bool>,
@@ -203,6 +209,7 @@ mod tests {
         assert_eq!(cfg.max_in_flight_pages, None);
         assert_eq!(cfg.model_keep_alive_secs, None);
         assert!(!cfg.flush_gpu_cache_after_stage);
+        assert!(!cfg.parallel_stages);
         assert_eq!(cfg.cudnn_enabled, None);
         assert!(!cfg.cudnn_benchmark);
         assert_eq!(cfg.resolved_max_in_flight_pages(), 3);
@@ -222,6 +229,7 @@ mod tests {
             max_in_flight_pages: Some(99),
             model_keep_alive_secs: Some(99999),
             flush_gpu_cache_after_stage: true,
+            parallel_stages: true,
             cudnn_enabled: Some(false),
             cudnn_benchmark: true,
         };

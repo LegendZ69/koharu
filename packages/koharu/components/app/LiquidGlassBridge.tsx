@@ -3,7 +3,14 @@
 import { useTheme } from 'next-themes'
 import { useEffect, useLayoutEffect, useRef } from 'react'
 
-import { DEFAULT_SYSTEM_GLASS, refresh, systemGlassKey, useSystemGlass } from '@/lib/queries'
+import {
+  DEFAULT_SYSTEM_GLASS,
+  displayHdrKey,
+  queryClient,
+  refresh,
+  systemGlassKey,
+  useSystemGlass,
+} from '@/lib/queries'
 import { DEFAULT_LIQUID_GLASS, useKoharuStore } from '@/lib/store'
 import {
   commands,
@@ -295,6 +302,14 @@ export function LiquidGlassBridge() {
       window.removeEventListener('scroll', schedule, true)
     }
   }, [nativeGlassActive])
+
+  const hdrEnabled = useKoharuStore((state) => state.hdrEnabled)
+  useEffect(() => {
+    void commands
+      .setHdrEnabled(hdrEnabled)
+      .then((info) => queryClient.setQueryData(displayHdrKey, info))
+      .catch(() => undefined)
+  }, [hdrEnabled])
 
   return null
 }
