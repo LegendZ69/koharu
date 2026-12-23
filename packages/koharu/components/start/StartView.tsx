@@ -23,6 +23,7 @@ import {
   Plus,
   Settings,
   Trash2,
+  Undo2,
 } from 'lucide-react'
 import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -32,10 +33,22 @@ import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ListSearch } from '@/components/controls/PickerSearch'
 import { ExtensionChecker } from '@/components/start/ExtensionChecker'
 import { Gallery } from '@/components/start/Gallery'
-import { pageKey, projectKey, projectsKey, refresh, send, useProjects } from '@/lib/queries'
+import {
+  deleteProjectWithUndo,
+  pageKey,
+  projectKey,
+  projectsKey,
+  refresh,
+  send,
+  undoDeleteProject,
+  useDeletedProjects,
+  useProjects,
+} from '@/lib/queries'
+import { useShortcut } from '@/lib/shortcuts'
 import { useKoharuStore } from '@/lib/store'
 import {
   commands,
+  type DeletedProject,
   type MangayomiAction,
   type ProjectSummary,
   type StartImportSource,
@@ -78,6 +91,7 @@ type ProjectFilter =
 type ProjectSort = 'recent' | 'name-asc' | 'name-desc' | 'pages-desc' | 'progress-desc'
 
 const emptyProjects: ProjectSummary[] = []
+const emptyDeletedProjects: DeletedProject[] = []
 
 function projectStatus(project: ProjectSummary): ProjectStatus {
   if (
@@ -135,10 +149,12 @@ export function StartView() {
   const galleryOpen = useKoharuStore((state) => state.galleryOpen)
   const setGalleryOpen = useKoharuStore((state) => state.setGalleryOpen)
   const setReading = useKoharuStore((state) => state.setReading)
-  const forgetProjectReadingMode = useKoharuStore((state) => state.forgetProjectReadingMode)
   const renameProjectReadingMode = useKoharuStore((state) => state.renameProjectReadingMode)
   const list = useProjects()
   const projects = list.data ?? emptyProjects
+  const deletedList = useDeletedProjects()
+  const deletedProjects = deletedList.data ?? emptyDeletedProjects
+  const latestDeleted = deletedProjects[0] ?? null
   const [query, setQuery] = useState('')
   const [extensionsOpen, setExtensionsOpen] = useState(false)
   const [statusFilter, setStatusFilter] = useState<ProjectFilter>('all')
@@ -229,11 +245,10 @@ export function StartView() {
     onSuccess: () => refresh(projectsKey),
   })
   const deletion = useMutation({
-    mutationFn: (projectName: string) => commands.deleteProject(projectName),
-    onSuccess: (_, projectName) => {
-      forgetProjectReadingMode(projectName)
-      return refresh(projectsKey)
-    },
+    mutationFn: (projectName: string) => deleteProjectWithUndo(projectName),
+  })
+  const undoingDelete = useMutation({
+    mutationFn: (id: string | null) => undoDeleteProject(id),
   })
   const renaming = useMutation({
     mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
@@ -284,9 +299,31 @@ export function StartView() {
     opening.isPending ||
     openingInNewWindow.isPending ||
     deletion.isPending ||
+    undoingDelete.isPending ||
     renaming.isPending ||
     duplicating.isPending ||
     dropping.isPending
+
+  useShortcut(
+    'undo',
+    () => {
+      undoingDelete.mutate(null)
+    },
+    {
+      enabled:
+        !galleryOpen &&
+        !extensionsOpen &&
+        projectToRename === null &&
+        !busy &&
+        latestDeleted !== null,
+      preventDefault: true,
+      enableOnFormTags: ['menuitem'],
+      ignoreEventWhen: ({ target }) =>
+        target instanceof Element &&
+        (target.closest('[role="menu"]') !== null ||
+          target.getAttribute('aria-expanded') === 'true'),
+    },
+  )
 
   const createProject = (event: FormEvent) => {
     event.preventDefault()
@@ -477,6 +514,36 @@ export function StartView() {
                     {hasFilters ? `${matches.length} / ${projects.length}` : projects.length}
                   </span>
                   <div className='ml-auto flex items-center gap-1'>
+                    {latestDeleted && (
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='xs'
+                              className='h-7 shrink-0 gap-1.5 px-2 text-[10px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
+                              aria-label={t('start.undoDeleteLabel', {
+                                name: latestDeleted.name,
+                              })}
+                              disabled={busy}
+                              onClick={() => !busy && undoingDelete.mutate(null)}
+                            />
+                          }
+                        >
+                          <Undo2 className='size-3.5' />
+                          <span>{t('start.undoDelete')}</span>
+                          {deletedProjects.length > 1 && (
+                            <span className='rounded-full bg-muted px-1.5 py-0.5 text-[9px] tabular-nums'>
+                              {deletedProjects.length}
+                            </span>
+                          )}
+                        </TooltipTrigger>
+                        <TooltipContent side='bottom'>
+                          {t('start.undoDeleteTooltip', { name: latestDeleted.name })}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
                     <Tooltip>
                       <TooltipTrigger
                         render={

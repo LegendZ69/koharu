@@ -16,6 +16,7 @@ import { useDebouncedCallback } from 'use-debounce'
 
 import {
   commands,
+  type DeletedProject,
   type FontFamily,
   type History,
   type LayerId,
@@ -24,6 +25,7 @@ import {
   type PageSummary,
   type Preferences,
   type ProjectAnswer,
+  type RestoredProject,
   type RunId,
 } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
@@ -40,6 +42,7 @@ export const thumbnailKey = ['thumbnail'] as const
 /** Each page's reader image for continuous scroll, by id, revision, original, and width bucket. */
 export const readerImageKey = ['reader-image'] as const
 export const projectsKey = ['projects'] as const
+export const deletedProjectsKey = ['deleted-projects'] as const
 export const fontsKey = ['fonts'] as const
 export const preferencesKey = ['preferences'] as const
 export const defaultPreferencesKey = ['default-preferences'] as const
@@ -314,6 +317,108 @@ export function useProjects() {
     queryFn: () => commands.listProjects(),
     refetchOnMount: 'always',
   })
+}
+
+const deleteToasts = new Map<string, string>()
+const deletedReadingModes = new Map<string, boolean>()
+const restoringDeleteIds = new Set<string>()
+
+function dismissDeleteToast(id: string): void {
+  const toastId = deleteToasts.get(id)
+  if (toastId) {
+    deleteToasts.delete(id)
+    toast.close(toastId)
+  }
+}
+
+function syncDeleteToasts(remaining: readonly DeletedProject[]): void {
+  const live = new Set(remaining.map((item) => item.id))
+  for (const [id, toastId] of deleteToasts) {
+    if (!live.has(id)) {
+      deleteToasts.delete(id)
+      deletedReadingModes.delete(id)
+      toast.close(toastId)
+    }
+  }
+}
+
+/** Projects deleted during this session that can still be restored, newest first. */
+export function useDeletedProjects(enabled = true) {
+  return useQuery({
+    queryKey: deletedProjectsKey,
+    queryFn: async () => {
+      const items = await commands.listDeletedProjects()
+      syncDeleteToasts(items)
+      return items
+    },
+    refetchOnMount: 'always',
+    enabled,
+  })
+}
+
+/** Moves a managed project into session trash and shows an actionable Undo toast. */
+export async function deleteProjectWithUndo(projectName: string): Promise<DeletedProject> {
+  const store = useKoharuStore.getState()
+  const savedReadingMode =
+    projectName in store.projectReadingModes ? store.projectReadingModes[projectName] : undefined
+  const deleted = await commands.deleteProject(projectName)
+  if (savedReadingMode !== undefined) {
+    deletedReadingModes.set(deleted.id, savedReadingMode)
+  }
+  store.forgetProjectReadingMode(projectName)
+  await refresh(projectsKey, deletedProjectsKey)
+  const toastId = toast.add({
+    type: 'info',
+    title: i18n.t('start.deletedToastTitle'),
+    description: deleted.name,
+    timeout: 10_000,
+    actionProps: {
+      children: i18n.t('menu.undo'),
+      onClick: () => {
+        send(undoDeleteProject, deleted.id)
+      },
+    },
+    onClose: () => {
+      deleteToasts.delete(deleted.id)
+    },
+  })
+  deleteToasts.set(deleted.id, toastId)
+  return deleted
+}
+
+/** Restores either the trashed project with `id` or the most recently deleted project. */
+export async function undoDeleteProject(id: string | null = null): Promise<RestoredProject | null> {
+  const key = id ?? '__latest__'
+  if (restoringDeleteIds.has(key)) return null
+  restoringDeleteIds.add(key)
+  try {
+    const restored = await commands.undoDeleteProject(id)
+    if (restored) {
+      dismissDeleteToast(restored.id)
+      const readingMode = deletedReadingModes.get(restored.id)
+      if (readingMode !== undefined) {
+        deletedReadingModes.delete(restored.id)
+        useKoharuStore.getState().restoreProjectReadingMode(restored.name, readingMode)
+      }
+      await refresh(projectsKey, deletedProjectsKey)
+      if (restored.name !== restored.originalName) {
+        toast.add({
+          type: 'info',
+          title: i18n.t('start.restoredRenamedTitle'),
+          description: i18n.t('start.restoredRenamedDescription', {
+            name: restored.name,
+            original: restored.originalName,
+          }),
+        })
+      }
+      return restored
+    }
+    if (id !== null) dismissDeleteToast(id)
+    await refresh(deletedProjectsKey)
+    return null
+  } finally {
+    restoringDeleteIds.delete(key)
+  }
 }
 
 export function useFontPreview(font: FontFamily | undefined, enabled = true) {

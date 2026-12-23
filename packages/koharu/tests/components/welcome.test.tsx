@@ -1,11 +1,13 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { TitleBar } from '@/components/app/TitleBar'
 import { StartView } from '@/components/start/StartView'
-import { projectsKey, queryClient, refresh, useProject } from '@/lib/queries'
-import { commands, type ProjectSummary } from '@koharu/ipc/protocol'
+import { projectKey, projectsKey, queryClient, refresh, useProject } from '@/lib/queries'
+import { commands, type DeletedProject, type ProjectSummary } from '@koharu/ipc/protocol'
+import { Toaster, toast } from '@koharu/ui/components/toast'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
 function makeSummary(overrides: Partial<ProjectSummary> & { name: string }): ProjectSummary {
@@ -53,6 +55,7 @@ function renderStartView() {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <StartView />
+        <Toaster />
       </TooltipProvider>
     </QueryClientProvider>,
   )
@@ -63,8 +66,15 @@ describe('StartView', () => {
   // would show none.
   beforeEach(() => {
     vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(400)
+    vi.spyOn(commands, 'listDeletedProjects').mockResolvedValue([])
+    vi.spyOn(commands, 'getKeyboard').mockResolvedValue({})
   })
-  afterEach(() => vi.restoreAllMocks())
+  afterEach(() => {
+    act(() => {
+      toast.close()
+    })
+    vi.restoreAllMocks()
+  })
 
   it('creates a managed project by name', async () => {
     let opened = false
@@ -105,11 +115,24 @@ describe('StartView', () => {
     expect(await screen.findByText('Opened Blue Archive')).toBeInTheDocument()
   })
 
-  it('deletes a managed project immediately without confirmation', async () => {
-    vi.spyOn(commands, 'listProjects')
-      .mockResolvedValueOnce([makeSummary({ name: 'Blue Archive' })])
-      .mockResolvedValueOnce([])
-    const remove = vi.spyOn(commands, 'deleteProject').mockResolvedValue(null)
+  it('deletes a managed project immediately without confirmation and restores it from the Undo toast', async () => {
+    let projects: ProjectSummary[] = [makeSummary({ name: 'Blue Archive' })]
+    let trashed: DeletedProject[] = []
+    vi.spyOn(commands, 'listProjects').mockImplementation(async () => [...projects])
+    vi.spyOn(commands, 'listDeletedProjects').mockImplementation(async () => [...trashed])
+    const remove = vi.spyOn(commands, 'deleteProject').mockImplementation(async (name) => {
+      projects = projects.filter((project) => project.name !== name)
+      const entry: DeletedProject = { id: 'trash-1', name, deletedAtMs: Date.now() }
+      trashed = [entry, ...trashed]
+      return entry
+    })
+    const undo = vi.spyOn(commands, 'undoDeleteProject').mockImplementation(async (id) => {
+      const entry = id ? trashed.find((item) => item.id === id) : trashed[0]
+      if (!entry) return null
+      trashed = trashed.filter((item) => item.id !== entry.id)
+      projects = [makeSummary({ name: entry.name }), ...projects]
+      return { id: entry.id, originalName: entry.name, name: entry.name }
+    })
     renderStartView()
 
     const deleteButton = await screen.findByRole('button', { name: 'Delete Blue Archive' })
@@ -118,6 +141,100 @@ describe('StartView', () => {
 
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     await waitFor(() => expect(remove).toHaveBeenCalledWith('Blue Archive'))
+    expect(await screen.findByText('Project deleted')).toBeInTheDocument()
+    expect(
+      await screen.findByRole('button', { name: 'Undo delete Blue Archive' }),
+    ).toBeInTheDocument()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(undo).toHaveBeenCalledWith('trash-1'))
+    expect(await screen.findByText('Blue Archive')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Undo delete Blue Archive' }),
+      ).not.toBeInTheDocument(),
+    )
+  })
+
+  it('restores multiple deleted projects in LIFO order via header button and Undo shortcut without stealing keys from inputs', async () => {
+    const user = userEvent.setup()
+    let projects: ProjectSummary[] = [
+      makeSummary({ name: 'First Manga' }),
+      makeSummary({ name: 'Second Manga' }),
+    ]
+    let trashed: DeletedProject[] = []
+    let seq = 0
+    vi.spyOn(commands, 'listProjects').mockImplementation(async () => [...projects])
+    vi.spyOn(commands, 'listDeletedProjects').mockImplementation(async () => [...trashed])
+    vi.spyOn(commands, 'deleteProject').mockImplementation(async (name) => {
+      projects = projects.filter((project) => project.name !== name)
+      const entry: DeletedProject = { id: `trash-${++seq}`, name, deletedAtMs: Date.now() }
+      trashed = [entry, ...trashed]
+      return entry
+    })
+    const undo = vi.spyOn(commands, 'undoDeleteProject').mockImplementation(async (id) => {
+      const entry = id ? trashed.find((item) => item.id === id) : trashed[0]
+      if (!entry) return null
+      trashed = trashed.filter((item) => item.id !== entry.id)
+      projects = [makeSummary({ name: entry.name }), ...projects]
+      return { id: entry.id, originalName: entry.name, name: entry.name }
+    })
+    renderStartView()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete First Manga' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Undo delete First Manga' })).toBeInTheDocument(),
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Second Manga' }))
+    const headerUndo = await screen.findByRole('button', { name: 'Undo delete Second Manga' })
+    expect(headerUndo).toHaveTextContent('2')
+
+    // Ctrl/Cmd+Z while a text input is focused must not restore deleted projects.
+    const nameInput = screen.getByRole('textbox', { name: 'Project name' })
+    await user.click(nameInput)
+    fireEvent.keyDown(nameInput, { key: 'z', code: 'KeyZ', ctrlKey: true })
+    expect(undo).not.toHaveBeenCalled()
+
+    // Clicking the header Undo button restores the most recently deleted project first.
+    await user.click(headerUndo)
+    await waitFor(() => expect(undo).toHaveBeenCalledWith(null))
+    expect(await screen.findByText('Second Manga')).toBeInTheDocument()
+    expect(
+      await screen.findByRole('button', { name: 'Undo delete First Manga' }),
+    ).toBeInTheDocument()
+
+    // Pressing Ctrl+Z outside a field restores the remaining deleted project.
+    fireEvent.keyDown(document.body, { key: 'z', code: 'KeyZ', ctrlKey: true })
+    await waitFor(() => expect(undo).toHaveBeenCalledTimes(2))
+    expect(await screen.findByText('First Manga')).toBeInTheDocument()
+  })
+
+  it('enables Edit -> Undo delete in TitleBar on the start screen when deleted projects exist', async () => {
+    const user = userEvent.setup()
+    queryClient.setQueryData(projectKey, null)
+    vi.spyOn(commands, 'getOpenProject').mockResolvedValue(null)
+    vi.spyOn(commands, 'listDeletedProjects').mockResolvedValue([
+      { id: 'trash-9', name: 'Mashiro-kun', deletedAtMs: Date.now() },
+    ])
+    const undo = vi.spyOn(commands, 'undoDeleteProject').mockResolvedValue({
+      id: 'trash-9',
+      originalName: 'Mashiro-kun',
+      name: 'Mashiro-kun',
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <TitleBar />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    const undoItem = await screen.findByRole('menuitem', { name: /Undo delete/i })
+    expect(undoItem).not.toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(undoItem)
+    await waitFor(() => expect(undo).toHaveBeenCalledWith(null))
   })
 
   it('shows direct project row actions without a dropdown menu', async () => {

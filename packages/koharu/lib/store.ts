@@ -409,6 +409,7 @@ interface KoharuStore {
   setReading: (reading: boolean) => void
   setLiquidGlass: (style: GlassStyle) => void
   setProjectReadingMode: (projectName: string, reading: boolean) => void
+  restoreProjectReadingMode: (projectName: string, reading: boolean) => void
   forgetProjectReadingMode: (projectName: string) => void
   renameProjectReadingMode: (from: string, to: string) => void
   setReaderLayout: (layout: ReaderLayout) => void
@@ -499,6 +500,10 @@ export const useKoharuStore = create<KoharuStore>()(
       setProjectReadingMode: (projectName, reading) =>
         set((state) => ({
           reading,
+          projectReadingModes: { ...state.projectReadingModes, [projectName]: reading },
+        })),
+      restoreProjectReadingMode: (projectName, reading) =>
+        set((state) => ({
           projectReadingModes: { ...state.projectReadingModes, [projectName]: reading },
         })),
       forgetProjectReadingMode: (projectName) =>

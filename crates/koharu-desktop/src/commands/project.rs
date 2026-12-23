@@ -14,7 +14,10 @@ use tauri_plugin_opener::OpenerExt as _;
 use tauri_runtime_cef::CefRuntime;
 
 use super::Result;
-use crate::{app::App, library::ProjectSummary};
+use crate::{
+    app::App,
+    library::{DeletedProject, ProjectSummary, RestoredProject},
+};
 
 #[derive(Clone, Debug, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -152,33 +155,65 @@ pub async fn new_window(app: State<'_, Arc<App>>, project: Option<String>) -> Re
     Ok(())
 }
 
-/// Deletes a project, closing it first in whichever window holds it, and also
-/// deletes its matching Mangayomi and AnymeX local source files/entries.
+/// Moves a project into session trash so deletion can be undone, closing it
+/// first in whichever window holds it and staging its matching Mangayomi and
+/// AnymeX local source files/entries.
 #[tauri::command]
 #[specta::specta]
-pub fn delete_project(app: State<'_, Arc<App>>, name: String) -> Result<()> {
-    let project_path = app.library.file_path(&name).ok();
-    if let Some(owner) = app.find_project_window(&name) {
-        app.close(&owner);
-    }
-    app.library.delete(&name)?;
-    app.notify_projects_changed();
-    let removed = delete_mangayomi_local_source_files(&name);
-    if removed > 0 {
-        tracing::info!(project = %name, removed, "deleted matching Mangayomi local source entries");
-    }
-    notify_running_mangayomi_deleted(&name, project_path.as_deref());
+pub async fn delete_project(app: State<'_, Arc<App>>, name: String) -> Result<DeletedProject> {
+    let app = Arc::clone(&app);
+    let blocking_app = Arc::clone(&app);
+    let deleted = tokio::task::spawn_blocking(move || -> anyhow::Result<DeletedProject> {
+        if let Some(owner) = blocking_app.find_project_window(&name) {
+            blocking_app.close(&owner);
+        }
+        let external = matching_external_local_source_entries(&name);
+        let external_count = external.len();
+        let (deleted, evicted) = blocking_app.library.trash(&name, external)?;
+        if external_count > 0 {
+            tracing::info!(
+                project = %name,
+                staged = external_count,
+                "staged matching Mangayomi/AnymeX local source entries for undo"
+            );
+        }
+        for purged in evicted {
+            blocking_app.cancel_delete_notify(&purged.id);
+            notify_running_external_deleted(&purged.name, Some(&purged.original_path));
+        }
+        blocking_app.notify_projects_changed();
+        Ok(deleted)
+    })
+    .await??;
+    app.schedule_delete_notify(deleted.id.clone());
+    Ok(deleted)
+}
 
-    let removed_anymex = delete_anymex_local_source_files(&name);
-    if removed_anymex > 0 {
-        tracing::info!(
-            project = %name,
-            removed = removed_anymex,
-            "deleted matching AnymeX local source entries"
-        );
-    }
-    notify_running_anymex_deleted(&name, project_path.as_deref());
-    Ok(())
+/// Lists projects deleted in this session that can still be restored, newest first.
+#[tauri::command]
+#[specta::specta]
+pub fn list_deleted_projects(app: State<'_, Arc<App>>) -> Vec<DeletedProject> {
+    app.library.list_trashed()
+}
+
+/// Restores either the deleted project with `id` or the most recently deleted
+/// project when `id` is omitted.
+#[tauri::command]
+#[specta::specta]
+pub async fn undo_delete_project(
+    app: State<'_, Arc<App>>,
+    id: Option<String>,
+) -> Result<Option<RestoredProject>> {
+    let app = Arc::clone(&app);
+    Ok(tokio::task::spawn_blocking(move || {
+        let restored = app.library.restore(id.as_deref())?;
+        if let Some(ref item) = restored {
+            app.cancel_delete_notify(&item.id);
+            app.notify_projects_changed();
+        }
+        anyhow::Ok(restored)
+    })
+    .await??)
 }
 
 /// Renames a project on disk. Fails if any window currently holds it open.
@@ -448,13 +483,21 @@ fn anymex_local_source_dirs_from_base(anymex_base: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn delete_anymex_local_source_files(project_name: &str) -> usize {
+pub(crate) fn notify_running_external_deleted(project_name: &str, project_path: Option<&Path>) {
+    notify_running_mangayomi_deleted(project_name, project_path);
+    notify_running_anymex_deleted(project_name, project_path);
+}
+
+fn matching_external_local_source_entries(project_name: &str) -> Vec<PathBuf> {
     let Some(docs) = dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
     else {
-        return 0;
+        return Vec::new();
     };
-    let dirs = anymex_local_source_dirs_from_base(&docs.join("AnymeX"));
-    delete_mangayomi_local_source_in_dirs(project_name, &dirs)
+    let mut dirs = mangayomi_local_source_dirs_from_base(&docs.join("Mangayomi"));
+    dirs.extend(anymex_local_source_dirs_from_base(&docs.join("AnymeX")));
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    find_matching_local_source_in_dirs(project_name, &dirs)
 }
 
 fn notify_running_anymex_deleted(project_name: &str, project_path: Option<&Path>) {
@@ -518,26 +561,17 @@ fn mangayomi_local_source_dirs_from_base(mangayomi_base: &Path) -> Vec<PathBuf> 
     dirs
 }
 
-fn delete_mangayomi_local_source_files(project_name: &str) -> usize {
-    let Some(docs) = dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
-    else {
-        return 0;
-    };
-    let dirs = mangayomi_local_source_dirs_from_base(&docs.join("Mangayomi"));
-    delete_mangayomi_local_source_in_dirs(project_name, &dirs)
-}
-
-fn delete_mangayomi_local_source_in_dirs(project_name: &str, dirs: &[PathBuf]) -> usize {
+fn find_matching_local_source_in_dirs(project_name: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
     let target_clean = strip_translated_suffix(project_name);
     let target_fold = fold_title(&target_clean);
     let target_raw_fold = fold_title(project_name);
     if target_raw_fold.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let target_norm = normalize_title(&target_clean);
     let target_gallery = extract_gallery_id(project_name);
 
-    let mut removed = 0usize;
+    let mut matched = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -574,26 +608,12 @@ fn delete_mangayomi_local_source_in_dirs(project_name: &str, dirs: &[PathBuf]) -
                     .zip(extract_gallery_id(&stem).as_deref())
                     .is_some_and(|(a, b)| a == b);
 
-            if !matches {
-                continue;
-            }
-
-            let res = if meta.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            match res {
-                Ok(()) => removed += 1,
-                Err(error) => tracing::warn!(
-                    path = %path.display(),
-                    ?error,
-                    "failed to delete matching Mangayomi local source entry"
-                ),
+            if matches {
+                matched.push(path);
             }
         }
     }
-    removed
+    matched
 }
 
 fn notify_running_mangayomi_deleted(project_name: &str, project_path: Option<&Path>) {
@@ -713,7 +733,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deletes_matching_mangayomi_local_source_files_and_folders() {
+    fn finds_matching_mangayomi_local_source_files_and_folders() {
         let root = tempfile::tempdir().unwrap();
         let local_dir = root.path().join("local");
         let translated_dir = root.path().join("koharu_translated");
@@ -740,21 +760,16 @@ mod tests {
             translated_dir.clone(),
             custom_dir.clone(),
         ];
-        assert_eq!(
-            delete_mangayomi_local_source_in_dirs("Haikyou Meguri", &dirs),
-            2
-        );
-        assert!(!exact_cbz.exists());
-        assert!(!suffixed_dir.exists());
-        assert!(unrelated.exists());
-        assert!(hidden.exists());
+        let matched = find_matching_local_source_in_dirs("Haikyou Meguri", &dirs);
+        assert_eq!(matched.len(), 2);
+        assert!(matched.contains(&exact_cbz));
+        assert!(matched.contains(&suffixed_dir));
+        assert!(!matched.contains(&unrelated));
+        assert!(!matched.contains(&hidden));
 
-        assert_eq!(
-            delete_mangayomi_local_source_in_dirs("nhentai-694266 Full Original Title", &dirs),
-            1
-        );
-        assert!(!gallery_cbz.exists());
-        assert!(unrelated.exists());
+        let gallery_matched =
+            find_matching_local_source_in_dirs("nhentai-694266 Full Original Title", &dirs);
+        assert_eq!(gallery_matched, vec![gallery_cbz]);
     }
 
     #[test]

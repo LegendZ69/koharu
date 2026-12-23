@@ -95,6 +95,8 @@ pub struct App {
     anymex_extensions_dirty: Arc<Notify>,
     /// Live OS watcher on Better AnymeX's local extensions folder.
     anymex_extensions_watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Deferred Mangayomi/AnymeX deletion notifications, cancelled if undone.
+    pending_delete_notifiers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 /// The page facing the shown one in a two-page spread, and its side.
@@ -164,6 +166,7 @@ impl App {
             projects_watcher: Mutex::new(None),
             anymex_extensions_dirty: Arc::new(Notify::new()),
             anymex_extensions_watcher: Mutex::new(None),
+            pending_delete_notifiers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -227,6 +230,15 @@ impl App {
     pub fn shutdown(&self) {
         self.projects_watcher.lock().take();
         self.anymex_extensions_watcher.lock().take();
+        for (_, handle) in self.pending_delete_notifiers.lock().drain() {
+            handle.abort();
+        }
+        for purged in self.library.purge_trash() {
+            crate::commands::project::notify_running_external_deleted(
+                &purged.name,
+                Some(&purged.original_path),
+            );
+        }
         self.let_go_of_clipboard();
         let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
         for ws in workspaces {
@@ -470,6 +482,38 @@ impl App {
     /// Signals that the managed projects list should refresh in open start views.
     pub fn notify_projects_changed(&self) {
         self.projects_dirty.notify_one();
+    }
+
+    /// Schedules deferred deletion notifications to running Mangayomi and AnymeX
+    /// instances after the immediate undo window elapses.
+    pub fn schedule_delete_notify(self: &Arc<Self>, id: String) {
+        const GRACE: std::time::Duration = std::time::Duration::from_secs(12);
+        let app = Arc::clone(self);
+        let task_id = id.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(GRACE).await;
+            app.pending_delete_notifiers.lock().remove(&task_id);
+            if let Some((name, path)) = app.library.take_external_notify(&task_id) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::commands::project::notify_running_external_deleted(&name, Some(&path));
+                })
+                .await;
+            }
+        });
+        if let Some(previous) = self
+            .pending_delete_notifiers
+            .lock()
+            .insert(id, handle.abort_handle())
+        {
+            previous.abort();
+        }
+    }
+
+    /// Cancels any pending external deletion notification for trashed project `id`.
+    pub fn cancel_delete_notify(&self, id: &str) {
+        if let Some(handle) = self.pending_delete_notifiers.lock().remove(id) {
+            handle.abort();
+        }
     }
 
     /// Whether any open window is currently showing the start screen (no open project).

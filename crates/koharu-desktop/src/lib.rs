@@ -268,7 +268,7 @@ pub fn migrate_gcp_data_dir(src: &std::path::Path, dst: &std::path::Path) -> Res
     Ok(())
 }
 
-fn move_entry(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+pub(crate) fn move_entry(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     if fs_err::rename(src, dst).is_ok() {
         return Ok(());
     }

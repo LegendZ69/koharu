@@ -8,6 +8,7 @@ import { useConversation } from './agent'
 import { toHex } from './color'
 import i18n from './i18n'
 import {
+  deletedProjectsKey,
   pageKey,
   pagesKey,
   projectKey,
@@ -144,7 +145,7 @@ function scheduleProjectRefresh(): void {
 
 /** The managed projects folder changed on disk or in another window. */
 function receiveProjects(): void {
-  void refresh(projectsKey).catch(() => undefined)
+  void refresh(projectsKey, deletedProjectsKey).catch(() => undefined)
 }
 
 /** Another project opened, or the open one closed: its selection and its conversation start empty,

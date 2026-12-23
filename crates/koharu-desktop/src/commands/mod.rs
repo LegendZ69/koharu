@@ -14,7 +14,7 @@ mod keyboard;
 mod pages;
 mod preferences;
 mod processing;
-mod project;
+pub(crate) mod project;
 mod resources;
 mod scene;
 mod updates;
@@ -64,6 +64,8 @@ pub fn handler() -> impl Fn(Invoke<CefRuntime>) -> bool + Send + Sync + 'static 
         project::open,
         project::new_window,
         project::delete_project,
+        project::list_deleted_projects,
+        project::undo_delete_project,
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,
@@ -174,6 +176,8 @@ pub fn bindings(types: &mut Types) -> Vec<Function> {
         project::open,
         project::new_window,
         project::delete_project,
+        project::list_deleted_projects,
+        project::undo_delete_project,
         project::rename_project,
         project::duplicate_project,
         project::reveal_project,

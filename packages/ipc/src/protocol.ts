@@ -467,6 +467,13 @@ export type DefaultPrompts = {
   agent_system: string
 }
 
+/**  One recently deleted project held in session trash so deletion can be undone. */
+export type DeletedProject = {
+  id: string
+  name: string
+  deletedAtMs: number
+}
+
 /**  The detectors, by id in the section and by name. */
 export type Detector = 'koharu-layout-highres'
 
@@ -1791,6 +1798,13 @@ export type ResourceSample = {
   vram_bytes: number | null
 }
 
+/**  Outcome of restoring a recently deleted project from session trash. */
+export type RestoredProject = {
+  id: string
+  originalName: string
+  name: string
+}
+
 export type Result<T, E> = ({ Ok: T } & { Err?: never }) | ({ Err: E } & { Ok?: never })
 
 /**
@@ -2278,9 +2292,21 @@ export const commands = {
   /** Opens a new editor window, optionally opening `project` in it (or focusing whichever window already holds `project`). */
   newWindow: (project: string | null) =>
     runner('new_window', (options) => invoke<null>('new_window', { project }, options)),
-  /** Deletes a project, closing it first in whichever window holds it, and also deletes its matching Mangayomi and AnymeX local source files/entries. */
+  /** Moves a project into session trash so deletion can be undone, closing it first in whichever window holds it and staging its matching Mangayomi and AnymeX local source files/entries. */
   deleteProject: (name: string) =>
-    runner('delete_project', (options) => invoke<null>('delete_project', { name }, options)),
+    runner('delete_project', (options) =>
+      invoke<DeletedProject>('delete_project', { name }, options),
+    ),
+  /** Lists projects deleted in this session that can still be restored, newest first. */
+  listDeletedProjects: () =>
+    runner('list_deleted_projects', (options) =>
+      invoke<DeletedProject[]>('list_deleted_projects', {}, options),
+    ),
+  /** Restores either the deleted project with `id` or the most recently deleted project when `id` is omitted. */
+  undoDeleteProject: (id: string | null) =>
+    runner('undo_delete_project', (options) =>
+      invoke<RestoredProject | null>('undo_delete_project', { id }, options),
+    ),
   /** Renames a project on disk. Fails if any window currently holds it open. */
   renameProject: (name: string, newName: string) =>
     runner('rename_project', (options) =>

@@ -31,7 +31,9 @@ import { allLayers, removableLayers } from '@/lib/document'
 import {
   retryPipelineRun,
   send,
+  undoDeleteProject,
   useCommand,
+  useDeletedProjects,
   useImportPages,
   usePage,
   usePaste,
@@ -140,6 +142,10 @@ export function TitleBar() {
   // adds there, and the View menu changes how the editor shows it, so, as their shortcuts, only
   // while it shows. The reader draws its pages on the same canvas, fit and as they are.
   const editing = !settingsOpen && !reading
+  const deletedProjects = useDeletedProjects(project === null && !settingsOpen).data
+  const canUndoEditor = Boolean(editing && history && history.current > 0)
+  const canUndoProjectDelete =
+    project === null && !settingsOpen && (deletedProjects?.length ?? 0) > 0
   const borderlessReading = Boolean(project && !settingsOpen && reading && readerBorderless)
   const [topRevealed, setTopRevealed] = useState(false)
   const [headerHovered, setHeaderHovered] = useState(false)
@@ -390,10 +396,16 @@ export function TitleBar() {
             <MenubarTrigger>{t('menu.edit')}</MenubarTrigger>
             <MenubarContent>
               <MenubarItem
-                disabled={!editing || !history || history.current === 0}
-                onClick={() => send(commands.undo)}
+                disabled={!canUndoEditor && !canUndoProjectDelete}
+                onClick={() => {
+                  if (canUndoEditor) {
+                    send(commands.undo)
+                  } else if (canUndoProjectDelete) {
+                    send(undoDeleteProject, null)
+                  }
+                }}
               >
-                {t('menu.undo')}
+                {canUndoProjectDelete ? t('start.undoDelete') : t('menu.undo')}
                 <KeyShortcut shortcut='undo' />
               </MenubarItem>
               <MenubarItem
