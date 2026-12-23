@@ -2,6 +2,7 @@
 //! connected with rig's own types: a `vendor/model` reference, its
 //! `ModelSpec`, and a `DynModel`.
 
+mod batch_policy;
 mod context;
 mod hosted;
 mod local;
@@ -11,13 +12,21 @@ pub mod reasoning;
 use anyhow::{Context as _, Result};
 use rig_core::{catalog::ModelSpec, driver::DynModel, operation::Completion};
 
+pub use batch_policy::{
+    AutoBatchPolicy, DEFAULT_AUTO_MAX_TEXTS, ImageTokenModel, auto_batch_policy,
+    auto_batch_policy_for_reference,
+};
 pub use context::{Context, compaction};
 pub use hosted::{
-    Endpoint, Providers, RetryNotice, SignInPrompt, VENDORS, notify_retry, rate_limit_wait,
-    sign_in, sign_out, validate_api_key, with_retry_observer,
+    Endpoint, Providers, RetryNotice, SignInPrompt, TokenCountRequest, VENDORS, VertexBatchItem,
+    VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress, VertexBatchRunResult,
+    notify_retry, parse_gcs_bucket, rate_limit_wait, run_vertex_batch, sign_in, sign_out,
+    validate_api_key, with_retry_observer,
 };
 pub use local::{Local, Quantization, Sampling, Size, local};
-pub use model::{GenerationSettings, SafetyFilter, answers, answers_with};
+pub use model::{
+    GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES, GenerationSettings, SafetyFilter, answers, answers_with,
+};
 pub use rig_agent::{agent::AgentBuilder, completion::PromptError};
 /// rig, whose requests and streams every model here takes and gives.
 pub use rig_core as rig;
@@ -43,6 +52,22 @@ pub async fn connect(reference: &str, size: Size) -> Result<DynModel<Completion>
         KOHARU => local::connect(id, size).await,
         _ => hosted::connect(vendor, id).await,
     }
+}
+
+/// Counts exact input tokens for a `vendor/model` request using the provider's
+/// free token-counting API (Vertex AI `:countTokens`, Vertex AI Claude
+/// `count-tokens:rawPredict`, Gemini Developer API `:countTokens`, Anthropic
+/// `/v1/messages/count_tokens`, OpenAI `/v1/responses/input_tokens`).
+///
+/// Returns `Ok(None)` for local models and providers without a token-counting API.
+pub async fn count_tokens(reference: &str, request: &TokenCountRequest<'_>) -> Result<Option<u64>> {
+    let (vendor, id) = reference
+        .split_once('/')
+        .with_context(|| format!("`{reference}` names no model: expected `vendor/model`"))?;
+    if vendor == KOHARU {
+        return Ok(None);
+    }
+    hosted::tokens::count_tokens(vendor, id, request).await
 }
 
 /// A model the translator or the agent can use, as rig's catalog describes it.

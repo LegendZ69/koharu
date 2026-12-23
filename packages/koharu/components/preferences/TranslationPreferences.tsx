@@ -1,7 +1,7 @@
 'use client'
 
 import { ChevronDown, ChevronRight, ListChecks, LoaderCircle } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -32,6 +32,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@koharu/ui/components/collapsible'
+import { Input } from '@koharu/ui/components/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { Switch } from '@koharu/ui/components/switch'
 
@@ -48,6 +49,8 @@ export function TranslationPreferences({
   defaults: defaultTranslator,
   models,
   modelsLoading = false,
+  vertexBatchBucket = '',
+  onVertexBatchBucketChange,
   onRefreshModels,
   onChange,
   onResetAll,
@@ -56,6 +59,8 @@ export function TranslationPreferences({
   defaults?: TranslatorConfig
   models: Model[]
   modelsLoading?: boolean
+  vertexBatchBucket?: string
+  onVertexBatchBucketChange?: (bucket: string) => void
   onRefreshModels?: () => void
   onChange: (value: TranslatorConfig) => void
   onResetAll?: () => void
@@ -64,6 +69,10 @@ export function TranslationPreferences({
   const [modelOpen, setModelOpen] = useState(false)
   const [checkedModel, setCheckedModel] = useState<Model | null>(null)
   const [checkingLevels, setCheckingLevels] = useState(false)
+  const [bucketDraft, setBucketDraft] = useState(vertexBatchBucket)
+  useEffect(() => {
+    setBucketDraft(vertexBatchBucket)
+  }, [vertexBatchBucket])
   const defaults = useDefaultPrompts().data
 
   const modelRef = value.model ?? ''
@@ -102,6 +111,7 @@ export function TranslationPreferences({
     halving: t('settings.pipeline.translator.batchModes.halving'),
     all: t('settings.pipeline.translator.batchModes.all'),
     custom: t('settings.pipeline.translator.batchModes.custom'),
+    vertex_batch: t('settings.pipeline.translator.batchModes.vertex_batch'),
   } as const
 
   const safetyChoices = Object.fromEntries(
@@ -465,6 +475,45 @@ export function TranslationPreferences({
                   batching: { mode: 'custom', pages: Math.max(1, pages ?? 1) },
                 })
               }
+            />
+          </PreferenceRow>
+        )}
+        {batching.mode === 'vertex_batch' && (
+          <PreferenceRow
+            title={t('settings.translation.vertexBatchBucket')}
+            description={
+              vendorOf(modelRef) === 'vertexai'
+                ? t('settings.translation.vertexBatchBucketDescription')
+                : t('settings.translation.vertexBatchNeedsVertexModel')
+            }
+            align='start'
+            onReset={
+              vertexBatchBucket.trim()
+                ? () => {
+                    setBucketDraft('')
+                    onVertexBatchBucketChange?.('')
+                  }
+                : undefined
+            }
+          >
+            <Input
+              aria-label={t('settings.translation.vertexBatchBucket')}
+              value={bucketDraft}
+              placeholder={t('settings.providers.batchBucketPlaceholder')}
+              className='h-8 text-[11px]'
+              onChange={(event) => setBucketDraft(event.target.value)}
+              onBlur={() => {
+                const trimmed = bucketDraft.trim()
+                setBucketDraft(trimmed)
+                if (trimmed !== vertexBatchBucket) onVertexBatchBucketChange?.(trimmed)
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  const trimmed = bucketDraft.trim()
+                  setBucketDraft(trimmed)
+                  if (trimmed !== vertexBatchBucket) onVertexBatchBucketChange?.(trimmed)
+                }
+              }}
             />
           </PreferenceRow>
         )}

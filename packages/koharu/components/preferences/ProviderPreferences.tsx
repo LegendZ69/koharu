@@ -44,6 +44,7 @@ export function patchProviderEndpoint(
   if (endpoint.context_window == null) delete endpoint.context_window
   if (!endpoint.project?.trim()) delete endpoint.project
   if (!endpoint.location?.trim()) delete endpoint.location
+  if (!endpoint.batch_bucket?.trim()) delete endpoint.batch_bucket
   const next = { ...value }
   if (Object.keys(endpoint).length > 0) next[vendor] = endpoint
   else delete next[vendor]
@@ -58,7 +59,12 @@ export function hasProviderEndpointOverrides(
   if (!endpoint) return false
   if (traits.server && Boolean(endpoint.base_url?.trim())) return true
   if (traits.contextWindow && endpoint.context_window != null) return true
-  if (traits.vertex && (Boolean(endpoint.project?.trim()) || Boolean(endpoint.location?.trim()))) {
+  if (
+    traits.vertex &&
+    (Boolean(endpoint.project?.trim()) ||
+      Boolean(endpoint.location?.trim()) ||
+      Boolean(endpoint.batch_bucket?.trim()))
+  ) {
     return true
   }
   return false
@@ -561,20 +567,31 @@ export function GoogleFields({
       )}
 
       {showProjectLocation && (
-        <div className='grid grid-cols-2 gap-2'>
+        <div className='grid gap-2'>
+          <div className='grid grid-cols-2 gap-2'>
+            <CommitTextField
+              label={t('settings.providers.projectId')}
+              value={endpoint?.project ?? ''}
+              placeholder={t('settings.providers.optional')}
+              compact={compact}
+              onChange={(project) => onEndpointChange({ project: project || undefined })}
+            />
+            <CommitTextField
+              label={t('settings.providers.location')}
+              value={endpoint?.location ?? ''}
+              placeholder='global'
+              compact={compact}
+              onChange={(location) => onEndpointChange({ location: location || undefined })}
+            />
+          </div>
           <CommitTextField
-            label={t('settings.providers.projectId')}
-            value={endpoint?.project ?? ''}
-            placeholder={t('settings.providers.optional')}
+            label={t('settings.providers.batchBucket')}
+            value={endpoint?.batch_bucket ?? ''}
+            placeholder={t('settings.providers.batchBucketPlaceholder')}
             compact={compact}
-            onChange={(project) => onEndpointChange({ project: project || undefined })}
-          />
-          <CommitTextField
-            label={t('settings.providers.location')}
-            value={endpoint?.location ?? ''}
-            placeholder='global'
-            compact={compact}
-            onChange={(location) => onEndpointChange({ location: location || undefined })}
+            onChange={(batch_bucket) =>
+              onEndpointChange({ batch_bucket: batch_bucket || undefined })
+            }
           />
         </div>
       )}

@@ -36,7 +36,10 @@ import {
   PreferenceRow,
   PreferenceSection,
 } from '@/components/preferences/PreferenceFields'
-import { ProviderPreferences } from '@/components/preferences/ProviderPreferences'
+import {
+  ProviderPreferences,
+  patchProviderEndpoint,
+} from '@/components/preferences/ProviderPreferences'
 import { TranslationPreferences } from '@/components/preferences/TranslationPreferences'
 import { TypesettingPreferences } from '@/components/preferences/TypesettingPreferences'
 import { nativeNames } from '@/lib/i18n'
@@ -210,6 +213,15 @@ export function SettingsPage() {
                     defaults={defaultPreferences?.pipeline.translator ?? undefined}
                     models={models}
                     modelsLoading={modelsQuery.isFetching}
+                    vertexBatchBucket={preferences.providers.vertexai?.batch_bucket ?? ''}
+                    onVertexBatchBucketChange={(batch_bucket) =>
+                      edit({
+                        ...preferences,
+                        providers: patchProviderEndpoint(preferences.providers, 'vertexai', {
+                          batch_bucket: batch_bucket || undefined,
+                        }),
+                      })
+                    }
                     onRefreshModels={() => void modelsQuery.refetch()}
                     onChange={(translator) =>
                       edit({

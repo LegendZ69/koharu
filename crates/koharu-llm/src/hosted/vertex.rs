@@ -50,14 +50,14 @@ use super::{
 /// rig's catalog vendor name for Vertex AI (`models.json` key `"vertexai"`).
 pub(crate) const PROVIDER_NAME: &str = "vertexai";
 
-const GLOBAL_HOST: &str = "https://aiplatform.googleapis.com";
-const DEFAULT_LOCATION: &str = "global";
-const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
+pub(super) const GLOBAL_HOST: &str = "https://aiplatform.googleapis.com";
+pub(super) const DEFAULT_LOCATION: &str = "global";
+pub(super) const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 const VERTEX_OPENAI: OpenAiDialect = OpenAiDialect::gateway(PROVIDER_NAME, GLOBAL_HOST, "");
 
 /// Which wire protocol serves `id` on Vertex AI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RouteKind {
+pub(super) enum RouteKind {
     /// Native Google Gemini (`publishers/google/models/{id}:generateContent`).
     Gemini,
     /// Partner Anthropic Claude (`publishers/anthropic/models/{api_id}:rawPredict`).
@@ -67,7 +67,7 @@ enum RouteKind {
     OpenAiMaas,
 }
 
-fn route_kind(id: &str) -> Option<RouteKind> {
+pub(super) fn route_kind(id: &str) -> Option<RouteKind> {
     if id.starts_with("gemini-") {
         Some(RouteKind::Gemini)
     } else if id.starts_with("claude-") {
@@ -82,8 +82,14 @@ fn route_kind(id: &str) -> Option<RouteKind> {
 /// Vertex AI REST API model id for a Claude catalog id: strips the synthetic
 /// `@default` tag used for unversioned 4.6+/5.x models while preserving dated
 /// revisions such as `claude-sonnet-4-5@20250929`.
-fn vertex_claude_id(id: &str) -> &str {
+pub(super) fn vertex_claude_id(id: &str) -> &str {
     id.strip_suffix("@default").unwrap_or(id)
+}
+
+/// Model id for Vertex AI Claude `count-tokens:rawPredict`, which expects the
+/// base model name without `@default` or dated `@YYYYMMDD` suffixes.
+pub(super) fn vertex_claude_count_id(id: &str) -> &str {
+    id.split('@').next().unwrap_or(id)
 }
 
 /// Anthropic catalog lookup id for a Vertex AI Claude model id so rig's
@@ -92,7 +98,7 @@ fn anthropic_catalog_id(id: &str) -> String {
     vertex_claude_id(id).replace('@', "-")
 }
 
-fn location_of(endpoint: Option<&Endpoint>) -> String {
+pub(super) fn location_of(endpoint: Option<&Endpoint>) -> String {
     endpoint
         .and_then(|endpoint| endpoint.location.as_deref())
         .map(str::trim)
@@ -101,7 +107,7 @@ fn location_of(endpoint: Option<&Endpoint>) -> String {
         .to_owned()
 }
 
-fn project_of(endpoint: Option<&Endpoint>, identity: &OAuthIdentity) -> Result<String> {
+pub(super) fn project_of(endpoint: Option<&Endpoint>, identity: &OAuthIdentity) -> Result<String> {
     let embedded = match identity {
         OAuthIdentity::ServiceAccount(sa) => sa.project_id.as_deref(),
         OAuthIdentity::AuthorizedUser(user) => user.quota_project_id.as_deref(),
@@ -115,7 +121,7 @@ fn project_of(endpoint: Option<&Endpoint>, identity: &OAuthIdentity) -> Result<S
         .context("Vertex AI needs a GCP project ID (set Project ID in Settings → Providers or include `project_id` / `quota_project_id` in the credential JSON)")
 }
 
-fn host_of(location: &str, base_url: Option<&str>) -> String {
+pub(super) fn host_of(location: &str, base_url: Option<&str>) -> String {
     match base_url {
         Some(base_url) => base_url.trim_end_matches('/').to_owned(),
         None if location.eq_ignore_ascii_case(DEFAULT_LOCATION) => GLOBAL_HOST.to_owned(),
@@ -433,7 +439,7 @@ async fn resolve_project(identity: &OAuthIdentity, endpoint: Option<&Endpoint>) 
     Some(discovered)
 }
 
-async fn endpoint_with_project(
+pub(super) async fn endpoint_with_project(
     credential: &GoogleCredential,
     endpoint: Option<&Endpoint>,
 ) -> Option<Endpoint> {

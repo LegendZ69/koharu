@@ -39,7 +39,7 @@ use crate::{
     stages::{
         self, Failed, Inputs, Member, MemberMetrics, Task,
         inpaint::AreaWork,
-        translate::{AUTO_MAX_TEXTS, Conversations},
+        translate::{Conversations, auto_stream_max_texts},
     },
 };
 
@@ -1086,9 +1086,10 @@ impl Scheduler {
             return true;
         }
         // For `Auto`, also dispatch early if the consecutive ready pages already
-        // reached the text cap (so dense pages don't wait unnecessarily).
+        // reached the active provider's per-request text/schema cap (e.g. 64 for
+        // Vertex AI / Gemini native `response_schema`, 200 for other providers).
         if matches!(batching, Batching::Auto)
-            && Self::chain_text_count(run, &chain) >= AUTO_MAX_TEXTS
+            && Self::chain_text_count(run, &chain) >= auto_stream_max_texts(&run.config.translator)
         {
             return true;
         }

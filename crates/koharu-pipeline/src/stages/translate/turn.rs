@@ -199,10 +199,11 @@ impl<'a> Turn<'a> {
             };
             // rig holds the answer to the schema, so what's left to refuse is
             // a blank text or unexpected encoding mojibake.
-            let raw_translations = answers(&response.output(), &self.keys).map_err(|error| Missed {
-                why: Some(Refusal::Blank),
-                error,
-            })?;
+            let raw_translations =
+                answers(&response.output(), &self.keys).map_err(|error| Missed {
+                    why: Some(Refusal::Blank),
+                    error,
+                })?;
             let translations = sanitize_translations(&self.keys, &self.texts, raw_translations)
                 .map_err(|error| Missed {
                     why: Some(Refusal::Mojibake),
@@ -244,7 +245,7 @@ impl<'a> Turn<'a> {
 
     /// The page's texts, after the page image(s) when the model sees them; a
     /// model that reads no images goes without them.
-    fn message(&self, model: &DynModel<Completion>) -> Message {
+    pub(super) fn message(&self, model: &DynModel<Completion>) -> Message {
         let mut content = Vec::new();
         let supports_image = model.spec().is_some_and(|spec| spec.input.image);
         let mut warned = false;
@@ -508,6 +509,16 @@ pub(super) fn batch_keys(counts: &[usize]) -> Vec<String> {
         .collect()
 }
 
+/// Compound keys `p{page}_{text}` for a single page submitted inside an
+/// asynchronous batch job (like Vertex AI Batch Inference), so every row carries
+/// a unique page prefix that correlates output shards deterministically.
+pub(super) fn batch_item_keys(page_number: usize, page_width: usize, count: usize) -> Vec<String> {
+    let text_width = count.max(1).to_string().len();
+    (1..=count)
+        .map(|text| format!("p{page_number:0page_width$}_{text:0text_width$}"))
+        .collect()
+}
+
 /// The page as a JSON object of `keys` to `texts`, a text a line.
 pub(super) fn numbered(keys: &[String], texts: &[String]) -> String {
     format!("{:#}", object(keys, texts))
@@ -564,20 +575,34 @@ fn object(keys: &[String], texts: &[String]) -> Value {
     )
 }
 
-/// An object with a string for each of `keys`. Every property is required,
-/// so rig's rewrite toward strict mode leaves it as it is.
-fn schema(keys: &[String]) -> Result<schemars::Schema> {
+/// Raw JSON schema value for an object with a required string for each of `keys`.
+pub(super) fn schema_value(keys: &[String]) -> Value {
     let properties: Map<String, Value> = keys
         .iter()
         .map(|key| (key.clone(), json!({"type": "string"})))
         .collect();
-    schemars::Schema::try_from(json!({
+    json!({
         "type": "object",
         "properties": properties,
         "required": keys,
         "additionalProperties": false,
-    }))
-    .context("the answer's schema isn't valid")
+    })
+}
+
+/// An object with a string for each of `keys`. Every property is required,
+/// so rig's rewrite toward strict mode leaves it as it is.
+fn schema(keys: &[String]) -> Result<schemars::Schema> {
+    schemars::Schema::try_from(schema_value(keys)).context("the answer's schema isn't valid")
+}
+
+/// Parses a JSON response against `keys` and applies corruption/mojibake checks.
+pub(super) fn parse_and_sanitize(
+    answer: &str,
+    keys: &[String],
+    sources: &[String],
+) -> Result<Vec<String>> {
+    let raw = answers(answer, keys)?;
+    sanitize_translations(keys, sources, raw)
 }
 
 /// The translation for each of `keys` in `answer`, which must hold exactly
@@ -602,10 +627,37 @@ fn answers(answer: &str, keys: &[String]) -> Result<Vec<String>> {
 fn is_cp1252_mojibake_trail(ch: char) -> bool {
     matches!(
         ch,
-        '\u{0080}'..='\u{00BF}'
-            | '€' | '‚' | 'ƒ' | '„' | '…' | '†' | '‡' | 'ˆ' | '‰' | 'Š' | '‹'
-            | 'Œ' | 'Ž' | '‘' | '’' | '“' | '”' | '•' | '–' | '—' | '˜' | '™'
-            | 'š' | '›' | 'œ' | 'ž' | 'Ÿ' | 'Â' | 'Æ'
+        '\u{0080}'
+            ..='\u{00BF}'
+                | '€'
+                | '‚'
+                | 'ƒ'
+                | '„'
+                | '…'
+                | '†'
+                | '‡'
+                | 'ˆ'
+                | '‰'
+                | 'Š'
+                | '‹'
+                | 'Œ'
+                | 'Ž'
+                | '‘'
+                | '’'
+                | '“'
+                | '”'
+                | '•'
+                | '–'
+                | '—'
+                | '˜'
+                | '™'
+                | 'š'
+                | '›'
+                | 'œ'
+                | 'ž'
+                | 'Ÿ'
+                | 'Â'
+                | 'Æ'
     )
 }
 
@@ -637,12 +689,39 @@ pub(super) fn is_mojibake_output(text: &str) -> bool {
             'Â' if is_cp1252_mojibake_trail(b) => true,
             'â' if matches!(
                 b,
-                '€' | '‚' | '„' | '†' | '‡' | 'ˆ' | '‰' | 'Š' | '‹' | 'Œ' | 'Ž'
-                    | '‘' | '’' | '“' | '”' | '•' | '–' | '—' | '˜' | '™' | 'š'
-                    | '›' | 'œ' | 'ž' | 'Ÿ' | '\u{0080}'..='\u{00BF}'
+                '€' | '‚'
+                    | '„'
+                    | '†'
+                    | '‡'
+                    | 'ˆ'
+                    | '‰'
+                    | 'Š'
+                    | '‹'
+                    | 'Œ'
+                    | 'Ž'
+                    | '‘'
+                    | '’'
+                    | '“'
+                    | '”'
+                    | '•'
+                    | '–'
+                    | '—'
+                    | '˜'
+                    | '™'
+                    | 'š'
+                    | '›'
+                    | 'œ'
+                    | 'ž'
+                    | 'Ÿ'
+                    | '\u{0080}'..='\u{00BF}'
             ) =>
             {
-                if matches!(b, '€' | '‚') && chars.get(i + 2).copied().is_some_and(is_cp1252_mojibake_trail) {
+                if matches!(b, '€' | '‚')
+                    && chars
+                        .get(i + 2)
+                        .copied()
+                        .is_some_and(is_cp1252_mojibake_trail)
+                {
                     strong_cjk_mojibake = true;
                 }
                 true
@@ -665,9 +744,12 @@ pub(super) fn is_mojibake_output(text: &str) -> bool {
         return true;
     }
     if pairs == 1 && (strong_cjk_mojibake || replacement_count >= 1) {
-        let has_glitch = chars
-            .iter()
-            .any(|&c| matches!(c, '◆' | '■' | '▲' | '▼' | '?' | '%' | '@' | '→' | '\u{FFFD}'));
+        let has_glitch = chars.iter().any(|&c| {
+            matches!(
+                c,
+                '◆' | '■' | '▲' | '▼' | '?' | '%' | '@' | '→' | '\u{FFFD}'
+            )
+        });
         if has_glitch {
             return true;
         }
@@ -683,7 +765,10 @@ fn is_cjk(ch: char) -> bool {
 }
 
 fn is_glitch_symbol(ch: char) -> bool {
-    matches!(ch, '?' | '◆' | '■' | '▲' | '▼' | '%' | '@' | '→' | '←' | '\u{FFFD}')
+    matches!(
+        ch,
+        '?' | '◆' | '■' | '▲' | '▼' | '%' | '@' | '→' | '←' | '\u{FFFD}'
+    )
 }
 
 /// Whether `text` is intentionally corrupted / Shift-JIS horror mojibake
@@ -717,7 +802,10 @@ pub(super) fn is_corrupted_source(text: &str) -> bool {
         if idx == 0 && matches!(ch, '■' | '◆') {
             continue;
         }
-        if idx + 1 == chars.len() && ch == '?' && chars.len() > 1 && !is_glitch_symbol(chars[idx - 1])
+        if idx + 1 == chars.len()
+            && ch == '?'
+            && chars.len() > 1
+            && !is_glitch_symbol(chars[idx - 1])
         {
             continue;
         }
@@ -1026,13 +1114,12 @@ mod tests {
         assert!(!is_mojibake_output(
             "São Paulo café naïve résumé über — Oh! Hina-chan!"
         ));
-        assert!(!is_mojibake_output(
-            "■Original novel Vol. 2 releases 8/7!"
-        ));
+        assert!(!is_mojibake_output("■Original novel Vol. 2 releases 8/7!"));
     }
 
     #[tokio::test]
-    async fn corrupted_mojibake_bubbles_stay_untouched_and_unexpected_mojibake_retries() -> Result<()> {
+    async fn corrupted_mojibake_bubbles_stay_untouched_and_unexpected_mojibake_retries()
+    -> Result<()> {
         let corrupted = "練雁セ?◆練帳?ゆ■纏?▲練イ雲キ練」練濫".to_owned();
         let short_corrupted = "に入蟲ォ練ェ腕怜?".to_owned();
         let normal = "あ!姫奈ちゃん".to_owned();
@@ -1059,7 +1146,10 @@ mod tests {
         )
         .take(&mut Conversation::default(), &[], &mock.clone().erase())
         .await?;
-        assert_eq!(answer, [corrupted, short_corrupted, "Oh! Hina-chan!".to_owned()]);
+        assert_eq!(
+            answer,
+            [corrupted, short_corrupted, "Oh! Hina-chan!".to_owned()]
+        );
         assert_eq!(mock.requests().len(), 2);
         Ok(())
     }

@@ -199,6 +199,83 @@ fn transport_for(
     }
 }
 
+/// Target endpoint resolved for `gcp.gemini` (which may route `AQ.` keys or
+/// `cloud-platform` OAuth sign-ins through Vertex AI).
+pub(super) enum ResolvedGeminiTarget {
+    VertexExpress {
+        host: String,
+        api_key: String,
+    },
+    VertexOAuth {
+        host: String,
+        project: String,
+        http: Http,
+    },
+    GenerativeLanguage {
+        base_url: String,
+        api_key: Option<String>,
+        http: Http,
+    },
+}
+
+/// Resolves the live endpoint and credentials for `gcp.gemini` (reusing the
+/// cached Vertex Express / Vertex OAuth auto-detection).
+pub(super) async fn resolve_target(
+    endpoint: Option<&Endpoint>,
+) -> Result<Option<ResolvedGeminiTarget>> {
+    let Some(credential) = load_credential(PROVIDER_NAME).await? else {
+        return Ok(None);
+    };
+    let base_url = base_url_of(endpoint);
+    if base_url.is_none()
+        && let GoogleCredential::ApiKey(key) = &credential
+        && key.starts_with("AQ.")
+        && resolve_aq_endpoint(key, BASE_URL, VERTEX_EXPRESS_HOST).await
+            == ApiKeyEndpoint::VertexExpress
+    {
+        return Ok(Some(ResolvedGeminiTarget::VertexExpress {
+            host: VERTEX_EXPRESS_HOST.to_owned(),
+            api_key: key.clone(),
+        }));
+    }
+    if base_url.is_none()
+        && let Some(identity) = oauth_identity(&credential)
+    {
+        match cached_oauth_endpoint(&identity).await {
+            Some(OAuthEndpoint::VertexProject(project)) => {
+                let http = Http::signed_in(Bearer::new(identity, Some(project.clone())));
+                return Ok(Some(ResolvedGeminiTarget::VertexOAuth {
+                    host: VERTEX_EXPRESS_HOST.to_owned(),
+                    project,
+                    http,
+                }));
+            }
+            Some(OAuthEndpoint::GenerativeLanguage) => {}
+            None => {
+                let (_, gl_http) = transport_for(credential.clone(), endpoint);
+                if probe_count_tokens(&gl_http, None, &format!("{BASE_URL}/v1beta/models")).await {
+                    cache_oauth_endpoint(&identity, OAuthEndpoint::GenerativeLanguage).await;
+                } else if let Some(project) =
+                    resolve_vertex_oauth_project(&identity, endpoint, VERTEX_EXPRESS_HOST).await
+                {
+                    let http = Http::signed_in(Bearer::new(identity, Some(project.clone())));
+                    return Ok(Some(ResolvedGeminiTarget::VertexOAuth {
+                        host: VERTEX_EXPRESS_HOST.to_owned(),
+                        project,
+                        http,
+                    }));
+                }
+            }
+        }
+    }
+    let (api_key, http) = transport_for(credential, endpoint);
+    Ok(Some(ResolvedGeminiTarget::GenerativeLanguage {
+        base_url: base_url.unwrap_or_else(|| BASE_URL.to_owned()),
+        api_key,
+        http,
+    }))
+}
+
 /// Connects to Google Gemini model `id` using the stored API key, service
 /// account, or Google sign-in.
 pub(super) async fn connect(id: &str, endpoint: Option<&Endpoint>) -> Result<DynModel<Completion>> {

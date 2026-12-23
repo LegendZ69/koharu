@@ -84,7 +84,7 @@ pub fn answers(model: &DynModel<Completion>, schema: schemars::Schema) -> AgentB
 /// `responseJsonSchema`. Large multi-page translation batches can carry
 /// hundreds of keys (`p001_01`..), which exceeds Gemini's constrained-decoding
 /// state limit (`INVALID_ARGUMENT: too many states for serving`).
-const GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES: usize = 64;
+pub const GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES: usize = 64;
 
 fn schema_property_count(schema: &schemars::Schema) -> usize {
     schema

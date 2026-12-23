@@ -746,7 +746,8 @@
           "auto": "Auto",
           "custom": "Custom",
           "halving": "Halving",
-          "single": "Single page"
+          "single": "Single page",
+          "vertex_batch": "Vertex AI Batch"
         },
         "batchPages": "Pages per request",
         "batching": "Batching",
@@ -780,6 +781,8 @@
       "location": "Location",
       "optional": "Optional",
       "projectId": "Project ID",
+      "batchBucket": "Batch GCS bucket",
+      "batchBucketPlaceholder": "gs://my-bucket/koharu (optional)",
       "vertexCredentialPlaceholder": "API key, service account, or OAuth / ADC JSON",
       "vertexHint": "Sign in with Google (OAuth client JSON or gcloud ADC), use a service account JSON for Gemini, Claude, and DeepSeek, or an Express Mode API key for Gemini.",
       "googleCredentialPlaceholder": "API key or Google OAuth / ADC JSON",
@@ -853,11 +856,15 @@
       "batchingMode": "Batching mode",
       "batchingModeDescriptions": {
         "single": "Translate one page per request.",
-        "auto": "Choose batch size automatically from model context.",
+        "auto": "Size batches from each provider's official limits and token-counting API.",
         "halving": "Start with larger batches and split if a request fails.",
         "all": "Send all selected pages in one request, halving on failure.",
-        "custom": "Send a fixed number of pages per request."
+        "custom": "Send a fixed number of pages per request.",
+        "vertex_batch": "Run an asynchronous Google Cloud Vertex AI Batch Inference job over Cloud Storage (50% token discount)."
       },
+      "vertexBatchBucket": "Cloud Storage bucket",
+      "vertexBatchBucketDescription": "GCS bucket or prefix (`gs://bucket/prefix`) used for Vertex AI Batch Inference JSONL input and output.",
+      "vertexBatchNeedsVertexModel": "Select a Google Vertex AI model (`vertexai/…`) with a service account or Google sign-in to run Batch Inference jobs.",
       "prompts": "Prompts",
       "promptsDescription": "Target language and built-in system prompts (read-only).",
       "systemPrompt": "Single-page system prompt",

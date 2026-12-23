@@ -27,7 +27,9 @@ use icu_experimental::displaynames::{
 use icu_locale::LocaleExpander;
 use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
 use koharu_llm::{
-    GenerationSettings, SafetyFilter,
+    AutoBatchPolicy, DEFAULT_AUTO_MAX_TEXTS, GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES,
+    GenerationSettings, SafetyFilter, TokenCountRequest, VertexBatchItem, VertexBatchItemOutcome,
+    VertexBatchOptions, VertexBatchRunResult,
     rig::{
         completion::{Message, Reasoning},
         driver::DynModel,
@@ -53,7 +55,8 @@ pub enum Batching {
     /// One page per request (default).
     #[default]
     Single,
-    /// Sized to fit the model's context window, halving on overflow or cut-off.
+    /// Sized from each provider's official limits and live token-counting API,
+    /// halving on overflow or cut-off.
     Auto,
     /// All ready pages together, halving on overflow or cut-off down to one page.
     Halving,
@@ -61,6 +64,9 @@ pub enum Batching {
     All,
     /// Fixed number of pages per request.
     Custom { pages: u32 },
+    /// Asynchronous Google Cloud Vertex AI Batch Inference job over Cloud Storage
+    /// (50% token discount, up to 200,000 requests / 1 GB JSONL per job).
+    VertexBatch,
 }
 
 /// Pages packed per rolling chunk when streaming `Batching::Auto` while
@@ -72,7 +78,7 @@ impl Batching {
         match self {
             Self::Single => 1,
             Self::Custom { pages } => pages.max(1) as usize,
-            Self::Auto | Self::Halving | Self::All => usize::MAX,
+            Self::Auto | Self::Halving | Self::All | Self::VertexBatch => usize::MAX,
         }
     }
 
@@ -83,7 +89,9 @@ impl Batching {
             Self::Single => 1,
             Self::Auto => AUTO_STREAM_PAGES,
             Self::Custom { pages } => pages.max(1) as usize,
-            Self::Halving | Self::All => usize::MAX,
+            // Wait for all OCR to finish so Halving / All / VertexBatch submit
+            // one combined job (per Vertex AI Batch Inference best practices).
+            Self::Halving | Self::All | Self::VertexBatch => usize::MAX,
         }
     }
 
@@ -92,10 +100,15 @@ impl Batching {
     }
 }
 
-/// Conservative image token cost per page at `SIGHT` px when packing `Auto` batches.
-const AUTO_IMAGE_TOKENS: u64 = 1200;
-/// Cap on text entries packed into a single `Auto` request to avoid output truncation.
-pub(crate) const AUTO_MAX_TEXTS: usize = 200;
+/// Fallback cap on text entries per `Auto` request when no provider policy is available.
+pub(crate) const AUTO_MAX_TEXTS: usize = DEFAULT_AUTO_MAX_TEXTS;
+
+/// Returns the provider-specific text dispatch threshold for `Batching::Auto`
+/// while OCR is still streaming pages.
+pub(crate) fn auto_stream_max_texts(config: &TranslatorConfig) -> usize {
+    koharu_llm::auto_batch_policy_for_reference(&config.model, config.reasoning, &config.generation)
+        .map_or(AUTO_MAX_TEXTS, |policy| policy.max_texts_per_request)
+}
 
 /// Built-in system prompt for translating a single page (`{target}` is replaced with the language name).
 pub const DEFAULT_SYSTEM_PROMPT: &str = "Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.";
@@ -165,13 +178,21 @@ fn target<'de, D: Deserializer<'de>>(deserializer: D) -> Result<LanguageIdentifi
     Ok(target)
 }
 
+/// A thumbnail of a page encoded as base64 JPEG alongside its resized pixel
+/// dimensions (needed for exact provider image-token calculations).
+struct PageImage {
+    base64: String,
+    width: u32,
+    height: u32,
+}
+
 /// A page's texts, the page as a JPEG in base 64 when the model sees it, and
 /// the pages before it.
 struct Page {
     /// Each block and its source's language.
     blocks: Vec<(LayerId, LanguageIdentifier)>,
     texts: Vec<String>,
-    image: Option<String>,
+    image: Option<PageImage>,
     history: Vec<Exchange>,
 }
 
@@ -206,6 +227,10 @@ pub(crate) async fn translate(
     if loaded.is_empty() {
         return Ok(());
     }
+    let single_sys = system(&translator)?;
+    if translator.batching == Batching::VertexBatch {
+        return translate_vertex_batch(task, &loaded, &translator, &single_sys).await;
+    }
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
         // A local model loads on the GPU thread, which only hands it over:
@@ -231,7 +256,6 @@ pub(crate) async fn translate(
         };
         (!out.is_empty()).then_some(out)
     };
-    let single_sys = system(&translator)?;
     if loaded.len() == 1 {
         let (member, page) = loaded.into_iter().next().expect("one page");
         let batch_id = Task::next_batch_id();
@@ -243,7 +267,7 @@ pub(crate) async fn translate(
             single_sys,
             target_lang(&translator.target),
             &page.texts,
-            page.image.as_deref(),
+            page.image.as_ref().map(|img| img.base64.as_str()),
             translator.reasoning,
             translator.generation.clone(),
             translator.safety_filter,
@@ -307,11 +331,24 @@ pub(crate) async fn translate(
     }
 
     let batch_sys = batch_system(&translator)?;
+    let cancel = loaded[0].0.cancel.clone();
     let mut queue: VecDeque<Vec<usize>> = match translator.batching {
-        Batching::Auto => auto_chunks(&loaded, &model, &batch_sys),
+        Batching::Auto => {
+            let packed = auto_chunks(
+                &loaded,
+                &model,
+                conversation,
+                &translator,
+                &single_sys,
+                &batch_sys,
+            );
+            tokio::select! {
+                chunks = packed => chunks,
+                () = cancel.cancelled() => return Err(Stopped.into()),
+            }
+        }
         _ => VecDeque::from([(0..loaded.len()).collect()]),
     };
-    let cancel = loaded[0].0.cancel.clone();
 
     while let Some(mut chunk) = queue.pop_front() {
         if cancel.is_cancelled() {
@@ -337,7 +374,7 @@ pub(crate) async fn translate(
                 single_sys.clone(),
                 target_lang(&translator.target),
                 &page.texts,
-                page.image.as_deref(),
+                page.image.as_ref().map(|img| img.base64.as_str()),
                 translator.reasoning,
                 translator.generation.clone(),
                 translator.safety_filter,
@@ -428,7 +465,10 @@ pub(crate) async fn translate(
             .iter()
             .map(|&idx| {
                 let page = &loaded[idx].1;
-                (page.texts.as_slice(), page.image.as_deref())
+                (
+                    page.texts.as_slice(),
+                    page.image.as_ref().map(|img| img.base64.as_str()),
+                )
             })
             .collect();
         let total_texts: usize = batch_inputs.iter().map(|(texts, _)| texts.len()).sum();
@@ -618,58 +658,621 @@ async fn take_turn(
     .await
 }
 
-/// Packs pages greedily for `Batching::Auto` using the model's context window
-/// and a conservative cap on total texts per request.
-fn auto_chunks(
+/// Runs an asynchronous Google Cloud Vertex AI Batch Inference job over Cloud
+/// Storage JSONL for all pages in `loaded`, committing each succeeded page as
+/// its own undo step while isolating per-row errors.
+async fn translate_vertex_batch(
+    task: &Task,
     loaded: &[(Member, Page)],
-    model: &DynModel<Completion>,
-    system_prompt: &str,
-) -> VecDeque<Vec<usize>> {
-    let spec = model.spec();
-    let supports_image = spec.is_some_and(|spec| spec.input.image);
-    let system_tokens = estimate_message_tokens(&Message::System {
-        content: system_prompt.to_owned(),
-    });
-    let token_budget = spec
-        .and_then(|spec| spec.input_limit())
-        .map(|limit| u64::from(limit).saturating_sub(system_tokens) / 2);
-    let page_costs: Vec<(u64, usize)> = loaded
+    translator: &TranslatorConfig,
+    single_sys: &str,
+) -> Result<()> {
+    let policy = koharu_llm::auto_batch_policy_for_reference(
+        &translator.model,
+        translator.reasoning,
+        &translator.generation,
+    );
+    let supports_image = policy.as_ref().is_none_or(|p| p.supports_image);
+    let page_width = loaded.len().max(1).to_string().len().max(4);
+    let items: Vec<VertexBatchItem> = loaded
         .iter()
-        .map(|(_, page)| {
-            let keys = turn::keys(page.texts.len());
-            let text_tokens =
-                estimate_message_tokens(&Message::user(turn::numbered(&keys, &page.texts)));
-            let image_tokens = if supports_image && page.image.is_some() {
-                AUTO_IMAGE_TOKENS
-            } else {
-                0
-            };
-            (text_tokens + image_tokens, page.texts.len())
+        .enumerate()
+        .map(|(idx, (_, page))| {
+            let keys = turn::batch_item_keys(idx + 1, page_width, page.texts.len());
+            let prompt = turn::numbered(&keys, &page.texts);
+            let response_schema = (keys.len() <= GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES)
+                .then(|| turn::schema_value(&keys));
+            let image_base64 = supports_image
+                .then(|| page.image.as_ref().map(|img| img.base64.clone()))
+                .flatten();
+            VertexBatchItem {
+                id: format!("page-{idx}"),
+                keys,
+                system: single_sys.to_owned(),
+                prompt,
+                image_base64,
+                response_schema,
+            }
         })
         .collect();
-    pack_chunks(&page_costs, token_budget, AUTO_MAX_TEXTS)
+
+    let batch_members: Vec<&Member> = loaded.iter().map(|(m, _)| m).collect();
+    let batch_id = Task::next_batch_id();
+    let batch_started = Instant::now();
+    let queue_wait_ms = loaded[0].0.metrics.queue_wait_ms.load(Ordering::Relaxed);
+    task.emit_batch_started(batch_id, &batch_members, &translator.model);
+    task.started(&batch_members);
+
+    let run_id = loaded[0].0.run;
+    let stage = task.stage;
+    let events = task.events.clone();
+    let page_ids: Vec<PageId> = batch_members.iter().map(|m| m.page).collect();
+    let cancel = loaded[0].0.cancel.clone();
+    let options = VertexBatchOptions {
+        model_reference: translator.model.clone(),
+        reasoning: translator.reasoning,
+        generation: translator.generation.clone(),
+        safety_filter: translator.safety_filter,
+        max_output_tokens: policy.as_ref().and_then(|p| p.output_token_limit),
+    };
+
+    let inf_started = Instant::now();
+    let mut poll_attempt: u32 = 0;
+    let batch_result = koharu_llm::run_vertex_batch(
+        &options,
+        &items,
+        move |progress| {
+            poll_attempt = poll_attempt.saturating_add(1);
+            let wait_ms = progress.poll_wait.as_millis().min(u64::MAX as u128) as u64;
+            let reason = format!(
+                "Vertex AI Batch ({}) — {}/{} done",
+                progress.state, progress.completed, progress.total
+            );
+            events.send(Event::StageRetrying {
+                run: run_id,
+                stage,
+                batch_id: Some(batch_id),
+                pages: page_ids.clone(),
+                attempt: poll_attempt,
+                status: None,
+                retry_at_ms: now_ms().saturating_add(wait_ms),
+                wait_ms,
+                reason,
+            });
+        },
+        cancel.cancelled(),
+    )
+    .await;
+    let inf_ms = inf_started.elapsed().as_millis() as u64;
+    let batch_elapsed_ms = batch_started.elapsed().as_millis() as u64;
+
+    match batch_result {
+        Ok(VertexBatchRunResult::Cancelled { .. }) => {
+            task.emit_batch_finished(
+                batch_id,
+                &batch_members,
+                batch_elapsed_ms,
+                queue_wait_ms,
+                None,
+                false,
+            );
+            Err(Stopped.into())
+        }
+        Err(error) => {
+            for (pos, (member, _)) in loaded.iter().enumerate() {
+                member
+                    .metrics
+                    .set_elapsed_ms(amortize(batch_elapsed_ms, loaded.len(), pos));
+            }
+            task.emit_batch_finished(
+                batch_id,
+                &batch_members,
+                batch_elapsed_ms,
+                queue_wait_ms,
+                None,
+                false,
+            );
+            Err(error)
+        }
+        Ok(VertexBatchRunResult::Completed { outcomes, .. }) => {
+            let mut total_tokens = TokenUsage::default();
+            for (pos, ((member, page), (item, outcome))) in
+                loaded.iter().zip(items.iter().zip(outcomes)).enumerate()
+            {
+                member
+                    .metrics
+                    .set_elapsed_ms(amortize(batch_elapsed_ms, loaded.len(), pos));
+                member
+                    .metrics
+                    .set_inference_ms(amortize(inf_ms, loaded.len(), pos));
+                match outcome {
+                    VertexBatchItemOutcome::Ok { text, usage } => {
+                        let page_tokens = TokenUsage {
+                            input: usage.input_tokens.unwrap_or(0),
+                            output: usage.output_tokens.unwrap_or(0),
+                            cached: usage.cached_input_tokens.unwrap_or(0),
+                        };
+                        if !page_tokens.is_empty() {
+                            member.metrics.set_tokens(page_tokens);
+                            total_tokens.add(page_tokens);
+                        }
+                        match turn::parse_and_sanitize(&text, &item.keys, &page.texts) {
+                            Ok(translations) => {
+                                commit_page(member, &page.blocks, translations, translator).await?;
+                                task.complete_member(member, None);
+                            }
+                            Err(err) => {
+                                task.complete_member(
+                                    member,
+                                    Some(format!("{} failed: {err:#}", Stage::Translate)),
+                                );
+                            }
+                        }
+                    }
+                    VertexBatchItemOutcome::Failed(reason) => {
+                        task.complete_member(
+                            member,
+                            Some(format!("{} failed: {reason}", Stage::Translate)),
+                        );
+                    }
+                }
+            }
+            task.emit_batch_finished(
+                batch_id,
+                &batch_members,
+                batch_elapsed_ms,
+                queue_wait_ms,
+                (!total_tokens.is_empty()).then_some(total_tokens),
+                false,
+            );
+            Ok(())
+        }
+    }
 }
 
-fn pack_chunks(
-    page_costs: &[(u64, usize)],
-    token_budget: Option<u64>,
+/// Per-page resource cost computed against the active provider's official [`AutoBatchPolicy`].
+#[derive(Clone, Copy, Debug)]
+struct PageAutoCost {
+    local_input_tokens: u64,
+    estimated_output_tokens: u64,
+    texts: usize,
+    images: usize,
+    payload_bytes: usize,
+}
+
+/// Packs pages for `Batching::Auto` strictly following the active provider's
+/// official documentation (context window, unified vs separate input+output,
+/// single-turn output & thinking reserve, official image tokens & image count,
+/// inline request payload bytes, native structured-output schema bounds,
+/// conversation history, and live free provider token counting via `:countTokens`
+/// / `count-tokens:rawPredict` / `/v1/messages/count_tokens` /
+/// `/v1/responses/input_tokens`).
+async fn auto_chunks(
+    loaded: &[(Member, Page)],
+    model: &DynModel<Completion>,
+    conversation: &Conversation,
+    translator: &TranslatorConfig,
+    single_sys: &str,
+    batch_sys: &str,
+) -> VecDeque<Vec<usize>> {
+    let policy = model
+        .spec()
+        .map(|spec| {
+            koharu_llm::auto_batch_policy(spec, translator.reasoning, &translator.generation)
+        })
+        .or_else(|| {
+            koharu_llm::auto_batch_policy_for_reference(
+                &translator.model,
+                translator.reasoning,
+                &translator.generation,
+            )
+        });
+    let Some(policy) = policy else {
+        // Completely unknown model without spec: fall back to safe local packing.
+        let system_tokens = estimate_message_tokens(&Message::System {
+            content: batch_sys.to_owned(),
+        });
+        let costs: Vec<PageAutoCost> = loaded
+            .iter()
+            .map(|(_, page)| {
+                let keys = turn::keys(page.texts.len());
+                let body = turn::numbered(&keys, &page.texts);
+                let text_tokens = estimate_message_tokens(&Message::user(&body));
+                let image_tokens = if page.image.is_some() { 1_120 } else { 0 };
+                let payload_bytes =
+                    body.len() + page.image.as_ref().map_or(0, |img| img.base64.len()) + 256;
+                PageAutoCost {
+                    local_input_tokens: text_tokens + image_tokens,
+                    estimated_output_tokens: (page.texts.len() as u64).saturating_mul(32),
+                    texts: page.texts.len(),
+                    images: usize::from(page.image.is_some()),
+                    payload_bytes,
+                }
+            })
+            .collect();
+        return pack_chunks_fallback(&costs, system_tokens, AUTO_MAX_TEXTS);
+    };
+
+    let page_costs: Vec<PageAutoCost> = loaded
+        .iter()
+        .map(|(_, page)| page_auto_cost(page, &policy))
+        .collect();
+
+    let first_history = loaded
+        .first()
+        .map(|(_, page)| page.history.as_slice())
+        .unwrap_or(&[]);
+    let history_window = conversation.window(first_history, 0, model);
+    let history_tokens: u64 = history_window
+        .iter()
+        .map(|ex| {
+            ex.texts
+                .iter()
+                .chain(&ex.translations)
+                .map(|s| policy.estimate_text_tokens(s).saturating_add(8))
+                .sum::<u64>()
+        })
+        .sum();
+    let history_messages: Vec<Message> = history_window
+        .iter()
+        .flat_map(|ex| ex.messages.iter().cloned())
+        .collect();
+    let system_tokens = policy.estimate_text_tokens(batch_sys);
+
+    if !policy.supports_remote_token_count {
+        return pack_chunks_with_policy(&page_costs, &policy, system_tokens, history_tokens);
+    }
+
+    // Provider supports a free token-counting API (Vertex AI `:countTokens`,
+    // Vertex AI Claude `count-tokens:rawPredict`, Gemini Developer API `:countTokens`,
+    // Anthropic `/v1/messages/count_tokens`, OpenAI `/v1/responses/input_tokens`).
+    // Pack chunk by chunk, measuring each candidate with the live server tokenizer
+    // so every batch strictly obeys the provider's exact token limits.
+    let mut chunks = VecDeque::new();
+    let mut cursor = 0usize;
+    let mut remote_available = true;
+    while cursor < loaded.len() {
+        let mut chunk_end = next_local_chunk_end(
+            &page_costs,
+            cursor,
+            &policy,
+            system_tokens,
+            history_tokens,
+            false,
+        );
+        if remote_available {
+            let chunk_indices: Vec<usize> = (cursor..chunk_end).collect();
+            let chunk_output: u64 = chunk_indices
+                .iter()
+                .map(|&i| page_costs[i].estimated_output_tokens)
+                .sum();
+            let max_input = policy.max_input_tokens(chunk_output);
+            match count_chunk_tokens_remote(
+                loaded,
+                &chunk_indices,
+                model,
+                &policy,
+                translator,
+                single_sys,
+                batch_sys,
+                &history_messages,
+            )
+            .await
+            {
+                Ok(Some(counted)) => {
+                    tracing::debug!(
+                        model = %translator.model,
+                        pages = chunk_indices.len(),
+                        counted_tokens = counted,
+                        max_input,
+                        "measured Auto batch with provider countTokens API"
+                    );
+                    if let Some(budget) = max_input
+                        && counted > budget
+                        && chunk_indices.len() > 1
+                    {
+                        // Binary-search the largest prefix that fits strictly within
+                        // the provider's exact token budget.
+                        let mut lo = 1usize;
+                        let mut hi = chunk_indices.len() - 1;
+                        let mut best = 1usize;
+                        while lo <= hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let probe: Vec<usize> = (cursor..cursor + mid).collect();
+                            let probe_out: u64 = probe
+                                .iter()
+                                .map(|&i| page_costs[i].estimated_output_tokens)
+                                .sum();
+                            let probe_budget = policy.max_input_tokens(probe_out).unwrap_or(budget);
+                            match count_chunk_tokens_remote(
+                                loaded,
+                                &probe,
+                                model,
+                                &policy,
+                                translator,
+                                single_sys,
+                                batch_sys,
+                                &history_messages,
+                            )
+                            .await
+                            {
+                                Ok(Some(tokens)) if tokens <= probe_budget => {
+                                    best = mid;
+                                    lo = mid + 1;
+                                }
+                                Ok(Some(_)) => {
+                                    if mid <= 1 {
+                                        break;
+                                    }
+                                    hi = mid - 1;
+                                }
+                                _ => {
+                                    remote_available = false;
+                                    break;
+                                }
+                            }
+                        }
+                        chunk_end = cursor + best;
+                    } else if let Some(budget) = max_input
+                        && counted < budget
+                        && chunk_end < loaded.len()
+                    {
+                        // If local packing stopped only because of our conservative
+                        // local input-token estimate (while still under hard image,
+                        // schema, output, and payload limits), allow growing up to
+                        // the hard limits and verifying with `:countTokens`.
+                        let hard_end = next_local_chunk_end(
+                            &page_costs,
+                            cursor,
+                            &policy,
+                            system_tokens,
+                            history_tokens,
+                            true,
+                        );
+                        if hard_end > chunk_end {
+                            let mut lo = chunk_end + 1;
+                            let mut hi = hard_end;
+                            while lo <= hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let probe: Vec<usize> = (cursor..mid).collect();
+                                let probe_out: u64 = probe
+                                    .iter()
+                                    .map(|&i| page_costs[i].estimated_output_tokens)
+                                    .sum();
+                                let probe_budget =
+                                    policy.max_input_tokens(probe_out).unwrap_or(budget);
+                                match count_chunk_tokens_remote(
+                                    loaded,
+                                    &probe,
+                                    model,
+                                    &policy,
+                                    translator,
+                                    single_sys,
+                                    batch_sys,
+                                    &history_messages,
+                                )
+                                .await
+                                {
+                                    Ok(Some(tokens)) if tokens <= probe_budget => {
+                                        chunk_end = mid;
+                                        lo = mid + 1;
+                                    }
+                                    Ok(Some(_)) => {
+                                        if mid <= chunk_end + 1 {
+                                            break;
+                                        }
+                                        hi = mid - 1;
+                                    }
+                                    _ => {
+                                        remote_available = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    remote_available = false;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        model = %translator.model,
+                        error = %error,
+                        "provider countTokens unavailable; falling back to official local limits"
+                    );
+                    remote_available = false;
+                }
+            }
+        }
+        chunks.push_back((cursor..chunk_end).collect());
+        cursor = chunk_end;
+    }
+    chunks
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn count_chunk_tokens_remote(
+    loaded: &[(Member, Page)],
+    chunk: &[usize],
+    model: &DynModel<Completion>,
+    policy: &AutoBatchPolicy,
+    translator: &TranslatorConfig,
+    single_sys: &str,
+    batch_sys: &str,
+    history_messages: &[Message],
+) -> Result<Option<u64>> {
+    let (system, user, keys) = if chunk.len() == 1 {
+        let page = &loaded[chunk[0]].1;
+        let turn = Turn::new(
+            single_sys.to_owned(),
+            target_lang(&translator.target),
+            &page.texts,
+            page.image.as_ref().map(|img| img.base64.as_str()),
+            translator.reasoning,
+            translator.generation.clone(),
+            translator.safety_filter,
+        );
+        (
+            single_sys,
+            turn.message(model),
+            turn::keys(page.texts.len()),
+        )
+    } else {
+        let batch_inputs: Vec<(&[String], Option<&str>)> = chunk
+            .iter()
+            .map(|&idx| {
+                let page = &loaded[idx].1;
+                (
+                    page.texts.as_slice(),
+                    page.image.as_ref().map(|img| img.base64.as_str()),
+                )
+            })
+            .collect();
+        let counts: Vec<usize> = batch_inputs.iter().map(|(t, _)| t.len()).collect();
+        let turn = Turn::new_batch(
+            batch_sys.to_owned(),
+            target_lang(&translator.target),
+            &batch_inputs,
+            translator.reasoning,
+            translator.generation.clone(),
+            translator.safety_filter,
+        );
+        (batch_sys, turn.message(model), turn::batch_keys(&counts))
+    };
+    let schema = (policy.enforces_native_schema_cap
+        && keys.len() <= GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES)
+        .then(|| turn::schema_value(&keys));
+    let req = TokenCountRequest {
+        system,
+        history: history_messages,
+        user: &user,
+        response_schema: schema.as_ref(),
+    };
+    koharu_llm::count_tokens(&translator.model, &req).await
+}
+
+fn page_auto_cost(page: &Page, policy: &AutoBatchPolicy) -> PageAutoCost {
+    let keys = turn::keys(page.texts.len());
+    let body = turn::numbered(&keys, &page.texts);
+    let text_tokens = policy.estimate_text_tokens(&body).saturating_add(12);
+    let (image_tokens, images, image_bytes) = match &page.image {
+        Some(img) if policy.supports_image => (
+            policy.image_tokens.estimate(img.width, img.height),
+            1,
+            img.base64.len() + 128,
+        ),
+        _ => (0, 0, 0),
+    };
+    PageAutoCost {
+        local_input_tokens: text_tokens.saturating_add(image_tokens),
+        estimated_output_tokens: policy.estimate_output_tokens(&page.texts),
+        texts: page.texts.len(),
+        images,
+        payload_bytes: body.len().saturating_add(image_bytes).saturating_add(128),
+    }
+}
+
+/// Computes the exclusive end index of the next chunk starting at `start` under
+/// `policy`. When `ignore_local_input_tokens` is `true`, only hard structural
+/// limits (texts/schema, image count, payload bytes, output/thinking tokens) are
+/// checked so live remote `:countTokens` can determine the exact input-token fit.
+fn next_local_chunk_end(
+    page_costs: &[PageAutoCost],
+    start: usize,
+    policy: &AutoBatchPolicy,
+    system_tokens: u64,
+    history_tokens: u64,
+    ignore_local_input_tokens: bool,
+) -> usize {
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut texts = 0usize;
+    let mut images = 0usize;
+    let mut payload_bytes = 2_048usize; // JSON envelope + system instruction overhead
+    let mut count = 0usize;
+
+    for cost in &page_costs[start..] {
+        let next_pages = count + 1;
+        let next_texts = texts.saturating_add(cost.texts);
+        let next_images = images.saturating_add(cost.images);
+        let next_bytes = payload_bytes.saturating_add(cost.payload_bytes);
+        let next_output = output_tokens.saturating_add(cost.estimated_output_tokens);
+        let next_input = input_tokens.saturating_add(cost.local_input_tokens);
+        let schema_tokens = if policy.enforces_native_schema_cap {
+            policy.estimate_schema_tokens(next_texts)
+        } else {
+            0
+        };
+        let total_input = system_tokens
+            .saturating_add(history_tokens)
+            .saturating_add(schema_tokens)
+            .saturating_add(next_input);
+
+        let over_texts = next_texts > policy.max_texts_per_request;
+        let over_images = policy
+            .max_images_per_request
+            .is_some_and(|cap| next_images > cap);
+        let over_bytes = policy.max_request_bytes.is_some_and(|cap| next_bytes > cap);
+        let over_output = policy
+            .visible_output_budget(next_pages)
+            .is_some_and(|budget| next_output > budget);
+        let over_input = !ignore_local_input_tokens
+            && policy
+                .max_input_tokens(next_output)
+                .is_some_and(|budget| total_input > budget);
+
+        if count > 0 && (over_texts || over_images || over_bytes || over_output || over_input) {
+            break;
+        }
+        count = next_pages;
+        texts = next_texts;
+        images = next_images;
+        payload_bytes = next_bytes;
+        output_tokens = next_output;
+        input_tokens = next_input;
+    }
+    start + count.max(1)
+}
+
+fn pack_chunks_with_policy(
+    page_costs: &[PageAutoCost],
+    policy: &AutoBatchPolicy,
+    system_tokens: u64,
+    history_tokens: u64,
+) -> VecDeque<Vec<usize>> {
+    let mut chunks = VecDeque::new();
+    let mut cursor = 0usize;
+    while cursor < page_costs.len() {
+        let end = next_local_chunk_end(
+            page_costs,
+            cursor,
+            policy,
+            system_tokens,
+            history_tokens,
+            false,
+        );
+        chunks.push_back((cursor..end).collect());
+        cursor = end;
+    }
+    chunks
+}
+
+fn pack_chunks_fallback(
+    page_costs: &[PageAutoCost],
+    _system_tokens: u64,
     max_texts: usize,
 ) -> VecDeque<Vec<usize>> {
     let mut chunks = VecDeque::new();
     let mut current = Vec::new();
-    let mut tokens = 0u64;
     let mut texts = 0usize;
-    for (idx, &(page_tokens, page_texts)) in page_costs.iter().enumerate() {
-        let over_tokens = token_budget.is_some_and(|budget| tokens + page_tokens > budget);
-        let over_texts = texts + page_texts > max_texts;
-        if !current.is_empty() && (over_tokens || over_texts) {
+    for (idx, cost) in page_costs.iter().enumerate() {
+        if !current.is_empty() && texts + cost.texts > max_texts {
             chunks.push_back(std::mem::take(&mut current));
-            tokens = 0;
             texts = 0;
         }
         current.push(idx);
-        tokens = tokens.saturating_add(page_tokens);
-        texts = texts.saturating_add(page_texts);
+        texts = texts.saturating_add(cost.texts);
     }
     if !current.is_empty() {
         chunks.push_back(current);
@@ -745,17 +1348,22 @@ fn page(member: &Member, vision: bool, target: &LanguageIdentifier) -> Result<Op
 /// models, where the whole scan took 4,050 and read no better.
 const SIGHT: u32 = 1280;
 
-/// `scan` at `SIGHT` as a JPEG in base 64. Each pixel averages the scan's
-/// under it: a fraction of Lanczos's time, and the page is on the
-/// translation's critical path.
-fn sight(scan: &image::DynamicImage) -> Result<String> {
+/// `scan` at `SIGHT` as a JPEG in base 64 alongside its resized pixel dimensions.
+/// Each pixel averages the scan's under it: a fraction of Lanczos's time, and
+/// the page is on the translation's critical path.
+fn sight(scan: &image::DynamicImage) -> Result<PageImage> {
     let page = scan.thumbnail(SIGHT, SIGHT).to_rgb8();
+    let (width, height) = page.dimensions();
     let mut bytes = Vec::new();
     page.write_to(
         &mut std::io::Cursor::new(&mut bytes),
         image::ImageFormat::Jpeg,
     )?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    Ok(PageImage {
+        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        width,
+        height,
+    })
 }
 
 /// A block's new translation.
@@ -993,22 +1601,106 @@ mod tests {
     }
 
     #[test]
-    fn pack_chunks_respects_token_and_text_budgets() {
-        let costs = [
-            (400, 10),
-            (400, 10),
-            (400, 10),
-            (1500, 5),
-            (200, 196),
-            (200, 10),
-        ];
-        let chunks = pack_chunks(&costs, Some(1000), 200);
-        assert_eq!(
-            chunks,
-            VecDeque::from([vec![0, 1], vec![2], vec![3], vec![4], vec![5]])
+    fn pack_chunks_respects_vertex_gemini_schema_context_output_and_payload_budgets() {
+        use koharu_llm::rig::{catalog::ModelSpec, providers::registry::ProviderId};
+
+        // Vertex AI Gemini 3.8 Flash: 64-property native response_schema cap.
+        let vertex = ProviderId::catalog("vertexai").unwrap();
+        let gemini_spec = ModelSpec::new(vertex, "gemini-3.8-flash")
+            .with_context_window(1_048_576)
+            .with_max_output_tokens(65_536);
+        let gemini_policy = AutoBatchPolicy::for_spec(
+            &gemini_spec,
+            Some("global"),
+            Some(Reasoning::Off),
+            &GenerationSettings::default(),
         );
-        let unlimited = pack_chunks(&[(500, 10), (500, 10)], None, 200);
-        assert_eq!(unlimited, VecDeque::from([vec![0, 1]]));
+        let costs = [
+            PageAutoCost {
+                local_input_tokens: 1_500,
+                estimated_output_tokens: 400,
+                texts: 30,
+                images: 1,
+                payload_bytes: 120_000,
+            },
+            PageAutoCost {
+                local_input_tokens: 1_500,
+                estimated_output_tokens: 400,
+                texts: 30,
+                images: 1,
+                payload_bytes: 120_000,
+            },
+            PageAutoCost {
+                local_input_tokens: 1_500,
+                estimated_output_tokens: 400,
+                texts: 30,
+                images: 1,
+                payload_bytes: 120_000,
+            },
+        ];
+        // 30 + 30 = 60 <= 64 fits; adding page 2 (90 > 64) starts a new chunk.
+        assert_eq!(
+            pack_chunks_with_policy(&costs, &gemini_policy, 100, 0),
+            VecDeque::from([vec![0, 1], vec![2]])
+        );
+
+        // Tight output budget + thinking reserve splits pages even when texts fit.
+        let mut small_output = gemini_policy.clone();
+        small_output.output_token_limit = Some(4_096);
+        small_output.thinking_reserve_tokens = 2_048;
+        // Available visible output = (4096 - 2048) * 85% = 1740 tokens.
+        let heavy_output = [
+            PageAutoCost {
+                local_input_tokens: 1_500,
+                estimated_output_tokens: 1_000,
+                texts: 10,
+                images: 1,
+                payload_bytes: 100_000,
+            },
+            PageAutoCost {
+                local_input_tokens: 1_500,
+                estimated_output_tokens: 1_000,
+                texts: 10,
+                images: 1,
+                payload_bytes: 100_000,
+            },
+        ];
+        assert_eq!(
+            pack_chunks_with_policy(&heavy_output, &small_output, 100, 0),
+            VecDeque::from([vec![0], vec![1]])
+        );
+
+        // Vertex AI Claude: 100-image cap & 28 MiB payload cap.
+        let claude_spec = ModelSpec::new(vertex, "claude-sonnet-4-6@default")
+            .with_context_window(1_000_000)
+            .with_max_output_tokens(128_000);
+        let claude_policy = AutoBatchPolicy::for_spec(
+            &claude_spec,
+            Some("us-east5"),
+            None,
+            &GenerationSettings::default(),
+        );
+        let large_payload = [
+            PageAutoCost {
+                local_input_tokens: 1_600,
+                estimated_output_tokens: 200,
+                texts: 5,
+                images: 1,
+                payload_bytes: 16 * 1024 * 1024,
+            },
+            PageAutoCost {
+                local_input_tokens: 1_600,
+                estimated_output_tokens: 200,
+                texts: 5,
+                images: 1,
+                payload_bytes: 16 * 1024 * 1024,
+            },
+        ];
+        // 16 MiB + 16 MiB > 28 MiB -> splits into two batches.
+        assert_eq!(
+            pack_chunks_with_policy(&large_payload, &claude_policy, 100, 0),
+            VecDeque::from([vec![0], vec![1]])
+        );
     }
 
     #[test]
@@ -1018,6 +1710,9 @@ mod tests {
         assert!(Batching::Halving.halves());
         assert!(!Batching::Single.halves());
         assert!(!Batching::Custom { pages: 4 }.halves());
+        assert!(!Batching::VertexBatch.halves());
+        assert_eq!(Batching::VertexBatch.limit(), usize::MAX);
+        assert_eq!(Batching::VertexBatch.stream_target(), usize::MAX);
     }
 
     #[test]

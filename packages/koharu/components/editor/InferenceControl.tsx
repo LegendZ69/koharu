@@ -35,7 +35,14 @@ import { cn } from '@koharu/ui/lib/utils'
 
 type SelectorView = 'root' | 'model' | 'scope' | 'stages' | 'output' | 'batching'
 
-const batchModes: readonly Batching['mode'][] = ['auto', 'single', 'halving', 'all', 'custom']
+const batchModes: readonly Batching['mode'][] = [
+  'auto',
+  'single',
+  'halving',
+  'all',
+  'custom',
+  'vertex_batch',
+]
 
 export function InferenceControl({
   onRun,

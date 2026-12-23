@@ -33,7 +33,7 @@ use tokio::sync::Mutex;
 use super::{Http, SignIn, reqwest, unlisted, untimed};
 use crate::SignInPrompt;
 
-pub(super) const PROVIDER_NAME: &str = "grok";
+pub(crate) const PROVIDER_NAME: &str = "grok";
 
 /// xAI's shared client for its own tools, whose consent page may name Grok
 /// Build.

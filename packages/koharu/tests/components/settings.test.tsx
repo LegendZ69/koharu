@@ -416,3 +416,42 @@ describe('HardwarePreferences customization and upstream defaults', () => {
     )
   })
 })
+
+describe('Vertex AI Batch settings and GCS bucket configuration', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'translation' })
+  })
+
+  it('shows Cloud Storage bucket input in Vertex AI Batch mode and saves providers.vertexai.batch_bucket', async () => {
+    const user = userEvent.setup()
+    const defaults = makeDefaults()
+    const prefs: Preferences = {
+      ...defaults,
+      pipeline: {
+        ...defaults.pipeline,
+        translator: {
+          ...defaults.pipeline.translator,
+          model: 'vertexai/gemini-3.8-flash',
+          batching: { mode: 'vertex_batch' },
+        },
+      },
+    }
+    const saveSpy = vi.spyOn(commands, 'savePreferences').mockImplementation(async (next) => next)
+    renderSettings(prefs, defaults, [{ name: 'vertexai', connected: true }])
+
+    const bucketInput = await screen.findByLabelText('Cloud Storage bucket')
+    await user.type(bucketInput, 'gs://manga-batch/koharu{Enter}')
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providers: expect.objectContaining({
+            vertexai: expect.objectContaining({
+              batch_bucket: 'gs://manga-batch/koharu',
+            }),
+          }),
+        }),
+      ),
+    )
+  })
+})

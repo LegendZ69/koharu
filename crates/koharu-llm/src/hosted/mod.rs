@@ -1,15 +1,17 @@
 //! Hosted models through rig's providers, on Koharu's HTTP client, and the
 //! models each vendor lists, as rig's catalog describes them.
 
-mod chatgpt;
+pub(crate) mod chatgpt;
 mod copilot;
 mod gemini;
 mod google_auth;
-mod grok;
+pub(crate) mod grok;
 mod http;
 mod lm_studio;
 pub(crate) mod openai_compatible;
+pub(crate) mod tokens;
 pub(crate) mod vertex;
+pub mod vertex_batch;
 
 use std::{collections::BTreeMap, num::NonZeroU32};
 
@@ -38,6 +40,11 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use http::{Http, SignIn, reqwest};
 pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
+pub use tokens::TokenCountRequest;
+pub use vertex_batch::{
+    VertexBatchItem, VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress,
+    VertexBatchRunResult, parse_gcs_bucket, run_vertex_batch,
+};
 
 /// The vendors Koharu lists models from, by rig's names.
 pub const VENDORS: &[&str] = &[
@@ -175,6 +182,10 @@ pub struct Endpoint {
     /// The Google Cloud location for Vertex AI, such as `global` or `us-central1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    /// Cloud Storage bucket (or `gs://bucket/prefix`) for Vertex AI Batch Inference
+    /// JSONL input/output files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_bucket: Option<String>,
 }
 
 impl Endpoint {
@@ -189,7 +200,21 @@ impl Endpoint {
                 .location
                 .as_deref()
                 .is_none_or(|value| value.trim().is_empty())
+            && self
+                .batch_bucket
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
     }
+}
+
+/// The `[providers]` location for `vendor`, if configured.
+pub(crate) fn provider_location(vendor: &str) -> Option<String> {
+    endpoint(vendor)
+        .ok()
+        .flatten()
+        .and_then(|ep| ep.location)
+        .map(|loc| loc.trim().to_owned())
+        .filter(|loc| !loc.is_empty())
 }
 
 /// The `[providers]` entry for `vendor`, if set.

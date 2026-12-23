@@ -109,7 +109,10 @@ export type Balloon = {
 export type Batching =
   /**  One page per request (default). */
   | { mode: 'single' }
-  /**  Sized to fit the model's context window, halving on overflow or cut-off. */
+  /**
+   *  Sized from each provider's official limits and live token-counting API,
+   *  halving on overflow or cut-off.
+   */
   | { mode: 'auto' }
   /**  All ready pages together, halving on overflow or cut-off down to one page. */
   | { mode: 'halving' }
@@ -117,6 +120,11 @@ export type Batching =
   | { mode: 'all' }
   /**  Fixed number of pages per request. */
   | { mode: 'custom'; pages: number }
+  /**
+   *  Asynchronous Google Cloud Vertex AI Batch Inference job over Cloud Storage
+   *  (50% token discount, up to 200,000 requests / 1 GB JSONL per job).
+   */
+  | { mode: 'vertex_batch' }
 
 export type Blend =
   | 'normal'
@@ -587,6 +595,11 @@ export type Endpoint = {
   project?: string | null
   /**  The Google Cloud location for Vertex AI, such as `global` or `us-central1`. */
   location?: string | null
+  /**
+   *  Cloud Storage bucket (or `gs://bucket/prefix`) for Vertex AI Batch Inference
+   *  JSONL input/output files.
+   */
+  batch_bucket?: string | null
 }
 
 /**  A command's failure, as its message with its causes. */
