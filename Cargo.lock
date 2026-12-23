@@ -5268,6 +5268,7 @@ dependencies = [
  "indoc",
  "koharu-desktop",
  "koharu-runtime",
+ "libc",
  "rayon",
  "rfd",
  "serde_json",

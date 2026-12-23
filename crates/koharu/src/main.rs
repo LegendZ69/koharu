@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod cef_preload;
 #[cfg(target_os = "windows")]
 mod elevation;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -34,6 +36,8 @@ fn main() {
     }
 
     let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    cef_preload::preload();
     #[cfg(target_os = "windows")]
     if elevation::hand_off(cli.de_elevated) {
         return;
