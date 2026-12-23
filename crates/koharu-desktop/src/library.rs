@@ -12,7 +12,7 @@ use koharu_scene::{EXTENSION, Meta, PageId, ProjectFileStats, Session};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use parking_lot::Mutex;
 use sanitize_filename::OptionsForCheck;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 
 /// Metadata for one project row on the start screen.
@@ -30,16 +30,20 @@ pub struct ProjectSummary {
     pub exported_at_ms: Option<f64>,
 }
 
-/// One recently deleted project held in session trash so deletion can be undone.
+/// One recently deleted project held in delete history so deletion can be
+/// inspected, selectively restored, or permanently removed.
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletedProject {
     pub id: String,
     pub name: String,
     pub deleted_at_ms: f64,
+    pub pages: u32,
+    pub completed_pages: u32,
+    pub size_bytes: u64,
 }
 
-/// Outcome of restoring a recently deleted project from session trash.
+/// Outcome of restoring a recently deleted project from delete history.
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoredProject {
@@ -49,22 +53,51 @@ pub struct RestoredProject {
 }
 
 const MAX_TRASH_ENTRIES: usize = 25;
+const TRASH_META_FILE: &str = "meta.json";
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StagedExternal {
     original: PathBuf,
-    staged: PathBuf,
+    staged_rel: PathBuf,
 }
 
-struct TrashedProject {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrashedMeta {
     id: String,
     name: String,
     original_path: PathBuf,
-    staged_path: PathBuf,
-    trash_dir: PathBuf,
+    staged_file: String,
     last_page: Option<PageId>,
     external: Vec<StagedExternal>,
     external_notified: bool,
     deleted_at_ms: f64,
+    pages: u32,
+    completed_pages: u32,
+    size_bytes: u64,
+}
+
+struct TrashedProject {
+    meta: TrashedMeta,
+    trash_dir: PathBuf,
+}
+
+impl TrashedProject {
+    fn staged_path(&self) -> PathBuf {
+        self.trash_dir.join(&self.meta.staged_file)
+    }
+
+    fn summary(&self) -> DeletedProject {
+        DeletedProject {
+            id: self.meta.id.clone(),
+            name: self.meta.name.clone(),
+            deleted_at_ms: self.meta.deleted_at_ms,
+            pages: self.meta.pages,
+            completed_pages: self.meta.completed_pages,
+            size_bytes: self.meta.size_bytes,
+        }
+    }
 }
 
 /// Metadata for a trashed entry that was evicted or purged before its external
@@ -96,16 +129,12 @@ pub struct Library {
 impl Library {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs_err::create_dir_all(&root)?;
-        // Clean up any staged trash left behind by an unclean exit.
-        let trash_root = root.join(".trash");
-        if trash_root.exists() {
-            let _ = std::fs::remove_dir_all(&trash_root);
-        }
+        let trash = load_persisted_trash(&root.join(".trash"));
         Ok(Self {
             root,
             stats_cache: Mutex::new(HashMap::new()),
             last_pages_lock: Mutex::new(()),
-            trash: Mutex::new(Vec::new()),
+            trash: Mutex::new(trash),
         })
     }
 
@@ -315,8 +344,9 @@ impl Library {
     }
 
     /// Moves a project (and any matching external local-source files/folders)
-    /// into session trash so deletion can be undone, returning the trashed item
-    /// metadata and any oldest entries evicted past `MAX_TRASH_ENTRIES`.
+    /// into persisted delete history so deletion can be inspected, restored, or
+    /// permanently cleared, returning the trashed item metadata and any oldest
+    /// entries evicted past `MAX_TRASH_ENTRIES`.
     pub fn trash(
         &self,
         name: &str,
@@ -324,10 +354,21 @@ impl Library {
     ) -> Result<(DeletedProject, Vec<PurgedProject>)> {
         let src = self.path(name)?;
         ensure!(src.exists(), "no project named {name:?} exists");
+        let stamp = file_stamp(&src, std::fs::metadata(&src).ok());
+        let stats = {
+            let mut cache = self.stats_cache.lock();
+            cache
+                .remove(&src)
+                .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                .map(|(_, stats)| stats)
+        }
+        .unwrap_or_else(|| Session::inspect(&src).unwrap_or_default());
+
         let id = koharu_scene::Uuid::now_v7().to_string();
         let trash_dir = self.trash_root().join(&id);
         fs_err::create_dir_all(&trash_dir)?;
-        let staged_path = trash_dir.join(format!("{name}.{EXTENSION}"));
+        let staged_file = format!("{name}.{EXTENSION}");
+        let staged_path = trash_dir.join(&staged_file);
         if let Err(error) = Session::rename(&src, &staged_path) {
             let _ = std::fs::remove_dir_all(&trash_dir);
             return Err(error).with_context(|| format!("failed to delete {}", src.display()));
@@ -358,9 +399,15 @@ impl Library {
                     );
                     continue;
                 }
-                let staged = slot.join(file_name);
+                let staged_rel = PathBuf::from("external")
+                    .join(index.to_string())
+                    .join(file_name);
+                let staged = trash_dir.join(&staged_rel);
                 match crate::move_entry(&original, &staged) {
-                    Ok(()) => external.push(StagedExternal { original, staged }),
+                    Ok(()) => external.push(StagedExternal {
+                        original,
+                        staged_rel,
+                    }),
                     Err(error) => tracing::warn!(
                         path = %original.display(),
                         ?error,
@@ -373,33 +420,37 @@ impl Library {
         let deleted_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0.0, |dur| dur.as_millis() as f64);
-        let summary = DeletedProject {
-            id: id.clone(),
+        let size_bytes = path_size_bytes(&trash_dir);
+        let meta = TrashedMeta {
+            id,
             name: name.to_owned(),
+            original_path: src,
+            staged_file,
+            last_page,
+            external,
+            external_notified: false,
             deleted_at_ms,
+            pages: stats.pages,
+            completed_pages: stats.completed_pages,
+            size_bytes,
         };
+        if let Err(error) = write_trash_meta(&trash_dir, &meta) {
+            tracing::warn!(project = %meta.name, ?error, "failed to persist trash metadata");
+        }
+        let entry = TrashedProject { meta, trash_dir };
+        let summary = entry.summary();
         let mut evicted = Vec::new();
         {
             let mut trash = self.trash.lock();
-            trash.push(TrashedProject {
-                id,
-                name: name.to_owned(),
-                original_path: src,
-                staged_path,
-                trash_dir,
-                last_page,
-                external,
-                external_notified: false,
-                deleted_at_ms,
-            });
+            trash.push(entry);
             while trash.len() > MAX_TRASH_ENTRIES {
                 let oldest = trash.remove(0);
                 let _ = std::fs::remove_dir_all(&oldest.trash_dir);
-                if !oldest.external_notified {
+                if !oldest.meta.external_notified {
                     evicted.push(PurgedProject {
-                        id: oldest.id,
-                        name: oldest.name,
-                        original_path: oldest.original_path,
+                        id: oldest.meta.id,
+                        name: oldest.meta.name,
+                        original_path: oldest.meta.original_path,
                     });
                 }
             }
@@ -407,17 +458,13 @@ impl Library {
         Ok((summary, evicted))
     }
 
-    /// Lists session-trashed projects, newest first.
+    /// Lists deleted projects kept in delete history, newest first.
     pub fn list_trashed(&self) -> Vec<DeletedProject> {
         self.trash
             .lock()
             .iter()
             .rev()
-            .map(|entry| DeletedProject {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                deleted_at_ms: entry.deleted_at_ms,
-            })
+            .map(TrashedProject::summary)
             .collect()
     }
 
@@ -427,7 +474,7 @@ impl Library {
         let (index, entry) = {
             let mut trash = self.trash.lock();
             let index = match id {
-                Some(target) => trash.iter().position(|item| item.id == target),
+                Some(target) => trash.iter().position(|item| item.meta.id == target),
                 None => trash.len().checked_sub(1),
             };
             let Some(index) = index else {
@@ -442,7 +489,7 @@ impl Library {
             trash.insert(pos, entry);
         };
 
-        let restored_name = match self.next_restored_name(&entry.name) {
+        let restored_name = match self.next_restored_name(&entry.meta.name) {
             Ok(name) => name,
             Err(error) => {
                 restore_slot(entry);
@@ -456,21 +503,23 @@ impl Library {
                 return Err(error);
             }
         };
-        if let Err(error) = Session::rename(&entry.staged_path, &dst) {
+        let staged_path = entry.staged_path();
+        if let Err(error) = Session::rename(&staged_path, &dst) {
             restore_slot(entry);
             return Err(error).with_context(|| format!("failed to restore {}", dst.display()));
         }
-        if let Some(page) = entry.last_page {
+        if let Some(page) = entry.meta.last_page {
             self.save_last_page(&dst, page);
         }
-        for ext in &entry.external {
+        for ext in &entry.meta.external {
             if std::fs::symlink_metadata(&ext.original).is_ok() {
                 continue;
             }
             if let Some(parent) = ext.original.parent() {
                 let _ = fs_err::create_dir_all(parent);
             }
-            if let Err(error) = crate::move_entry(&ext.staged, &ext.original) {
+            let staged = entry.trash_dir.join(&ext.staged_rel);
+            if let Err(error) = crate::move_entry(&staged, &ext.original) {
                 tracing::warn!(
                     path = %ext.original.display(),
                     ?error,
@@ -481,8 +530,8 @@ impl Library {
         let _ = std::fs::remove_dir_all(&entry.trash_dir);
         let _ = std::fs::remove_dir(self.trash_root());
         Ok(Some(RestoredProject {
-            id: entry.id,
-            original_name: entry.name,
+            id: entry.meta.id,
+            original_name: entry.meta.name,
             name: restored_name,
         }))
     }
@@ -491,26 +540,69 @@ impl Library {
     /// its name and original path once.
     pub fn take_external_notify(&self, id: &str) -> Option<(String, PathBuf)> {
         let mut trash = self.trash.lock();
-        let entry = trash.iter_mut().find(|item| item.id == id)?;
-        if entry.external_notified {
+        let entry = trash.iter_mut().find(|item| item.meta.id == id)?;
+        if entry.meta.external_notified {
             return None;
         }
-        entry.external_notified = true;
-        Some((entry.name.clone(), entry.original_path.clone()))
+        entry.meta.external_notified = true;
+        let _ = write_trash_meta(&entry.trash_dir, &entry.meta);
+        Some((entry.meta.name.clone(), entry.meta.original_path.clone()))
     }
 
-    /// Permanently removes all session-trashed projects from disk and returns
-    /// any entries whose external deletion notification has not fired yet.
-    pub fn purge_trash(&self) -> Vec<PurgedProject> {
+    /// Marks every unnotified trashed entry as notified on disk and returns
+    /// them so external apps learn of deletions before shutdown without wiping
+    /// persisted delete history.
+    pub fn take_all_unnotified(&self) -> Vec<PurgedProject> {
+        let mut trash = self.trash.lock();
+        let mut pending = Vec::new();
+        for entry in trash.iter_mut() {
+            if !entry.meta.external_notified {
+                entry.meta.external_notified = true;
+                let _ = write_trash_meta(&entry.trash_dir, &entry.meta);
+                pending.push(PurgedProject {
+                    id: entry.meta.id.clone(),
+                    name: entry.meta.name.clone(),
+                    original_path: entry.meta.original_path.clone(),
+                });
+            }
+        }
+        pending
+    }
+
+    /// Permanently removes a single trashed project by `id` from disk. Returns
+    /// `None` if no entry matched, `Some(Some(purged))` if its external
+    /// deletion notification had not fired yet, or `Some(None)` if already
+    /// notified.
+    pub fn purge_trashed(&self, id: &str) -> Option<Option<PurgedProject>> {
+        let entry = {
+            let mut trash = self.trash.lock();
+            let index = trash.iter().position(|item| item.meta.id == id)?;
+            trash.remove(index)
+        };
+        let _ = std::fs::remove_dir_all(&entry.trash_dir);
+        let _ = std::fs::remove_dir(self.trash_root());
+        let pending = (!entry.meta.external_notified).then_some(PurgedProject {
+            id: entry.meta.id,
+            name: entry.meta.name,
+            original_path: entry.meta.original_path,
+        });
+        Some(pending)
+    }
+
+    /// Permanently removes all trashed projects from disk and returns the count
+    /// removed plus any entries whose external deletion notification has not
+    /// fired yet.
+    pub fn purge_trash(&self) -> (usize, Vec<PurgedProject>) {
         let entries: Vec<TrashedProject> = self.trash.lock().drain(..).collect();
+        let removed = entries.len();
         let mut pending = Vec::new();
         for entry in entries {
             let _ = std::fs::remove_dir_all(&entry.trash_dir);
-            if !entry.external_notified {
+            if !entry.meta.external_notified {
                 pending.push(PurgedProject {
-                    id: entry.id,
-                    name: entry.name,
-                    original_path: entry.original_path,
+                    id: entry.meta.id,
+                    name: entry.meta.name,
+                    original_path: entry.meta.original_path,
                 });
             }
         }
@@ -518,7 +610,7 @@ impl Library {
         if trash_root.exists() {
             let _ = std::fs::remove_dir_all(&trash_root);
         }
-        pending
+        (removed, pending)
     }
 
     fn next_restored_name(&self, name: &str) -> Result<String> {
@@ -685,6 +777,91 @@ impl Library {
         );
         Ok(self.root.join(format!("{name}.{EXTENSION}")))
     }
+}
+
+fn is_safe_relative(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+fn path_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| path_size_bytes(&entry.path()))
+        .sum()
+}
+
+fn write_trash_meta(trash_dir: &Path, meta: &TrashedMeta) -> Result<()> {
+    let path = trash_dir.join(TRASH_META_FILE);
+    let tmp = trash_dir.join(format!("{TRASH_META_FILE}.tmp"));
+    fs_err::write(&tmp, serde_json::to_vec(meta)?)?;
+    fs_err::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_persisted_trash(trash_root: &Path) -> Vec<TrashedProject> {
+    let Ok(entries) = std::fs::read_dir(trash_root) else {
+        return Vec::new();
+    };
+    let mut loaded = Vec::new();
+    for entry in entries.flatten() {
+        let entry_dir = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_file(&entry_dir);
+            continue;
+        }
+        let meta_path = entry_dir.join(TRASH_META_FILE);
+        let parsed = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TrashedMeta>(&raw).ok());
+        let Some(mut meta) = parsed else {
+            let _ = std::fs::remove_dir_all(&entry_dir);
+            continue;
+        };
+        let staged_rel = Path::new(&meta.staged_file);
+        let valid_staged = is_safe_relative(staged_rel)
+            && staged_rel.components().count() == 1
+            && entry_dir.join(staged_rel).is_file();
+        if !valid_staged {
+            let _ = std::fs::remove_dir_all(&entry_dir);
+            continue;
+        }
+        meta.external
+            .retain(|ext| is_safe_relative(&ext.staged_rel));
+        loaded.push(TrashedProject {
+            meta,
+            trash_dir: entry_dir,
+        });
+    }
+    loaded.sort_by(|a, b| {
+        a.meta
+            .deleted_at_ms
+            .total_cmp(&b.meta.deleted_at_ms)
+            .then_with(|| a.meta.id.cmp(&b.meta.id))
+    });
+    while loaded.len() > MAX_TRASH_ENTRIES {
+        let oldest = loaded.remove(0);
+        let _ = std::fs::remove_dir_all(&oldest.trash_dir);
+    }
+    if loaded.is_empty() {
+        let _ = std::fs::remove_dir(trash_root);
+    }
+    loaded
 }
 
 fn file_stamp(path: &Path, metadata: Option<std::fs::Metadata>) -> FileStamp {
@@ -967,11 +1144,81 @@ mod tests {
         assert!(library.take_external_notify(&one.id).is_some());
         assert!(library.take_external_notify(&one.id).is_none());
 
-        let pending = library.purge_trash();
+        let (removed, pending) = library.purge_trash();
+        assert_eq!(removed, 2);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, two.id);
         assert!(library.list_trashed().is_empty());
         assert!(!library.root().join(".trash").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn persists_delete_history_across_restarts_and_supports_selective_restore_and_purge()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let projects_root = dir.path().join("projects");
+        let external_dir = dir.path().join("external");
+        fs_err::create_dir_all(&external_dir)?;
+        let ext_file = external_dir.join("Alpha.cbz");
+        fs_err::write(&ext_file, b"archive-data")?;
+
+        let (alpha, beta, gamma) = {
+            let library = Library::new(projects_root.clone())?;
+            drop(library.create("Alpha")?);
+            drop(library.create("Beta")?);
+            drop(library.create("Gamma")?);
+
+            let (alpha, _) = library.trash("Alpha", vec![ext_file.clone()])?;
+            let (beta, _) = library.trash("Beta", Vec::new())?;
+            let (gamma, _) = library.trash("Gamma", Vec::new())?;
+            assert!(alpha.size_bytes > 0);
+            assert!(beta.size_bytes > 0);
+
+            // Simulate shutdown notification without wiping delete history.
+            let notified = library.take_all_unnotified();
+            assert_eq!(notified.len(), 3);
+            assert!(library.take_all_unnotified().is_empty());
+            (alpha, beta, gamma)
+        };
+
+        // Leave an orphan directory without meta.json to verify startup cleanup.
+        let orphan = projects_root.join(".trash").join("orphan-entry");
+        fs_err::create_dir_all(&orphan)?;
+        fs_err::write(orphan.join("broken.khr"), b"stale")?;
+
+        // Reopen Library and verify persisted delete history is loaded newest-first.
+        let reopened = Library::new(projects_root)?;
+        assert!(!orphan.exists());
+        let listed = reopened.list_trashed();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].id, gamma.id);
+        assert_eq!(listed[1].id, beta.id);
+        assert_eq!(listed[2].id, alpha.id);
+        assert!(reopened.take_all_unnotified().is_empty());
+
+        // Selectively restore the oldest entry (Alpha) while leaving Gamma and Beta trashed.
+        let restored = reopened
+            .restore(Some(&alpha.id))?
+            .expect("chosen history entry should restore");
+        assert_eq!(restored.name, "Alpha");
+        assert!(reopened.exists("Alpha")?);
+        assert_eq!(fs_err::read(&ext_file)?, b"archive-data");
+        assert_eq!(reopened.list_trashed().len(), 2);
+
+        // Permanently purge a single entry (Beta) while keeping Gamma restorable.
+        assert!(matches!(reopened.purge_trashed(&beta.id), Some(None)));
+        assert!(reopened.purge_trashed(&beta.id).is_none());
+        let remaining = reopened.list_trashed();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, gamma.id);
+
+        let restored_gamma = reopened
+            .restore(Some(&gamma.id))?
+            .expect("remaining entry should restore");
+        assert_eq!(restored_gamma.name, "Gamma");
+        assert!(reopened.list_trashed().is_empty());
+        assert!(!reopened.root().join(".trash").exists());
         Ok(())
     }
 }

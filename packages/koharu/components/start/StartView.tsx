@@ -14,6 +14,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  History,
   ImageUp,
   Library,
   LocateFixed,
@@ -31,6 +32,7 @@ import { useTranslation } from 'react-i18next'
 import { Choice } from '@/components/controls/Choice'
 import { DropOverlay, useFileDrop } from '@/components/controls/DropOverlay'
 import { ListSearch } from '@/components/controls/PickerSearch'
+import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { ExtensionChecker } from '@/components/start/ExtensionChecker'
 import { Gallery } from '@/components/start/Gallery'
 import {
@@ -38,7 +40,10 @@ import {
   pageKey,
   projectKey,
   projectsKey,
+  purgeDeletedProjectIds,
+  purgeDeletedProjects,
   refresh,
+  restoreDeletedProjects,
   send,
   undoDeleteProject,
   useDeletedProjects,
@@ -53,7 +58,8 @@ import {
   type ProjectSummary,
   type StartImportSource,
 } from '@koharu/ipc/protocol'
-import { Button } from '@koharu/ui/components/button'
+import { Button, buttonVariants } from '@koharu/ui/components/button'
+import { Checkbox } from '@koharu/ui/components/checkbox'
 import { useComboboxFilter } from '@koharu/ui/components/combobox'
 import {
   ContextMenu,
@@ -76,9 +82,11 @@ import {
   DropdownMenuTrigger,
 } from '@koharu/ui/components/dropdown-menu'
 import { Input } from '@koharu/ui/components/input'
+import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { ScrollArea } from '@koharu/ui/components/scroll-area'
 import { ToggleGroup, ToggleGroupItem } from '@koharu/ui/components/toggle-group'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
+import { cn } from '@koharu/ui/lib/utils'
 
 type ProjectStatus = 'not-processed' | 'in-progress' | 'completed'
 type ProjectFilter =
@@ -118,15 +126,17 @@ function projectProgressRatio(project: ProjectSummary): number {
   return project.completedPages / project.pages
 }
 
-function formatModifiedTime(
-  modifiedMs: number,
+function formatRelativeTime(
+  timestampMs: number,
   locale: string,
   t: (key: string, options?: Record<string, unknown>) => string,
+  justNowKey: string,
+  formattedKey: string,
 ): string | null {
-  if (!Number.isFinite(modifiedMs) || modifiedMs <= 0) return null
-  const diffSeconds = Math.round((modifiedMs - Date.now()) / 1000)
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return null
+  const diffSeconds = Math.round((timestampMs - Date.now()) / 1000)
   const absSeconds = Math.abs(diffSeconds)
-  if (absSeconds < 45) return t('start.modifiedJustNow')
+  if (absSeconds < 45) return t(justNowKey)
   const rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
   let relative: string
   if (absSeconds < 3600) {
@@ -140,7 +150,15 @@ function formatModifiedTime(
   } else {
     relative = rtf.format(Math.round(diffSeconds / (86400 * 365)), 'year')
   }
-  return t('start.modified', { time: relative })
+  return t(formattedKey, { time: relative })
+}
+
+function formatModifiedTime(
+  modifiedMs: number,
+  locale: string,
+  t: (key: string, options?: Record<string, unknown>) => string,
+): string | null {
+  return formatRelativeTime(modifiedMs, locale, t, 'start.modifiedJustNow', 'start.modified')
 }
 
 export function StartView() {
@@ -157,6 +175,7 @@ export function StartView() {
   const latestDeleted = deletedProjects[0] ?? null
   const [query, setQuery] = useState('')
   const [extensionsOpen, setExtensionsOpen] = useState(false)
+  const [deleteHistoryOpen, setDeleteHistoryOpen] = useState(false)
   const [statusFilter, setStatusFilter] = useState<ProjectFilter>('all')
   const [sort, setSort] = useState<ProjectSort>('recent')
   const filter = useComboboxFilter()
@@ -250,6 +269,15 @@ export function StartView() {
   const undoingDelete = useMutation({
     mutationFn: (id: string | null) => undoDeleteProject(id),
   })
+  const restoringMany = useMutation({
+    mutationFn: (ids: string[]) => restoreDeletedProjects(ids),
+  })
+  const purgingDelete = useMutation({
+    mutationFn: (id: string | null) => purgeDeletedProjects(id),
+  })
+  const purgingMany = useMutation({
+    mutationFn: (ids: string[]) => purgeDeletedProjectIds(ids),
+  })
   const renaming = useMutation({
     mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
     onSuccess: async (_, { from, to }) => {
@@ -300,6 +328,9 @@ export function StartView() {
     openingInNewWindow.isPending ||
     deletion.isPending ||
     undoingDelete.isPending ||
+    restoringMany.isPending ||
+    purgingDelete.isPending ||
+    purgingMany.isPending ||
     renaming.isPending ||
     duplicating.isPending ||
     dropping.isPending
@@ -313,6 +344,7 @@ export function StartView() {
       enabled:
         !galleryOpen &&
         !extensionsOpen &&
+        !deleteHistoryOpen &&
         projectToRename === null &&
         !busy &&
         latestDeleted !== null,
@@ -515,36 +547,18 @@ export function StartView() {
                     {hasFilters ? `${matches.length} / ${projects.length}` : projects.length}
                   </span>
                   <div className='ml-auto flex items-center gap-1'>
-                    {latestDeleted && (
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={
-                            <Button
-                              type='button'
-                              variant='ghost'
-                              size='xs'
-                              className='h-7 shrink-0 gap-1.5 px-2 text-[10px] text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground'
-                              aria-label={t('start.undoDeleteLabel', {
-                                name: latestDeleted.name,
-                              })}
-                              disabled={busy}
-                              onClick={() => !busy && undoingDelete.mutate(null)}
-                            />
-                          }
-                        >
-                          <Undo2 className='size-3.5' />
-                          <span>{t('start.undoDelete')}</span>
-                          {deletedProjects.length > 1 && (
-                            <span className='rounded-full bg-muted px-1.5 py-0.5 text-[9px] tabular-nums'>
-                              {deletedProjects.length}
-                            </span>
-                          )}
-                        </TooltipTrigger>
-                        <TooltipContent side='bottom'>
-                          {t('start.undoDeleteTooltip', { name: latestDeleted.name })}
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
+                    <DeleteHistoryPopover
+                      open={deleteHistoryOpen}
+                      onOpenChange={setDeleteHistoryOpen}
+                      deletedProjects={deletedProjects}
+                      locale={i18n.language}
+                      busy={busy}
+                      onRestoreOne={(id) => !busy && undoingDelete.mutate(id)}
+                      onRestoreMany={(ids) => !busy && restoringMany.mutate(ids)}
+                      onPurgeOne={(id) => !busy && purgingDelete.mutate(id)}
+                      onPurgeMany={(ids) => !busy && purgingMany.mutate(ids)}
+                      onPurgeAll={() => !busy && purgingDelete.mutate(null)}
+                    />
                     <Tooltip>
                       <TooltipTrigger
                         render={
@@ -1037,5 +1051,394 @@ function ProjectActions({
         {t('start.deleteAction')}
       </ContextMenuItem>
     </>
+  )
+}
+
+function DeleteHistoryPopover({
+  open,
+  onOpenChange,
+  deletedProjects,
+  locale,
+  busy,
+  onRestoreOne,
+  onRestoreMany,
+  onPurgeOne,
+  onPurgeMany,
+  onPurgeAll,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  deletedProjects: DeletedProject[]
+  locale: string
+  busy: boolean
+  onRestoreOne: (id: string) => void
+  onRestoreMany: (ids: string[]) => void
+  onPurgeOne: (id: string) => void
+  onPurgeMany: (ids: string[]) => void
+  onPurgeAll: () => void
+}) {
+  const { t } = useTranslation()
+  const filter = useComboboxFilter()
+  const [search, setSearch] = useState('')
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [confirmingClear, setConfirmingClear] = useState(false)
+
+  const liveIdSet = useMemo(
+    () => new Set(deletedProjects.map((item) => item.id)),
+    [deletedProjects],
+  )
+  const activeSelectedIds = useMemo(
+    () => selectedIds.filter((id) => liveIdSet.has(id)),
+    [selectedIds, liveIdSet],
+  )
+  const selectedSet = useMemo(() => new Set(activeSelectedIds), [activeSelectedIds])
+
+  const filtered = useMemo(
+    () =>
+      search.trim()
+        ? deletedProjects.filter((item) => filter.contains(item.name, search))
+        : deletedProjects,
+    [deletedProjects, filter, search],
+  )
+
+  const totalBytes = useMemo(
+    () => deletedProjects.reduce((sum, item) => sum + (item.sizeBytes || 0), 0),
+    [deletedProjects],
+  )
+
+  const hasDeleted = deletedProjects.length > 0
+  const showSelection = deletedProjects.length > 1
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((item) => selectedSet.has(item.id))
+
+  const handleOpenChange = (next: boolean) => {
+    onOpenChange(next)
+    if (!next) {
+      setSearch('')
+      setSelectedIds([])
+      setConfirmingClear(false)
+    }
+  }
+
+  const toggleItem = (id: string, checked: boolean) => {
+    setConfirmingClear(false)
+    setSelectedIds((current) => {
+      const next = current.filter((existing) => existing !== id && liveIdSet.has(existing))
+      if (checked) next.push(id)
+      return next
+    })
+  }
+
+  const toggleAllFiltered = (checked: boolean) => {
+    setConfirmingClear(false)
+    const filteredIds = filtered.map((item) => item.id)
+    setSelectedIds((current) => {
+      const preserved = current.filter((id) => liveIdSet.has(id) && !filteredIds.includes(id))
+      return checked ? [...preserved, ...filteredIds] : preserved
+    })
+  }
+
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <PopoverTrigger
+              type='button'
+              data-slot='button'
+              className={cn(
+                buttonVariants({ variant: 'ghost', size: hasDeleted ? 'xs' : 'icon-sm' }),
+                'shrink-0 text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground',
+                hasDeleted ? 'h-7 gap-1.5 px-2 text-[10px]' : 'size-7',
+              )}
+              aria-label={
+                hasDeleted
+                  ? t('start.deleteHistoryTooltip', { count: deletedProjects.length })
+                  : t('start.deleteHistory')
+              }
+            />
+          }
+        >
+          <History className='size-3.5' />
+          {hasDeleted && (
+            <>
+              <span>{t('start.deleteHistory')}</span>
+              <span className='rounded-full bg-muted px-1.5 py-0.5 text-[9px] tabular-nums'>
+                {deletedProjects.length}
+              </span>
+            </>
+          )}
+        </TooltipTrigger>
+        <TooltipContent side='bottom'>
+          {hasDeleted
+            ? t('start.deleteHistoryTooltip', { count: deletedProjects.length })
+            : t('start.deleteHistory')}
+        </TooltipContent>
+      </Tooltip>
+
+      <PopoverContent
+        align='end'
+        sideOffset={6}
+        className='w-96 max-w-[calc(100vw-2rem)] gap-0 overflow-hidden p-0'
+      >
+        <header className='flex items-center gap-2 border-b border-border/70 px-3 py-2.5'>
+          <div className='flex min-w-0 flex-1 items-center gap-1.5'>
+            <span className='truncate text-[11px] font-semibold'>{t('start.deleteHistory')}</span>
+            {hasDeleted && (
+              <span className='rounded-full bg-muted px-1.5 py-0.5 text-[9px] text-muted-foreground tabular-nums'>
+                {deletedProjects.length}
+              </span>
+            )}
+            {totalBytes > 0 && (
+              <span className='shrink-0 text-[10px] text-muted-foreground tabular-nums'>
+                · {formatBytes(totalBytes)}
+              </span>
+            )}
+          </div>
+          {hasDeleted && !confirmingClear && (
+            <Button
+              type='button'
+              variant='ghost'
+              size='xs'
+              className='h-6 shrink-0 px-2 text-[10px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
+              disabled={busy}
+              onClick={() => setConfirmingClear(true)}
+            >
+              {t('start.clearDeleteHistory')}
+            </Button>
+          )}
+        </header>
+
+        {deletedProjects.length >= 6 && (
+          <div className='border-b border-border/70 px-2.5 py-2'>
+            <ListSearch
+              query={search}
+              label={t('start.deleteHistorySearch')}
+              className='h-7 border border-input/70 bg-background/60'
+              onChange={setSearch}
+            />
+          </div>
+        )}
+
+        {!hasDeleted ? (
+          <div className='flex flex-col items-center justify-center px-5 py-8 text-center'>
+            <span className='grid size-9 place-items-center rounded-xl bg-muted text-muted-foreground'>
+              <History className='size-4' />
+            </span>
+            <p className='mt-2.5 text-[11px] font-medium'>{t('start.deleteHistoryEmpty')}</p>
+            <p className='mt-1 max-w-[30ch] text-[10px] leading-4 text-muted-foreground'>
+              {t('start.deleteHistoryEmptyDescription')}
+            </p>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className='px-4 py-6 text-center text-[11px] text-muted-foreground' role='status'>
+            {t('start.deleteHistoryNoResults')}
+          </div>
+        ) : (
+          <ScrollArea className='max-h-72' viewportClassName='max-h-72 p-1.5'>
+            <ul aria-label={t('start.deleteHistory')} className='space-y-0.5'>
+              {filtered.map((item) => {
+                const deletedTime = formatRelativeTime(
+                  item.deletedAtMs,
+                  locale,
+                  t as never,
+                  'start.deletedJustNow',
+                  'start.deletedAt',
+                )
+                const pagesText =
+                  item.pages > 0
+                    ? item.completedPages > 0 && item.completedPages < item.pages
+                      ? t('start.deletedPagesProgress', {
+                          done: item.completedPages,
+                          total: item.pages,
+                        })
+                      : t('start.deletedPages', { count: item.pages })
+                    : null
+                const sizeText = item.sizeBytes > 0 ? formatBytes(item.sizeBytes) : null
+                const subtitle = [deletedTime, pagesText, sizeText].filter(Boolean).join(' · ')
+                const exactTime =
+                  Number.isFinite(item.deletedAtMs) && item.deletedAtMs > 0
+                    ? new Date(item.deletedAtMs).toLocaleString(locale)
+                    : undefined
+                const checked = selectedSet.has(item.id)
+
+                return (
+                  <li
+                    key={item.id}
+                    className='flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-foreground/[0.045]'
+                  >
+                    {showSelection && (
+                      <Checkbox
+                        aria-label={t('start.deleteHistorySelectItem', { name: item.name })}
+                        checked={checked}
+                        disabled={busy}
+                        className='size-3.5 after:inset-0'
+                        onCheckedChange={(next) => toggleItem(item.id, Boolean(next))}
+                      />
+                    )}
+                    <div className='min-w-0 flex-1'>
+                      <p className='truncate text-[11px] font-medium' title={item.name}>
+                        {item.name}
+                      </p>
+                      {subtitle && (
+                        <p
+                          className='mt-0.5 truncate text-[9px] text-muted-foreground tabular-nums'
+                          title={exactTime}
+                        >
+                          {subtitle}
+                        </p>
+                      )}
+                    </div>
+                    <div className='relative z-10 flex shrink-0 items-center gap-1'>
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='xs'
+                        className='h-6 gap-1 px-2 text-[10px]'
+                        aria-label={t('start.restoreLabel', { name: item.name })}
+                        disabled={busy}
+                        onClick={() => {
+                          setConfirmingClear(false)
+                          onRestoreOne(item.id)
+                        }}
+                      >
+                        <Undo2 className='size-3' />
+                        {t('start.restoreAction')}
+                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <Button
+                              type='button'
+                              variant='ghost'
+                              size='icon-xs'
+                              className='size-6 text-muted-foreground hover:bg-destructive/10 hover:text-destructive'
+                              aria-label={t('start.deletePermanentlyLabel', { name: item.name })}
+                              disabled={busy}
+                              onClick={() => {
+                                setConfirmingClear(false)
+                                onPurgeOne(item.id)
+                              }}
+                            />
+                          }
+                        >
+                          <Trash2 className='size-3' />
+                        </TooltipTrigger>
+                        <TooltipContent side='top'>{t('start.deletePermanently')}</TooltipContent>
+                      </Tooltip>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          </ScrollArea>
+        )}
+
+        {hasDeleted && (confirmingClear || activeSelectedIds.length > 0 || showSelection) && (
+          <footer className='flex items-center justify-between gap-2 border-t border-border/70 bg-muted/25 px-3 py-2'>
+            {confirmingClear ? (
+              <>
+                <span className='min-w-0 truncate text-[10px] font-medium text-destructive'>
+                  {t('start.clearDeleteHistoryConfirm', { count: deletedProjects.length })}
+                </span>
+                <div className='flex shrink-0 items-center gap-1.5'>
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='xs'
+                    className='h-6 px-2 text-[10px]'
+                    disabled={busy}
+                    onClick={() => setConfirmingClear(false)}
+                  >
+                    {t('common.cancel')}
+                  </Button>
+                  <Button
+                    type='button'
+                    variant='destructive'
+                    size='xs'
+                    className='h-6 px-2 text-[10px]'
+                    disabled={busy}
+                    onClick={() => {
+                      setConfirmingClear(false)
+                      setSelectedIds([])
+                      onPurgeAll()
+                    }}
+                  >
+                    {t('start.clearDeleteHistoryAction')}
+                  </Button>
+                </div>
+              </>
+            ) : activeSelectedIds.length > 0 ? (
+              <>
+                <label className='flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground select-none'>
+                  <Checkbox
+                    checked={allFilteredSelected}
+                    disabled={busy}
+                    className='size-3.5 after:inset-0'
+                    onCheckedChange={(next) => toggleAllFiltered(Boolean(next))}
+                  />
+                  <span className='tabular-nums'>
+                    {t('start.deleteHistorySelected', { count: activeSelectedIds.length })}
+                  </span>
+                </label>
+                <div className='flex shrink-0 items-center gap-1.5'>
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='xs'
+                    className='h-6 px-2 text-[10px] text-destructive hover:bg-destructive/10 hover:text-destructive'
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = [...activeSelectedIds]
+                      setSelectedIds([])
+                      onPurgeMany(ids)
+                    }}
+                  >
+                    {t('start.deleteSelectedPermanently', { count: activeSelectedIds.length })}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='xs'
+                    className='h-6 gap-1 px-2 text-[10px]'
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = [...activeSelectedIds]
+                      setSelectedIds([])
+                      onRestoreMany(ids)
+                    }}
+                  >
+                    <Undo2 className='size-3' />
+                    {t('start.restoreSelected', { count: activeSelectedIds.length })}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <label className='flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground select-none'>
+                  <Checkbox
+                    checked={allFilteredSelected}
+                    disabled={busy}
+                    className='size-3.5 after:inset-0'
+                    onCheckedChange={(next) => toggleAllFiltered(Boolean(next))}
+                  />
+                  <span>{t('start.deleteHistorySelectAll')}</span>
+                </label>
+                <Button
+                  type='button'
+                  variant='outline'
+                  size='xs'
+                  className='h-6 gap-1 px-2 text-[10px]'
+                  disabled={busy}
+                  onClick={() => onRestoreMany(filtered.map((item) => item.id))}
+                >
+                  <Undo2 className='size-3' />
+                  {t('start.restoreAll')}
+                </Button>
+              </>
+            )}
+          </footer>
+        )}
+      </PopoverContent>
+    </Popover>
   )
 }

@@ -189,7 +189,7 @@ pub async fn delete_project(app: State<'_, Arc<App>>, name: String) -> Result<De
     Ok(deleted)
 }
 
-/// Lists projects deleted in this session that can still be restored, newest first.
+/// Lists deleted projects in delete history that can still be restored, newest first.
 #[tauri::command]
 #[specta::specta]
 pub fn list_deleted_projects(app: State<'_, Arc<App>>) -> Vec<DeletedProject> {
@@ -212,6 +212,46 @@ pub async fn undo_delete_project(
             app.notify_projects_changed();
         }
         anyhow::Ok(restored)
+    })
+    .await??)
+}
+
+/// Permanently removes either the deleted project with `id` from delete history
+/// or clears the entire delete history when `id` is omitted.
+#[tauri::command]
+#[specta::specta]
+pub async fn purge_deleted_projects(app: State<'_, Arc<App>>, id: Option<String>) -> Result<u32> {
+    let app = Arc::clone(&app);
+    Ok(tokio::task::spawn_blocking(move || {
+        let removed = match id {
+            Some(target) => {
+                app.cancel_delete_notify(&target);
+                match app.library.purge_trashed(&target) {
+                    Some(pending) => {
+                        if let Some(purged) = pending {
+                            notify_running_external_deleted(
+                                &purged.name,
+                                Some(&purged.original_path),
+                            );
+                        }
+                        1
+                    }
+                    None => 0,
+                }
+            }
+            None => {
+                app.cancel_all_delete_notifies();
+                let (removed, pending) = app.library.purge_trash();
+                for purged in pending {
+                    notify_running_external_deleted(&purged.name, Some(&purged.original_path));
+                }
+                removed
+            }
+        };
+        if removed > 0 {
+            app.notify_projects_changed();
+        }
+        anyhow::Ok(removed as u32)
     })
     .await??)
 }

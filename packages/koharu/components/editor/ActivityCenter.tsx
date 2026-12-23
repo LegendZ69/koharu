@@ -58,6 +58,9 @@ const MEASURED = 32e6
 const STALLED = 3000
 /** How long the amount done and the time left each stay before the other takes its place. */
 const TURN = 6000
+/** How near the bottom edge, in pixels, the pointer reveals Activity in Read mode,
+ * matching Reader's bottom indicator reach so ReaderBar and Activity show together. */
+const READER_ACTIVITY_REACH = 80
 
 type TelemetryTab = 'stages' | 'batches' | 'pages'
 
@@ -187,6 +190,7 @@ function jobHasDetails(job: Job): boolean {
 
 export function ActivityCenter() {
   const { t } = useTranslation()
+  const reading = useKoharuStore((state) => state.reading)
   const jobs = useKoharuStore((state) => state.jobs)
   const downloads = useKoharuStore((state) => state.downloads)
   const dismissDownload = useKoharuStore((state) => state.dismissDownload)
@@ -203,19 +207,55 @@ export function ActivityCenter() {
   )
   const failedDownloads = Object.values(downloads).filter((download) => failure(download) !== null)
   const visibleDownloads = [...runningDownloads, ...failedDownloads]
+  const hasItems =
+    activities.length > 0 ||
+    visibleJobs.length > 0 ||
+    visibleDownloads.length > 0 ||
+    chapter !== null
   // Collapsed to its title, which then says whether work runs or failed, so it covers less of
   // the canvas and the panel beside it; like other open things it starts open again next time.
   const [open, setOpen] = useState(true)
   // Details start expanded for every job; track only jobs the user explicitly collapsed.
   const [collapsedJobs, setCollapsedJobs] = useState<Record<number, boolean>>({})
+  const asideRef = useRef<HTMLElement>(null)
+  const pointerFocusRef = useRef(false)
+  const [bottomRevealed, setBottomRevealed] = useState(false)
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
 
-  if (
-    activities.length === 0 &&
-    visibleJobs.length === 0 &&
-    visibleDownloads.length === 0 &&
-    !chapter
-  )
-    return null
+  useEffect(() => {
+    setBottomRevealed(false)
+    setHovered(false)
+    setFocused(false)
+    if (!reading || !hasItems) return
+
+    const handlePointerMove = (event: PointerEvent) => {
+      const parentRect = asideRef.current?.offsetParent?.getBoundingClientRect()
+      const bottom = parentRect && parentRect.height > 0 ? parentRect.bottom : window.innerHeight
+      setBottomRevealed(bottom - event.clientY < READER_ACTIVITY_REACH)
+      if (
+        asideRef.current &&
+        event.target instanceof Node &&
+        !asideRef.current.contains(event.target)
+      ) {
+        setHovered(false)
+      }
+    }
+    const handleLeave = () => {
+      setBottomRevealed(false)
+      setHovered(false)
+    }
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('blur', handleLeave)
+    document.documentElement.addEventListener('pointerleave', handleLeave)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('blur', handleLeave)
+      document.documentElement.removeEventListener('pointerleave', handleLeave)
+    }
+  }, [reading, hasItems])
+
+  if (!hasItems) return null
   const running =
     activities.length > 0 ||
     chapter !== null ||
@@ -225,17 +265,51 @@ export function ActivityCenter() {
     failedDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'failed' || jobHasHaltedStage(job))
   const anyExpanded = visibleJobs.some((job) => !collapsedJobs[job.id] && jobHasDetails(job))
+  const activityVisible = !reading || bottomRevealed || hovered || focused
 
   return (
     <Collapsible
       open={open}
       onOpenChange={setOpen}
-      render={<aside />}
+      render={<aside ref={asideRef} />}
       aria-label={t('activity.title')}
-      data-liquid-glass='surface'
+      data-visible={activityVisible ? 'true' : 'false'}
+      data-liquid-glass={activityVisible ? 'surface' : undefined}
+      onPointerEnter={() => {
+        if (reading && activityVisible) setHovered(true)
+      }}
+      onPointerMove={() => {
+        if (reading && activityVisible) setHovered(true)
+      }}
+      onPointerLeave={() => setHovered(false)}
+      onPointerDownCapture={() => {
+        pointerFocusRef.current = true
+      }}
+      onMouseDownCapture={() => {
+        pointerFocusRef.current = true
+      }}
+      onPointerUpCapture={() => {
+        pointerFocusRef.current = false
+      }}
+      onClickCapture={() => {
+        pointerFocusRef.current = false
+      }}
+      onFocusCapture={() => {
+        if (reading && !pointerFocusRef.current) setFocused(true)
+      }}
+      onBlurCapture={(event) => {
+        pointerFocusRef.current = false
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setFocused(false)
+        }
+      }}
       className={cn(
-        'liquid-glass-surface absolute right-3 bottom-9 z-30 flex max-h-[calc(100%-3rem)] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width] duration-200',
+        'liquid-glass-surface absolute right-3 z-30 flex max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width,opacity] duration-150',
+        reading && open
+          ? 'bottom-15 max-h-[calc(100%-4.5rem)]'
+          : 'bottom-9 max-h-[calc(100%-3rem)]',
         open && (anyExpanded ? 'w-[26rem]' : 'w-80'),
+        activityVisible ? 'opacity-100' : 'pointer-events-none opacity-0',
       )}
     >
       <CollapsibleTrigger className='group flex w-full shrink-0 items-center gap-2 rounded-2xl px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/40'>

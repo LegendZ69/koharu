@@ -473,3 +473,67 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(useKoharuStore.getState().jobs['51']).toBeUndefined())
   })
 })
+
+describe('read mode auto-hide/show', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    useKoharuStore.setState({ reading: false, jobs: {}, downloads: {} })
+  })
+
+  it('auto-hides in Read mode and shows on bottom proximity, hover, or keyboard focus', () => {
+    receivePipeline({
+      kind: 'queued',
+      run: 77,
+      pages: ['p1'],
+      stages: ['translate'],
+      stage_steps: { translate: 1 },
+      page_stages: { p1: ['translate'] },
+      steps: 1,
+      started_at_ms: 0,
+    })
+    useKoharuStore.setState({ reading: true })
+
+    show()
+
+    const aside = screen.getByRole('complementary', { name: translations.activity.title })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+    expect(aside).not.toHaveAttribute('data-liquid-glass')
+    expect(aside.className).toContain('opacity-0')
+    expect(aside.className).toContain('pointer-events-none')
+
+    // Moving the pointer near the bottom edge reveals Activity alongside ReaderBar.
+    fireEvent.pointerMove(window, { clientY: window.innerHeight - 24 })
+    expect(aside).toHaveAttribute('data-visible', 'true')
+    expect(aside).toHaveAttribute('data-liquid-glass', 'surface')
+    expect(aside.className).toContain('opacity-100')
+    expect(aside.className).not.toContain('pointer-events-none')
+
+    // Moving onto the expanded Activity panel keeps it visible even above the bottom edge.
+    fireEvent.pointerEnter(aside)
+    fireEvent.pointerMove(aside, { clientY: 160 })
+    expect(aside).toHaveAttribute('data-visible', 'true')
+
+    // Clicking the trigger to collapse with the mouse must not pin Activity visible after leaving.
+    const trigger = screen.getByRole('button', { name: translations.activity.title })
+    fireEvent.pointerDown(trigger)
+    fireEvent.mouseDown(trigger)
+    fireEvent.focus(trigger)
+    fireEvent.pointerUp(trigger)
+    fireEvent.click(trigger)
+    fireEvent.pointerLeave(aside)
+    fireEvent.pointerMove(window, { clientY: 160 })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+    expect(aside).not.toHaveAttribute('data-liquid-glass')
+
+    // Keyboard focus reveals Activity and blur hides it again.
+    fireEvent.focus(trigger)
+    expect(aside).toHaveAttribute('data-visible', 'true')
+    fireEvent.blur(trigger, { relatedTarget: document.body })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+
+    // Leaving Read mode restores permanent visibility in Edit mode.
+    act(() => useKoharuStore.setState({ reading: false }))
+    expect(aside).toHaveAttribute('data-visible', 'true')
+    expect(aside).toHaveAttribute('data-liquid-glass', 'surface')
+  })
+})

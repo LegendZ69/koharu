@@ -230,10 +230,8 @@ impl App {
     pub fn shutdown(&self) {
         self.projects_watcher.lock().take();
         self.anymex_extensions_watcher.lock().take();
-        for (_, handle) in self.pending_delete_notifiers.lock().drain() {
-            handle.abort();
-        }
-        for purged in self.library.purge_trash() {
+        self.cancel_all_delete_notifies();
+        for purged in self.library.take_all_unnotified() {
             crate::commands::project::notify_running_external_deleted(
                 &purged.name,
                 Some(&purged.original_path),
@@ -512,6 +510,13 @@ impl App {
     /// Cancels any pending external deletion notification for trashed project `id`.
     pub fn cancel_delete_notify(&self, id: &str) {
         if let Some(handle) = self.pending_delete_notifiers.lock().remove(id) {
+            handle.abort();
+        }
+    }
+
+    /// Cancels all pending external deletion notifications.
+    pub fn cancel_all_delete_notifies(&self) {
+        for (_, handle) in self.pending_delete_notifiers.lock().drain() {
             handle.abort();
         }
     }

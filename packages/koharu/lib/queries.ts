@@ -498,6 +498,75 @@ export async function undoDeleteProject(id: string | null = null): Promise<Resto
   }
 }
 
+/** Restores multiple chosen deleted projects from delete history, refreshing once at the end. */
+export async function restoreDeletedProjects(ids: readonly string[]): Promise<RestoredProject[]> {
+  const uniqueIds = [...new Set(ids)].filter((id) => !restoringDeleteIds.has(id))
+  if (uniqueIds.length === 0) return []
+  for (const id of uniqueIds) restoringDeleteIds.add(id)
+  const restoredList: RestoredProject[] = []
+  try {
+    for (const id of uniqueIds) {
+      const restored = await commands.undoDeleteProject(id)
+      dismissDeleteToast(id)
+      if (!restored) continue
+      const readingMode = deletedReadingModes.get(restored.id)
+      if (readingMode !== undefined) {
+        deletedReadingModes.delete(restored.id)
+        useKoharuStore.getState().restoreProjectReadingMode(restored.name, readingMode)
+      }
+      restoredList.push(restored)
+    }
+    await refresh(projectsKey, deletedProjectsKey)
+    for (const restored of restoredList) {
+      if (restored.name !== restored.originalName) {
+        toast.add({
+          type: 'info',
+          title: i18n.t('start.restoredRenamedTitle'),
+          description: i18n.t('start.restoredRenamedDescription', {
+            name: restored.name,
+            original: restored.originalName,
+          }),
+        })
+      }
+    }
+    return restoredList
+  } finally {
+    for (const id of uniqueIds) restoringDeleteIds.delete(id)
+  }
+}
+
+/** Permanently deletes one entry by `id`, or clears all delete history when `id` is `null`. */
+export async function purgeDeletedProjects(id: string | null = null): Promise<number> {
+  const removed = await commands.purgeDeletedProjects(id)
+  if (id === null) {
+    for (const [, toastId] of deleteToasts) toast.close(toastId)
+    deleteToasts.clear()
+    deletedReadingModes.clear()
+  } else {
+    dismissDeleteToast(id)
+    deletedReadingModes.delete(id)
+  }
+  await refresh(deletedProjectsKey)
+  return removed
+}
+
+/** Permanently deletes multiple chosen entries from delete history. */
+export async function purgeDeletedProjectIds(ids: readonly string[]): Promise<number> {
+  const uniqueIds = [...new Set(ids)]
+  if (uniqueIds.length === 0) return 0
+  let total = 0
+  try {
+    for (const id of uniqueIds) {
+      total += await commands.purgeDeletedProjects(id)
+      dismissDeleteToast(id)
+      deletedReadingModes.delete(id)
+    }
+  } finally {
+    await refresh(deletedProjectsKey)
+  }
+  return total
+}
+
 export function useFontPreview(font: FontFamily | undefined, enabled = true) {
   return useQuery({
     queryKey: ['font-preview', font?.name],

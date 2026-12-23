@@ -473,11 +473,17 @@ export type DefaultPrompts = {
   agent_system: string
 }
 
-/**  One recently deleted project held in session trash so deletion can be undone. */
+/**
+ *  One recently deleted project held in delete history so deletion can be
+ *  inspected, selectively restored, or permanently removed.
+ */
 export type DeletedProject = {
   id: string
   name: string
   deletedAtMs: number
+  pages: number
+  completedPages: number
+  sizeBytes: number
 }
 
 /**  The detectors, by id in the section and by name. */
@@ -1958,7 +1964,7 @@ export type ResourceSample = {
   vram_bytes: number | null
 }
 
-/**  Outcome of restoring a recently deleted project from session trash. */
+/**  Outcome of restoring a recently deleted project from delete history. */
 export type RestoredProject = {
   id: string
   originalName: string
@@ -2487,7 +2493,7 @@ export const commands = {
     runner('delete_project', (options) =>
       invoke<DeletedProject>('delete_project', { name }, options),
     ),
-  /** Lists projects deleted in this session that can still be restored, newest first. */
+  /** Lists deleted projects in delete history that can still be restored, newest first. */
   listDeletedProjects: () =>
     runner('list_deleted_projects', (options) =>
       invoke<DeletedProject[]>('list_deleted_projects', {}, options),
@@ -2496,6 +2502,11 @@ export const commands = {
   undoDeleteProject: (id: string | null) =>
     runner('undo_delete_project', (options) =>
       invoke<RestoredProject | null>('undo_delete_project', { id }, options),
+    ),
+  /** Permanently removes either the deleted project with `id` from delete history or clears the entire delete history when `id` is omitted. */
+  purgeDeletedProjects: (id: string | null) =>
+    runner('purge_deleted_projects', (options) =>
+      invoke<number>('purge_deleted_projects', { id }, options),
     ),
   /** Renames a project on disk. Fails if any window currently holds it open. */
   renameProject: (name: string, newName: string) =>

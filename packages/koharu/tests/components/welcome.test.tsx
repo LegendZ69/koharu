@@ -24,6 +24,18 @@ function makeSummary(overrides: Partial<ProjectSummary> & { name: string }): Pro
   }
 }
 
+function makeDeleted(
+  overrides: Partial<DeletedProject> & { id: string; name: string },
+): DeletedProject {
+  return {
+    deletedAtMs: Date.now(),
+    pages: 0,
+    completedPages: 0,
+    sizeBytes: 0,
+    ...overrides,
+  }
+}
+
 function ProjectFlow() {
   const project = useProject().data
   return project ? <p>Opened {project.name}</p> : <StartView />
@@ -122,7 +134,7 @@ describe('StartView', () => {
     vi.spyOn(commands, 'listDeletedProjects').mockImplementation(async () => [...trashed])
     const remove = vi.spyOn(commands, 'deleteProject').mockImplementation(async (name) => {
       projects = projects.filter((project) => project.name !== name)
-      const entry: DeletedProject = { id: 'trash-1', name, deletedAtMs: Date.now() }
+      const entry = makeDeleted({ id: 'trash-1', name, pages: 12, sizeBytes: 4 * 1024 * 1024 })
       trashed = [entry, ...trashed]
       return entry
     })
@@ -142,33 +154,37 @@ describe('StartView', () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     await waitFor(() => expect(remove).toHaveBeenCalledWith('Blue Archive'))
     expect(await screen.findByText('Project deleted')).toBeInTheDocument()
-    expect(
-      await screen.findByRole('button', { name: 'Undo delete Blue Archive' }),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Delete history (1)' })).toBeInTheDocument()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(undo).toHaveBeenCalledWith('trash-1'))
     expect(await screen.findByText('Blue Archive')).toBeInTheDocument()
     await waitFor(() =>
-      expect(
-        screen.queryByRole('button', { name: 'Undo delete Blue Archive' }),
-      ).not.toBeInTheDocument(),
+      expect(screen.queryByRole('button', { name: 'Delete history (1)' })).not.toBeInTheDocument(),
     )
   })
 
-  it('restores multiple deleted projects in LIFO order via header button and Undo shortcut without stealing keys from inputs', async () => {
+  it('shows delete history so the user can choose which deleted project(s) to restore or permanently remove', async () => {
     const user = userEvent.setup()
     let projects: ProjectSummary[] = [
-      makeSummary({ name: 'First Manga' }),
-      makeSummary({ name: 'Second Manga' }),
+      makeSummary({ name: 'First Manga', pages: 48, completedPages: 12 }),
+      makeSummary({ name: 'Second Manga', pages: 24, completedPages: 24 }),
+      makeSummary({ name: 'Third Manga', pages: 10, completedPages: 0 }),
     ]
     let trashed: DeletedProject[] = []
     let seq = 0
     vi.spyOn(commands, 'listProjects').mockImplementation(async () => [...projects])
     vi.spyOn(commands, 'listDeletedProjects').mockImplementation(async () => [...trashed])
     vi.spyOn(commands, 'deleteProject').mockImplementation(async (name) => {
+      const summary = projects.find((project) => project.name === name)
       projects = projects.filter((project) => project.name !== name)
-      const entry: DeletedProject = { id: `trash-${++seq}`, name, deletedAtMs: Date.now() }
+      const entry = makeDeleted({
+        id: `trash-${++seq}`,
+        name,
+        pages: summary?.pages ?? 0,
+        completedPages: summary?.completedPages ?? 0,
+        sizeBytes: seq * 2 * 1024 * 1024,
+      })
       trashed = [entry, ...trashed]
       return entry
     })
@@ -179,15 +195,29 @@ describe('StartView', () => {
       projects = [makeSummary({ name: entry.name }), ...projects]
       return { id: entry.id, originalName: entry.name, name: entry.name }
     })
+    const purge = vi.spyOn(commands, 'purgeDeletedProjects').mockImplementation(async (id) => {
+      if (id === null) {
+        const count = trashed.length
+        trashed = []
+        return count
+      }
+      const before = trashed.length
+      trashed = trashed.filter((item) => item.id !== id)
+      return before - trashed.length
+    })
     renderStartView()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Delete First Manga' }))
     await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Undo delete First Manga' })).toBeInTheDocument(),
+      expect(screen.getByRole('button', { name: 'Delete history (1)' })).toBeInTheDocument(),
     )
     fireEvent.click(await screen.findByRole('button', { name: 'Delete Second Manga' }))
-    const headerUndo = await screen.findByRole('button', { name: 'Undo delete Second Manga' })
-    expect(headerUndo).toHaveTextContent('2')
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Delete history (2)' })).toBeInTheDocument(),
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete Third Manga' }))
+    const historyTrigger = await screen.findByRole('button', { name: 'Delete history (3)' })
+    expect(historyTrigger).toHaveTextContent('3')
 
     // Ctrl/Cmd+Z while a text input is focused must not restore deleted projects.
     const nameInput = screen.getByRole('textbox', { name: 'Project name' })
@@ -195,18 +225,86 @@ describe('StartView', () => {
     fireEvent.keyDown(nameInput, { key: 'z', code: 'KeyZ', ctrlKey: true })
     expect(undo).not.toHaveBeenCalled()
 
-    // Clicking the header Undo button restores the most recently deleted project first.
-    await user.click(headerUndo)
-    await waitFor(() => expect(undo).toHaveBeenCalledWith(null))
-    expect(await screen.findByText('Second Manga')).toBeInTheDocument()
-    expect(
-      await screen.findByRole('button', { name: 'Undo delete First Manga' }),
-    ).toBeInTheDocument()
+    // Open Delete history and restore the oldest entry (First Manga), leaving Third & Second in history.
+    await user.click(historyTrigger)
+    expect(await screen.findByRole('button', { name: 'Restore First Manga' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Restore Second Manga' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Restore Third Manga' })).toBeInTheDocument()
 
-    // Pressing Ctrl+Z outside a field restores the remaining deleted project.
+    // Ctrl+Z while the Delete history popover is open must not blindly restore LIFO.
     fireEvent.keyDown(document.body, { key: 'z', code: 'KeyZ', ctrlKey: true })
-    await waitFor(() => expect(undo).toHaveBeenCalledTimes(2))
+    expect(undo).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Restore First Manga' }))
+    await waitFor(() => expect(undo).toHaveBeenCalledWith('trash-1'))
     expect(await screen.findByText('First Manga')).toBeInTheDocument()
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Restore First Manga' })).not.toBeInTheDocument(),
+    )
+
+    // Permanently remove Second Manga from delete history without restoring it.
+    await user.click(screen.getByRole('button', { name: 'Delete Second Manga permanently' }))
+    await waitFor(() => expect(purge).toHaveBeenCalledWith('trash-2'))
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: 'Restore Second Manga' }),
+      ).not.toBeInTheDocument(),
+    )
+    await waitFor(() => expect(screen.queryByText('Second Manga')).not.toBeInTheDocument())
+
+    // Close popover and press Ctrl+Z to restore the remaining entry (Third Manga).
+    await user.keyboard('{Escape}')
+    fireEvent.keyDown(document.body, { key: 'z', code: 'KeyZ', ctrlKey: true })
+    await waitFor(() => expect(undo).toHaveBeenCalledWith(null))
+    expect(await screen.findByText('Third Manga')).toBeInTheDocument()
+  })
+
+  it('supports multi-selecting items to restore and clearing delete history with confirmation', async () => {
+    const user = userEvent.setup()
+    let projects: ProjectSummary[] = []
+    let trashed: DeletedProject[] = [
+      makeDeleted({ id: 't-3', name: 'Newest', pages: 12, sizeBytes: 5 * 1024 * 1024 }),
+      makeDeleted({ id: 't-2', name: 'Middle', pages: 20, sizeBytes: 10 * 1024 * 1024 }),
+      makeDeleted({ id: 't-1', name: 'Oldest', pages: 8, sizeBytes: 3 * 1024 * 1024 }),
+    ]
+    vi.spyOn(commands, 'listProjects').mockImplementation(async () => [...projects])
+    vi.spyOn(commands, 'listDeletedProjects').mockImplementation(async () => [...trashed])
+    const undo = vi.spyOn(commands, 'undoDeleteProject').mockImplementation(async (id) => {
+      const entry = trashed.find((item) => item.id === id)
+      if (!entry) return null
+      trashed = trashed.filter((item) => item.id !== entry.id)
+      projects = [makeSummary({ name: entry.name }), ...projects]
+      return { id: entry.id, originalName: entry.name, name: entry.name }
+    })
+    const purge = vi.spyOn(commands, 'purgeDeletedProjects').mockImplementation(async (id) => {
+      if (id === null) {
+        const count = trashed.length
+        trashed = []
+        return count
+      }
+      trashed = trashed.filter((item) => item.id !== id)
+      return 1
+    })
+
+    renderStartView()
+
+    await user.click(await screen.findByRole('button', { name: 'Delete history (3)' }))
+    await user.click(await screen.findByRole('checkbox', { name: 'Select Oldest' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select Newest' }))
+
+    await user.click(screen.getByRole('button', { name: 'Restore (2)' }))
+    await waitFor(() => expect(undo).toHaveBeenCalledTimes(2))
+    expect(undo).toHaveBeenCalledWith('t-1')
+    expect(undo).toHaveBeenCalledWith('t-3')
+    expect(await screen.findByText('Oldest')).toBeInTheDocument()
+    expect(screen.getByText('Newest')).toBeInTheDocument()
+
+    // Clear the remaining item with confirmation.
+    await user.click(screen.getByRole('button', { name: 'Clear' }))
+    expect(screen.getByText('Permanently delete 1 item?')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Delete all' }))
+    await waitFor(() => expect(purge).toHaveBeenCalledWith(null))
+    expect(await screen.findByText('No deleted projects')).toBeInTheDocument()
   })
 
   it('enables Edit -> Undo delete in TitleBar on the start screen when deleted projects exist', async () => {
@@ -214,7 +312,7 @@ describe('StartView', () => {
     queryClient.setQueryData(projectKey, null)
     vi.spyOn(commands, 'getOpenProject').mockResolvedValue(null)
     vi.spyOn(commands, 'listDeletedProjects').mockResolvedValue([
-      { id: 'trash-9', name: 'Mashiro-kun', deletedAtMs: Date.now() },
+      makeDeleted({ id: 'trash-9', name: 'Mashiro-kun' }),
     ])
     const undo = vi.spyOn(commands, 'undoDeleteProject').mockResolvedValue({
       id: 'trash-9',
