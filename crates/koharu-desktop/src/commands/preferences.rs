@@ -121,19 +121,14 @@ pub fn get_default_prompts() -> DefaultPrompts {
     }
 }
 
-/// Checks catalog metadata (context/output limits and supported reasoning
-/// levels) for a `vendor/model` reference, combining the live vendor list with
-/// the built-in models.dev catalog.
+/// Inspects live capabilities (context/output limits, reasoning levels and
+/// default, supported sampling parameters and defaults, safety filters) for a
+/// `vendor/model` reference by querying the live provider API and refreshing
+/// the live `models.dev` catalog overlay.
 #[tauri::command]
 #[specta::specta]
 pub async fn check_model_capabilities(reference: String) -> Option<Model> {
-    if let Some(catalog) = koharu_llm::catalog_model(&reference) {
-        return Some(catalog);
-    }
-    koharu_llm::models()
-        .await
-        .into_iter()
-        .find(|model| model.reference == reference)
+    koharu_llm::inspect_model(&reference).await
 }
 
 /// Koharu's own models, and each vendor's that has a key or a sign-in.
@@ -141,6 +136,14 @@ pub async fn check_model_capabilities(reference: String) -> Option<Model> {
 #[specta::specta]
 pub async fn list_models() -> Vec<Model> {
     koharu_llm::models().await
+}
+
+/// Forces a live refresh of the `models.dev` catalog overlay and every
+/// configured vendor's live model list.
+#[tauri::command]
+#[specta::specta]
+pub async fn refresh_models() -> Vec<Model> {
+    koharu_llm::refresh_models().await
 }
 
 /// A vendor, by rig's name, and whether its sign-in or key is stored. What

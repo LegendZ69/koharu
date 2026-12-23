@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     KOHARU,
+    batch_policy::{is_gemini_4, is_gemini_36_plus},
     hosted::{openai_compatible, vertex},
 };
 
@@ -111,6 +112,13 @@ pub fn answers_with(
     let model_id = spec.map_or("", |spec| spec.id.as_str());
     let is_gemini_wire = vendor == gemini::PROVIDER_NAME
         || (vendor == vertex::PROVIDER_NAME && model_id.starts_with("gemini-"));
+    // Per official Gemini/Vertex AI docs, Gemini 3.6+ and Gemini 4 models
+    // ignore custom `temperature`, `topP`, and `topK` values and emit
+    // deprecation warnings (and will return 400 errors in a future release).
+    let gemini_sampling_supported =
+        is_gemini_wire && !is_gemini_4(model_id) && !is_gemini_36_plus(model_id);
+    let catalog_forbids_sampling =
+        spec.is_some_and(|s| matches!(s.sampling, Some(rig_core::catalog::Sampling::Never)));
     let property_count = schema_property_count(&schema);
     let mode = if is_gemini_wire && property_count > GEMINI_MAX_NATIVE_SCHEMA_PROPERTIES {
         OutputMode::Prompted
@@ -124,7 +132,10 @@ pub fn answers_with(
         .default_max_turns(2)
         .add_hook(Whole);
 
-    if let Some(temperature) = generation.temperature {
+    if let Some(temperature) = generation.temperature
+        && !catalog_forbids_sampling
+        && (!is_gemini_wire || gemini_sampling_supported)
+    {
         builder = builder.temperature(temperature);
     }
     if let Some(per_page) = generation.max_tokens.filter(|&n| n > 0) {
@@ -147,11 +158,13 @@ pub fn answers_with(
             // Keep JSON-mode enforcement without sending an oversized schema FSM.
             gen_cfg.insert("responseMimeType".to_owned(), json!("application/json"));
         }
-        if let Some(top_p) = generation.top_p {
-            gen_cfg.insert("topP".to_owned(), json!(top_p));
-        }
-        if let Some(top_k) = generation.top_k {
-            gen_cfg.insert("topK".to_owned(), json!(top_k));
+        if gemini_sampling_supported && !catalog_forbids_sampling {
+            if let Some(top_p) = generation.top_p {
+                gen_cfg.insert("topP".to_owned(), json!(top_p));
+            }
+            if let Some(top_k) = generation.top_k {
+                gen_cfg.insert("topK".to_owned(), json!(top_k));
+            }
         }
         if !gen_cfg.is_empty() {
             merged.insert("generationConfig".to_owned(), Value::Object(gen_cfg));

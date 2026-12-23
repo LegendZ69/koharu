@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use winit::window::Window;
 
 use super::{
-    glass::{GlassRegion, GlassStyle},
+    glass::{GlassRegion, ResolvedGlass},
     paint::{Paint, Painted},
 };
 
@@ -216,7 +216,7 @@ pub struct Compositor {
     glass_uniform_cache: Vec<u8>,
     glass_source: Option<GlassSource>,
     glass_count: usize,
-    glass_style: GlassStyle,
+    glass_enabled: bool,
     canvas: Layer,
     view: Layer,
     popup: Layer,
@@ -496,7 +496,7 @@ impl Compositor {
             glass_uniform_cache: Vec::new(),
             glass_source: None,
             glass_count: 0,
-            glass_style: GlassStyle::Off,
+            glass_enabled: false,
             canvas: layer(),
             view: layer(),
             popup: layer(),
@@ -511,19 +511,19 @@ impl Compositor {
         gpu: &Gpu,
         size: (u32, u32),
         scale: f64,
-        glass_style: GlassStyle,
+        glass: ResolvedGlass,
         glass_dark: bool,
         glass_regions: &[GlassRegion],
         painted: &mut Painted,
         canvas: Option<(&wgpu::Texture, Rect)>,
         captures: Vec<oneshot::Sender<RgbaImage>>,
     ) -> Result<()> {
-        let wanted_alpha = if glass_style.is_enabled() {
+        let wanted_alpha = if glass.enabled {
             self.transparent_alpha.unwrap_or(self.opaque_alpha)
         } else {
             self.opaque_alpha
         };
-        self.glass_style = glass_style;
+        self.glass_enabled = glass.enabled;
         let size_changed = (self.config.width, self.config.height) != size;
         let alpha_changed = self.config.alpha_mode != wanted_alpha;
         if size_changed || alpha_changed {
@@ -566,14 +566,14 @@ impl Compositor {
         if let Some((texture, viewport)) = canvas {
             self.canvas.show(gpu, &self.layout, &self.sampler, texture);
             self.canvas.rect = Some(viewport);
-            if glass_style.is_enabled() && !glass_regions.is_empty() {
+            if glass.enabled && !glass_regions.is_empty() {
                 self.prepare_glass(
                     gpu,
                     texture,
                     size,
                     viewport,
                     scale as f32,
-                    glass_style,
+                    glass,
                     glass_dark,
                     glass_regions,
                 );
@@ -635,7 +635,7 @@ impl Compositor {
         (width, height): (u32, u32),
         viewport: Rect,
         scale: f32,
-        style: GlassStyle,
+        glass: ResolvedGlass,
         dark: bool,
         regions: &[GlassRegion],
     ) {
@@ -676,17 +676,18 @@ impl Compositor {
             });
         }
 
-        let is_clear = style == GlassStyle::Clear;
-        let blur_px = if is_clear { 7.0 } else { 15.0 } * scale;
-        let refract_px = if is_clear { 11.0 } else { 8.5 } * scale;
-        let saturation = if is_clear { 1.12 } else { 1.22 };
-        let rim_intensity = match (is_clear, dark) {
-            (true, true) => 0.22,
-            (true, false) => 0.30,
-            (false, true) => 0.16,
-            (false, false) => 0.24,
+        let t = glass.tint.clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let blur_px = lerp(5.0, 22.0) * scale;
+        let refract_px = lerp(13.0, 5.5) * scale;
+        let saturation = lerp(1.10, 1.28);
+        let rim_intensity = if dark {
+            lerp(0.25, 0.13)
+        } else {
+            lerp(0.33, 0.20)
         };
-        let chromatic_px = if is_clear { 2.0 } else { 1.4 } * scale;
+        let chromatic_px = lerp(2.3, 0.9) * scale;
+        let clarity = 1.0 - t;
 
         let cx0 = viewport.x0 as f32;
         let cy0 = viewport.y0 as f32;
@@ -716,7 +717,7 @@ impl Compositor {
                 canvas: [cx0, cy0, cx1, cy1],
                 metrics: [width as f32, height as f32, region.radius * scale, scale],
                 params: [blur_px, refract_px, saturation, f32::from(dark)],
-                optics: [rim_intensity, chromatic_px, f32::from(is_clear), 0.0],
+                optics: [rim_intensity, chromatic_px, clarity, 0.0],
             };
             let bytes = bytemuck::bytes_of(&uniforms);
             let offset = count * GLASS_UNIFORM_STRIDE;
@@ -735,7 +736,7 @@ impl Compositor {
     }
 
     fn draw(&self, gpu: &Gpu, target: &wgpu::TextureView) {
-        let clear = if self.glass_style.is_enabled() && self.transparent_alpha.is_some() {
+        let clear = if self.glass_enabled && self.transparent_alpha.is_some() {
             wgpu::Color::TRANSPARENT
         } else {
             wgpu::Color::BLACK

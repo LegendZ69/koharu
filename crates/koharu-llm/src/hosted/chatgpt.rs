@@ -16,7 +16,8 @@ use rig_core::{
 use rig_reqwest::ReqwestClient;
 use serde_json::Value;
 
-use super::{Http, Secrets, SignIn, SignInPrompt};
+use super::{Http, Secrets, SignIn, SignInPrompt, catalog};
+use crate::{Model, canonical_reasoning_levels};
 
 pub(super) use rig_core::providers::chatgpt::PROVIDER_NAME;
 
@@ -91,9 +92,9 @@ pub(super) async fn http() -> Result<Option<Http>> {
 }
 
 /// Codex's model list for the signed-in plan, or none when nobody signed in,
-/// each as rig's catalog describes it, and as Codex's list does when the
-/// catalog doesn't.
-pub(super) async fn models(client: &reqwest::Client) -> Result<Vec<ModelSpec>> {
+/// combining live Codex model capabilities (context window, supported reasoning
+/// levels, default reasoning level) with the live `models.dev` catalog overlay.
+pub(super) async fn models(client: &reqwest::Client, live_catalog: &Catalog) -> Result<Vec<Model>> {
     if secrets::get(PROVIDER_NAME).await?.is_none() {
         return Ok(Vec::new());
     }
@@ -120,7 +121,6 @@ pub(super) async fn models(client: &reqwest::Client) -> Result<Vec<ModelSpec>> {
         .and_then(Value::as_array)
         .context("Codex's model list has no `models` array")?;
     let vendor = ProviderId::catalog(PROVIDER_NAME).context("rig knows no ChatGPT vendor")?;
-    let catalog = Catalog::builtin();
     Ok(models
         .iter()
         .filter(|model| {
@@ -130,24 +130,75 @@ pub(super) async fn models(client: &reqwest::Client) -> Result<Vec<ModelSpec>> {
                 .is_none_or(|visibility| visibility.eq_ignore_ascii_case("list"));
             listed && model.get("show_in_picker").and_then(Value::as_bool) != Some(false)
         })
-        .filter_map(|model| {
-            let id = model.get("slug")?.as_str()?;
-            if let Some(found) = catalog.get(vendor, id) {
-                return Some(found.spec.clone());
+        .filter_map(|row| {
+            let id = row.get("slug")?.as_str()?;
+            let spec = catalog::lookup_spec(live_catalog, vendor, id).unwrap_or_else(|| {
+                let mut spec = ModelSpec::new(vendor, id)
+                    .with_tools(true)
+                    .with_reasoning(ReasoningSupport::Unknown { default: None });
+                spec.input.image = true;
+                spec
+            });
+            let mut model = Model::from(&spec);
+            model.metadata_source = "live".to_owned();
+            if let Some(name) = row
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                model.name = name.to_owned();
             }
-            let mut spec = ModelSpec::new(vendor, id).with_tools(true);
-            if let Some(name) = model.get("display_name").and_then(Value::as_str) {
-                spec = spec.with_display_name(name);
+            if let Some(ctx) = row
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                model.context_window = Some(ctx);
             }
-            let reasons = model
+            if let Some(max_out) = row
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                model.max_output_tokens = Some(max_out);
+            }
+            if let Some(levels) = row
                 .get("supported_reasoning_levels")
                 .and_then(Value::as_array)
-                .is_some_and(|levels| !levels.is_empty());
-            if reasons {
-                spec = spec.with_reasoning(ReasoningSupport::Unknown { default: None });
+            {
+                let parsed: Vec<String> = levels
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .as_str()
+                            .or_else(|| entry.get("effort").and_then(Value::as_str))
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect();
+                if !parsed.is_empty() {
+                    model.reasoning = true;
+                    model.reasoning_levels = canonical_reasoning_levels(&parsed);
+                    model.reasoning_source = "live".to_owned();
+                } else {
+                    model.reasoning = false;
+                    model.reasoning_levels.clear();
+                    model.reasoning_default = None;
+                    model.reasoning_source = "live".to_owned();
+                }
             }
-            spec.input.image = true;
-            Some(spec)
+            if let Some(default_level) = row
+                .get("default_reasoning_level")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                model.reasoning_default = Some(default_level);
+            }
+            Some(model)
         })
         .collect())
 }

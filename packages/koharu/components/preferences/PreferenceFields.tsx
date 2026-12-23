@@ -87,6 +87,7 @@ export function PreferenceRow({
   resetLabel,
   children,
   align = 'center',
+  stacked = false,
 }: {
   title: string
   description?: string
@@ -94,12 +95,17 @@ export function PreferenceRow({
   resetLabel?: string
   children: React.ReactNode
   align?: 'center' | 'start'
+  stacked?: boolean
 }) {
   const { t } = useTranslation()
   const label = resetLabel ?? t('settings.resetSetting', { setting: title })
   return (
     <div
-      className={`grid grid-cols-[minmax(150px,0.9fr)_minmax(220px,1.1fr)] gap-6 py-3.5 ${align === 'start' ? 'items-start' : 'items-center'}`}
+      className={
+        stacked
+          ? 'grid gap-3 py-3.5'
+          : `grid grid-cols-[minmax(150px,0.9fr)_minmax(220px,1.1fr)] gap-6 py-3.5 ${align === 'start' ? 'items-start' : 'items-center'}`
+      }
     >
       <div>
         <div className='flex items-center gap-1.5'>

@@ -788,7 +788,7 @@ export type GlassRegion = {
 }
 
 /**  How Liquid Glass is rendered across the window and floating overlays. */
-export type GlassStyle = 'off' | 'regular' | 'clear'
+export type GlassStyle = 'off' | 'system' | 'regular' | 'clear' | 'custom'
 
 /**  A GPU a probe found, and what the runtime makes of it. */
 export type Gpu = {
@@ -1205,7 +1205,10 @@ export type Meta = {
   styles?: Partial<{ [key in Kernel]: { [key in string]: Face } }>
 }
 
-/**  A model the translator or the agent can use, as rig's catalog describes it. */
+/**
+ *  A model the translator or the agent can use, combining live provider
+ *  metadata with the live `models.dev` + built-in catalog.
+ */
 export type Model = {
   /**  A `vendor/model` reference, as the preferences hold one. */
   reference: string
@@ -1215,19 +1218,30 @@ export type Model = {
   images: boolean
   /**  Whether it calls tools, as the agent needs. */
   tools: boolean
-  /**  Maximum context / input tokens reported by the provider or models.dev catalog. */
+  /**  Maximum context / input tokens reported by the live provider or catalog. */
   context_window: number | null
-  /**  Maximum output tokens reported by the provider or models.dev catalog. */
+  /**  Maximum output tokens reported by the live provider or catalog. */
   max_output_tokens: number | null
   /**  Whether the model supports reasoning. */
   reasoning: boolean
   /**
-   *  Verified reasoning levels from the catalog (e.g. `["off", "low", "medium", "high"]`),
-   *  empty when the catalog doesn't enumerate them or the model does not reason.
+   *  Verified reasoning levels (e.g. `["minimal", "low", "medium", "high", "xhigh"]`),
+   *  empty when unknown or when the model does not reason.
    */
   reasoning_levels: string[]
-  /**  Where reasoning metadata came from: `"listed"`, `"unknown"`, or `"none"`. */
+  /**  Provider/model default reasoning level when known (e.g. `"high"`, `"medium"`). */
+  reasoning_default: string | null
+  /**  Where reasoning metadata came from: `"live"`, `"listed"`, `"unknown"`, or `"none"`. */
   reasoning_source: string
+  /**  Live/catalog sampling parameter availability, bounds, and defaults. */
+  sampling: ModelSampling
+  /**
+   *  Configurable safety filter levels supported by this model (empty when
+   *  the provider does not expose adjustable safety thresholds).
+   */
+  safety_filters: string[]
+  /**  Where this model's metadata came from: `"live"`, `"catalog"`, or `"local"`. */
+  metadata_source: string
   /**  Catalog model kind (e.g. `"translation"`), if specified. */
   kind: string | null
   /**  Whether this model runs locally on the user's machine. */
@@ -1236,6 +1250,32 @@ export type Model = {
   input_price: number | null
   /**  Output price in USD per million tokens, if known. */
   output_price: number | null
+}
+
+/**  Sampling parameter availability, bounds, and defaults for a model. */
+export type ModelSampling = {
+  /**
+   *  `"any"` (always accepted), `"reasoning_off"` (accepted only when
+   *  reasoning is off), `"never"` (model ignores/rejects sampling overrides),
+   *  or `"unknown"`.
+   */
+  mode: string
+  /**
+   *  Parameter keys accepted by this model/wire: subset of
+   *  `["temperature", "top_p", "top_k", "max_tokens", "min_p",
+   *  "repeat_penalty", "frequency_penalty", "presence_penalty"]`.
+   */
+  supported: string[]
+  /**  Upper bound for `temperature` when known (e.g. `2.0` or `1.0`). */
+  max_temperature: number | null
+  /**  Model/provider default sampling values when known. */
+  default_temperature: number | null
+  default_top_p: number | null
+  default_top_k: number | null
+  default_min_p: number | null
+  default_repeat_penalty: number | null
+  default_frequency_penalty: number | null
+  default_presence_penalty: number | null
 }
 
 /**  What `add_layer` takes, with every default a new layer gets. */
@@ -2022,6 +2062,17 @@ export type Stroke = {
   width: number
 }
 
+/**  Current operating-system Liquid Glass / transparency preferences. */
+export type SystemGlass = {
+  /**  Whether the OS "Reduce Transparency" accessibility setting is active. */
+  reduce_transparency: boolean
+  /**
+   *  macOS System Settings -> Appearance -> Liquid Glass tint amount (`0.0` = Clear, `1.0` = Tinted),
+   *  when exposed by the OS.
+   */
+  tint_amount: number | null
+}
+
 export type SystemResources = {
   /**  Combined Koharu + helper CPU utilization (0..100 normalized by core count). */
   process_cpu_percent: number
@@ -2414,13 +2465,16 @@ export const commands = {
     runner('get_default_prompts', (options) =>
       invoke<DefaultPrompts>('get_default_prompts', {}, options),
     ),
-  /** Checks catalog metadata (context/output limits and supported reasoning levels) for a `vendor/model` reference, combining the live vendor list with the built-in models.dev catalog. */
+  /** Inspects live capabilities (context/output limits, reasoning levels and default, supported sampling parameters and defaults, safety filters) for a `vendor/model` reference by querying the live provider API and refreshing the live `models.dev` catalog overlay. */
   checkModelCapabilities: (reference: string) =>
     runner('check_model_capabilities', (options) =>
       invoke<Model | null>('check_model_capabilities', { reference }, options),
     ),
   /** Koharu's own models, and each vendor's that has a key or a sign-in. */
   listModels: () => runner('list_models', (options) => invoke<Model[]>('list_models', {}, options)),
+  /** Forces a live refresh of the `models.dev` catalog overlay and every configured vendor's live model list. */
+  refreshModels: () =>
+    runner('refresh_models', (options) => invoke<Model[]>('refresh_models', {}, options)),
   /** Every vendor Koharu lists models from, in its order. */
   listVendors: () =>
     runner('list_vendors', (options) => invoke<Vendor[]>('list_vendors', {}, options)),
@@ -2554,10 +2608,13 @@ export const commands = {
     runner('set_window_controls_visible', (options) =>
       invoke<null>('set_window_controls_visible', { visible }, options),
     ),
+  /** Reads current OS Liquid Glass / Reduce Transparency preferences. */
+  getSystemGlass: () =>
+    runner('get_system_glass', (options) => invoke<SystemGlass>('get_system_glass', {}, options)),
   /** Configures native Liquid Glass backdrop, compositor canvas refraction, and OS window appearance. */
-  setWindowGlass: (style: GlassStyle, appearance: GlassAppearance, dark: boolean) =>
+  setWindowGlass: (style: GlassStyle, tint: number, appearance: GlassAppearance, dark: boolean) =>
     runner('set_window_glass', (options) =>
-      invoke<null>('set_window_glass', { style, appearance, dark }, options),
+      invoke<null>('set_window_glass', { style, tint, appearance, dark }, options),
     ),
   /** Sets the floating glass rectangles over the window, in CSS pixels, for GPU canvas blur and refraction underneath semi-transparent overlays. */
   setGlassRegions: (regions: GlassRegion[]) =>

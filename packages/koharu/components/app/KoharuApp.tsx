@@ -7,7 +7,7 @@ import { TitleBar } from '@/components/app/TitleBar'
 import { Editor } from '@/components/editor/Editor'
 import { SettingsPage } from '@/components/preferences/SettingsPage'
 import { StartView } from '@/components/start/StartView'
-import { useProject } from '@/lib/queries'
+import { useProject, useSystemGlass } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { cn } from '@koharu/ui/lib/utils'
 
@@ -21,6 +21,10 @@ export function KoharuApp() {
   const projectLoaded = project !== undefined
   const settingsOpen = useKoharuStore((state) => state.settingsOpen)
   const liquidGlass = useKoharuStore((state) => state.liquidGlass)
+  const systemGlass = useSystemGlass().data
+  const glassActive =
+    liquidGlass !== 'off' &&
+    !(liquidGlass === 'system' && Boolean(systemGlass?.reduce_transparency))
   const activePage = project?.page
   const activeProjectName = project?.name ?? null
   const lastProjectRef = useRef<string | null>(null)
@@ -47,7 +51,7 @@ export function KoharuApp() {
     <div
       className={cn(
         'relative flex h-screen w-screen flex-col overflow-hidden text-foreground',
-        editorOpen || liquidGlass !== 'off' ? 'bg-transparent' : 'bg-[var(--surface-titlebar)]',
+        editorOpen || glassActive ? 'bg-transparent' : 'bg-[var(--surface-titlebar)]',
       )}
     >
       <TitleBar />

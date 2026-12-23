@@ -73,7 +73,8 @@ export type ReaderLayout = 'continuous' | 'single' | 'spread'
 export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
-export const DEFAULT_LIQUID_GLASS: GlassStyle = 'regular'
+export const DEFAULT_LIQUID_GLASS: GlassStyle = 'system'
+export const DEFAULT_LIQUID_GLASS_TINT = 0.5
 
 export const DEFAULT_CANVAS_SETTINGS = {
   rulers: false,
@@ -373,6 +374,8 @@ interface KoharuStore {
   reading: boolean
   /** Liquid Glass material style across window chrome and floating overlays. */
   liquidGlass: GlassStyle
+  /** Custom Liquid Glass frost/tint level (`0` = clear .. `1` = heavily tinted). */
+  liquidGlassTint: number
   /** Last remembered Read/Edit mode per project name. */
   projectReadingModes: Record<string, boolean>
   /** How pages are laid out in Read mode (continuous vertical scroll by default). */
@@ -408,6 +411,7 @@ interface KoharuStore {
   setGalleryOpen: (open: boolean) => void
   setReading: (reading: boolean) => void
   setLiquidGlass: (style: GlassStyle) => void
+  setLiquidGlassTint: (tint: number) => void
   setProjectReadingMode: (projectName: string, reading: boolean) => void
   restoreProjectReadingMode: (projectName: string, reading: boolean) => void
   forgetProjectReadingMode: (projectName: string) => void
@@ -467,6 +471,7 @@ export const useKoharuStore = create<KoharuStore>()(
       galleryOpen: false,
       reading: false,
       liquidGlass: DEFAULT_LIQUID_GLASS,
+      liquidGlassTint: DEFAULT_LIQUID_GLASS_TINT,
       projectReadingModes: {},
       readerLayout: DEFAULT_CANVAS_SETTINGS.readerLayout,
       readerFit: DEFAULT_CANVAS_SETTINGS.readerFit,
@@ -497,6 +502,12 @@ export const useKoharuStore = create<KoharuStore>()(
       setGalleryOpen: (galleryOpen) => set({ galleryOpen }),
       setReading: (reading) => set({ reading }),
       setLiquidGlass: (liquidGlass) => set({ liquidGlass }),
+      setLiquidGlassTint: (liquidGlassTint) =>
+        set({
+          liquidGlassTint: Number.isFinite(liquidGlassTint)
+            ? Math.min(1, Math.max(0, liquidGlassTint))
+            : DEFAULT_LIQUID_GLASS_TINT,
+        }),
       setProjectReadingMode: (projectName, reading) =>
         set((state) => ({
           reading,
@@ -559,6 +570,7 @@ export const useKoharuStore = create<KoharuStore>()(
           canvasColor: DEFAULT_CANVAS_SETTINGS.canvasColor,
           customCanvasColor: DEFAULT_CANVAS_SETTINGS.customCanvasColor,
           liquidGlass: DEFAULT_LIQUID_GLASS,
+          liquidGlassTint: DEFAULT_LIQUID_GLASS_TINT,
           shortcuts: {},
           processingScope: 'project',
           processingStages: [...pipelineStages],
@@ -598,6 +610,7 @@ export const useKoharuStore = create<KoharuStore>()(
         canvasColor,
         customCanvasColor,
         liquidGlass,
+        liquidGlassTint,
         shortcuts,
         processingScope,
         processingStages,
@@ -620,6 +633,7 @@ export const useKoharuStore = create<KoharuStore>()(
         canvasColor,
         customCanvasColor,
         liquidGlass,
+        liquidGlassTint,
         shortcuts,
         processingScope,
         processingStages,

@@ -34,7 +34,7 @@
 //!   - Catalog context/output limits with conservative documented payload and image caps.
 
 use rig_core::{
-    catalog::{Catalog, ModelSpec},
+    catalog::ModelSpec,
     completion::{Effort, Reasoning},
     providers::{
         anthropic, chatgpt, deepseek, gemini, groq, mistral, openai, registry::ProviderId, xai,
@@ -505,14 +505,9 @@ impl AutoBatchPolicy {
                 .find(|spec| spec.reference() == reference || spec.id == id)?;
             return Some(Self::for_spec(&spec, location, reasoning, generation));
         }
-        let catalog = Catalog::builtin();
+        let catalog = crate::hosted::catalog::current();
         let spec = ProviderId::catalog(vendor)
-            .and_then(|provider| catalog.get(provider, id))
-            .map(|found| {
-                let mut spec = found.spec.clone();
-                spec.id = id.to_owned();
-                spec
-            })
+            .and_then(|provider| crate::hosted::catalog::lookup_spec(&catalog, provider, id))
             .or_else(|| {
                 catalog.resolve(reference).ok().map(|resolved| {
                     let mut spec = resolved.spec.clone();
@@ -665,6 +660,20 @@ pub(crate) fn is_gemini_4(id: &str) -> bool {
         || lower.starts_with("gemini-helium")
 }
 
+/// Whether `id` is a Gemini 3.6+ model (per official Gemini/Vertex docs,
+/// Gemini 3.6+ and Gemini 4 ignore sampling overrides `temperature`/`topP`/`topK`).
+pub(crate) fn is_gemini_36_plus(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("gemini-3.6")
+        || lower.starts_with("gemini-3.7")
+        || lower.starts_with("gemini-3.8")
+        || lower.starts_with("gemini-3.9")
+        || lower.starts_with("gemini-3-6")
+        || lower.starts_with("gemini-3-7")
+        || lower.starts_with("gemini-3-8")
+        || lower.starts_with("gemini-3-9")
+}
+
 /// Whether `id` is a Gemini 3 family model (1,120 default image tokens, separate
 /// 1M input + 64K output windows).
 pub(crate) fn is_gemini_3(id: &str) -> bool {
@@ -762,6 +771,8 @@ fn is_cjk_char(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rig_core::catalog::Catalog;
+
     use super::*;
 
     fn spec(vendor: &str, id: &str) -> ModelSpec {

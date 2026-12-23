@@ -558,12 +558,19 @@
       "interface": "Interface",
       "language": "Language",
       "liquidGlass": "Liquid Glass",
-      "liquidGlassDescription": "Translucent glass chrome with native macOS refraction and live canvas blur.",
+      "liquidGlassDescription": "Translucent glass chrome with native macOS refraction and live canvas blur. System follows your OS transparency and tint preference.",
       "liquidGlassStyles": {
         "off": "Off",
+        "system": "System",
         "regular": "Regular",
-        "clear": "Clear"
+        "clear": "Clear",
+        "custom": "Custom"
       },
+      "liquidGlassSystemReduced": "Following system setting (Reduce Transparency is enabled).",
+      "liquidGlassSystemTint": "Following system Liquid Glass ({{percent}}% tint).",
+      "liquidGlassCustomTint": "Glass tint & frost",
+      "liquidGlassCustomClear": "Clear",
+      "liquidGlassCustomTinted": "Tinted",
       "theme": "Theme",
       "themeDescription": "System follows the operating-system setting.",
       "themes": {
@@ -657,7 +664,25 @@
       "pipelineSectionDescription": "Live controls for concurrency, model residency, and GPU memory caching.",
       "preparing": "Getting the graphics processor ready…",
       "presets": "Presets",
-      "presetsDescription": "Start from upstream koharu-rs/koharu defaults or apply a cooler performance-core profile.",
+      "presetsDescription": "Apply a Cool, Balanced, Performance, or Max hardware profile, or reset to upstream koharu-rs/koharu defaults.",
+      "presetProfiles": {
+        "cool": {
+          "label": "Cool",
+          "description": "Low heat & VRAM, 1 page in flight, flush GPU cache"
+        },
+        "balanced": {
+          "label": "Balanced",
+          "description": "P-core threads, smooth responsiveness, 3 pages in flight"
+        },
+        "performance": {
+          "label": "Performance",
+          "description": "High multi-core throughput, 6 pages in flight, 10m keep-alive"
+        },
+        "max": {
+          "label": "Max",
+          "description": "All logical cores, 16 pages in flight, 30m keep-alive"
+        }
+      },
       "rayonThreads": "Rayon CPU threads",
       "rayonThreadsDescription": "Parallel image/CPU worker pool size (takes effect on restart). Upstream default: all logical cores.",
       "restartNotice": "Changes to GPU device selection or Rayon/Tokio thread pools take effect after restarting Koharu.",
@@ -820,10 +845,14 @@
       "modelDescription": "Choose the language model used for translation.",
       "translationModel": "Translation model",
       "translationModelDescription": "Used whenever the translation stage runs.",
+      "refreshLiveModels": "Refresh live models",
       "generation": "Generation",
-      "generationDescription": "Sampling, token limits, reasoning, and safety options.",
+      "generationDescription": "Live model sampling, token limits, reasoning, and safety options.",
       "sampling": "Sampling",
-      "samplingDescription": "Leave empty to use the provider default.",
+      "samplingDescription": "Leave empty to use the model or provider default.",
+      "samplingUnsupported": "This model ignores custom sampling overrides (temperature, top-p, top-k).",
+      "samplingReasoningOffHint": "Custom sampling overrides apply only when Reasoning is set to Off.",
+      "defaultValue": "Default ({{value}})",
       "setByProvider": "Default ({{provider}})",
       "temperature": "Temperature",
       "topK": "Top-K",
@@ -835,15 +864,22 @@
       "frequencyPenalty": "Frequency penalty",
       "presencePenalty": "Presence penalty",
       "limits": "Model limits",
-      "limitsDescription": "Reported by the model catalog when available.",
+      "limitsDescription": "Fetched live from the provider API and model catalog.",
+      "liveMetadata": "Live",
+      "catalogMetadata": "Catalog",
+      "localMetadata": "Local",
       "contextTokens": "Context: {{count}} tokens",
       "contextUnknown": "Context length unknown",
       "outputTokens": "Max output: {{count}} tokens",
       "outputUnknown": "Max output unknown",
+      "providerDefaultWithLevel": "Provider default ({{level}})",
+      "reasoningUnsupported": "This model does not expose configurable reasoning levels.",
       "reasoningFromCatalog": "Supported levels: {{levels}}",
-      "checkLevels": "Check supported levels",
+      "reasoningFromLive": "Live supported levels: {{levels}}",
+      "checkLevels": "Refresh live capabilities",
       "safetyFilter": "Safety filter",
       "safetyFilterDescription": "Controls content moderation thresholds on supported providers.",
+      "safetyFilterUnsupported": "Not configurable for {{provider}}.",
       "safetyLevels": {
         "default": "Provider default",
         "off": "Off",

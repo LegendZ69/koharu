@@ -51,6 +51,7 @@ export const vendorsKey = ['vendors'] as const
 export const defaultPromptsKey = ['default-prompts'] as const
 export const hardwareKey = ['hardware'] as const
 export const hardwareCapabilitiesKey = ['hardware-capabilities'] as const
+export const systemGlassKey = ['system-glass'] as const
 
 /** The open project as the editor lists it: its name, the page the canvas shows, its pages, and
  * its history, read through the scene's own queries. */
@@ -237,6 +238,21 @@ export function useHardwareCapabilities() {
   })
 }
 
+/** Current OS Liquid Glass / Reduce Transparency settings (refreshed on focus). */
+export function useSystemGlass() {
+  return useQuery({
+    queryKey: systemGlassKey,
+    queryFn: () =>
+      commands.getSystemGlass().catch(() => ({
+        reduce_transparency: false,
+        tint_amount: null,
+      })),
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  })
+}
+
 /** The preferences as the desktop last read or saved them, which a failed save shows again: a
  * file that can't be written may not read either. */
 let stored: Preferences | undefined
@@ -290,6 +306,14 @@ export function useEditPreferences() {
 /** The models the translator and the agent can use. */
 export function useModels() {
   return useQuery({ queryKey: modelsKey, queryFn: () => commands.listModels() })
+}
+
+/** Forces a live refresh of the models.dev catalog overlay and all configured
+ * provider model endpoints, updating the shared `models` query cache. */
+export async function refreshLiveModels() {
+  const fresh = await commands.refreshModels()
+  queryClient.setQueryData(modelsKey, fresh)
+  return fresh
 }
 
 /** The configured language-model providers and their connection state. */

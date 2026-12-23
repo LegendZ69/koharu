@@ -25,13 +25,14 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::{
-    Endpoint, Http, Providers, catalog_id, config,
+    Endpoint, Http, Providers, catalog, catalog_id, config,
     google_auth::{
         Bearer, GoogleCredential, OAuthIdentity, gcloud_default_project, list_accessible_projects,
         load_credential,
     },
     model, reqwest, spec, unlisted, vertex,
 };
+use crate::Model;
 
 pub(super) use rig_core::providers::gemini::PROVIDER_NAME;
 
@@ -380,11 +381,78 @@ async fn resolve_aq_endpoint(key: &str, gl_base: &str, vertex_host: &str) -> Api
 
 /// Lists Google Gemini models for the configured credential, or none while
 /// unconfigured.
-pub(super) async fn models(endpoint: Option<&Endpoint>) -> Result<Vec<ModelSpec>> {
+pub(super) async fn models(
+    endpoint: Option<&Endpoint>,
+    live_catalog: &Catalog,
+) -> Result<Vec<Model>> {
     let Some(credential) = load_credential(PROVIDER_NAME).await? else {
         return Ok(Vec::new());
     };
-    models_with(credential, endpoint, BASE_URL, VERTEX_EXPRESS_HOST).await
+    models_with(
+        credential,
+        endpoint,
+        BASE_URL,
+        VERTEX_EXPRESS_HOST,
+        live_catalog,
+    )
+    .await
+}
+
+/// Inspects a single Gemini model live via `GET /v1beta/models/{id}` (or
+/// delegates to Vertex AI when the credential routes through Vertex).
+pub(super) async fn inspect_model(
+    id: &str,
+    endpoint: Option<&Endpoint>,
+    live_catalog: &Catalog,
+) -> Result<Option<Model>> {
+    let filed = catalog_id(PROVIDER_NAME)?;
+    let Some(target) = resolve_target(endpoint).await? else {
+        return Ok(catalog::lookup_spec(live_catalog, filed, id).map(|s| Model::from(&s)));
+    };
+    match target {
+        ResolvedGeminiTarget::VertexExpress { .. } | ResolvedGeminiTarget::VertexOAuth { .. } => {
+            let mut m = vertex::inspect_model(id, endpoint, live_catalog)
+                .await?
+                .unwrap_or_else(|| {
+                    Model::from(
+                        &catalog::lookup_spec(live_catalog, filed, id)
+                            .unwrap_or_else(|| unlisted(filed, id)),
+                    )
+                });
+            m.vendor = PROVIDER_NAME.to_owned();
+            m.reference = format!("{PROVIDER_NAME}/{id}");
+            Ok(Some(m))
+        }
+        ResolvedGeminiTarget::GenerativeLanguage {
+            base_url,
+            api_key,
+            http,
+        } => {
+            let root = base_url.trim_end_matches('/');
+            let uri = format!("{root}/v1beta/models/{id}");
+            let mut builder = http::Request::get(&uri);
+            if let Some(key) = api_key.as_deref() {
+                builder = builder.header("x-goog-api-key", key);
+            }
+            if let Ok(request) = builder.body(RequestBody::Bytes(bytes::Bytes::new()))
+                && let Ok(response) = http.send(request).await
+                && let Ok(response) = http_client::reject_non_success(response).await
+            {
+                let mut body = Vec::new();
+                let mut stream = response.into_body();
+                while let Ok(Some(chunk)) = stream.try_next().await {
+                    body.extend_from_slice(&chunk);
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&body)
+                    && let Some(listed) = parse_model_object(&value)
+                    && let Some(model) = model_from_listed(filed, listed, live_catalog)
+                {
+                    return Ok(Some(model));
+                }
+            }
+            Ok(catalog::lookup_spec(live_catalog, filed, id).map(|s| Model::from(&s)))
+        }
+    }
 }
 
 async fn try_vertex_express(
@@ -393,7 +461,8 @@ async fn try_vertex_express(
     custom_base: Option<&str>,
     vertex_host: &str,
     filed: ProviderId,
-) -> Option<Vec<ModelSpec>> {
+    live_catalog: &Catalog,
+) -> Option<Vec<Model>> {
     if custom_base.is_some() {
         return None;
     }
@@ -408,7 +477,7 @@ async fn try_vertex_express(
         return None;
     }
     cache_endpoint(key, ApiKeyEndpoint::VertexExpress).await;
-    Some(vertex::express_gemini_models(filed))
+    Some(vertex::express_gemini_models(filed, live_catalog))
 }
 
 async fn try_vertex_oauth(
@@ -417,13 +486,14 @@ async fn try_vertex_oauth(
     custom_base: Option<&str>,
     vertex_host: &str,
     filed: ProviderId,
-) -> Option<Vec<ModelSpec>> {
+    live_catalog: &Catalog,
+) -> Option<Vec<Model>> {
     if custom_base.is_some() {
         return None;
     }
     let identity = identity?;
     let _project = resolve_vertex_oauth_project(identity, endpoint, vertex_host).await?;
-    Some(vertex::express_gemini_models(filed))
+    Some(vertex::express_gemini_models(filed, live_catalog))
 }
 
 async fn models_with(
@@ -431,7 +501,8 @@ async fn models_with(
     endpoint: Option<&Endpoint>,
     default_base: &str,
     vertex_host: &str,
-) -> Result<Vec<ModelSpec>> {
+    live_catalog: &Catalog,
+) -> Result<Vec<Model>> {
     let filed = catalog_id(PROVIDER_NAME)?;
     let custom_base = base_url_of(endpoint);
     let root = custom_base
@@ -443,8 +514,8 @@ async fn models_with(
 
     match list_generative_language_models(&http, api_key.as_deref(), root).await {
         Ok(listed) => {
-            let specs = specs_from_listed(filed, listed);
-            if !specs.is_empty() {
+            let models = models_from_listed(filed, listed, live_catalog);
+            if !models.is_empty() {
                 if custom_base.is_none() {
                     if let Some(key) = api_key.as_deref() {
                         cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
@@ -452,12 +523,12 @@ async fn models_with(
                         cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
                     }
                 }
-                return Ok(specs);
+                return Ok(models);
             }
             if probe_count_tokens(&http, api_key.as_deref(), &format!("{root}/v1beta/models")).await
             {
                 tracing::warn!(
-                    "Gemini /v1beta/models returned no usable models; using built-in catalog after verifying credential"
+                    "Gemini /v1beta/models returned no usable models; using live catalog after verifying credential"
                 );
                 if custom_base.is_none() {
                     if let Some(key) = api_key.as_deref() {
@@ -466,7 +537,7 @@ async fn models_with(
                         cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
                     }
                 }
-                return Ok(catalog_models(filed));
+                return Ok(catalog_models(filed, live_catalog));
             }
             bail!("Gemini /v1beta/models returned no usable models")
         }
@@ -477,6 +548,7 @@ async fn models_with(
                 custom_base.as_deref(),
                 vertex_host,
                 filed,
+                live_catalog,
             )
             .await
             {
@@ -489,7 +561,7 @@ async fn models_with(
             if probe_count_tokens(&http, api_key.as_deref(), &format!("{root}/v1beta/models")).await
             {
                 tracing::warn!(
-                    "Gemini /v1beta/models failed ({error:#}); using built-in catalog after verifying credential"
+                    "Gemini /v1beta/models failed ({error:#}); using live catalog after verifying credential"
                 );
                 if custom_base.is_none() {
                     if let Some(key) = api_key.as_deref() {
@@ -498,7 +570,7 @@ async fn models_with(
                         cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
                     }
                 }
-                return Ok(catalog_models(filed));
+                return Ok(catalog_models(filed, live_catalog));
             }
             if api_key.as_deref().is_some_and(|key| key.starts_with("AQ."))
                 && let Some(models) = try_vertex_express(
@@ -507,6 +579,7 @@ async fn models_with(
                     custom_base.as_deref(),
                     vertex_host,
                     filed,
+                    live_catalog,
                 )
                 .await
             {
@@ -518,6 +591,7 @@ async fn models_with(
                 custom_base.as_deref(),
                 vertex_host,
                 filed,
+                live_catalog,
             )
             .await
             {
@@ -533,6 +607,7 @@ async fn models_with(
                     custom_base.as_deref(),
                     vertex_host,
                     filed,
+                    live_catalog,
                 )
                 .await
             {
@@ -544,6 +619,7 @@ async fn models_with(
                 custom_base.as_deref(),
                 vertex_host,
                 filed,
+                live_catalog,
             )
             .await
             {
@@ -557,6 +633,13 @@ async fn models_with(
 struct ListedModel {
     id: String,
     display_name: Option<String>,
+    input_token_limit: Option<u32>,
+    output_token_limit: Option<u32>,
+    temperature: Option<f64>,
+    max_temperature: Option<f64>,
+    top_p: Option<f64>,
+    top_k: Option<u32>,
+    thinking: Option<bool>,
 }
 
 enum ListError {
@@ -642,6 +725,68 @@ fn classify_http_error(error: http_client::Error) -> ListError {
     }
 }
 
+fn parse_model_object(value: &Value) -> Option<ListedModel> {
+    let entry = value.as_object()?;
+    if let Some(methods) = entry
+        .get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+        && !methods
+            .iter()
+            .any(|method| method.as_str() == Some("generateContent"))
+    {
+        return None;
+    }
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|name| name.strip_prefix("models/").unwrap_or(name))
+        .filter(|name| !name.is_empty());
+    let base_id = entry
+        .get("baseModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|id| id.strip_prefix("models/").unwrap_or(id))
+        .filter(|id| !id.is_empty());
+    let id = name.or(base_id)?;
+    let display_name = entry
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let input_token_limit = entry
+        .get("inputTokenLimit")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let output_token_limit = entry
+        .get("outputTokenLimit")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let temperature = entry.get("temperature").and_then(Value::as_f64);
+    let max_temperature = entry.get("maxTemperature").and_then(Value::as_f64);
+    let top_p = entry.get("topP").and_then(Value::as_f64);
+    let top_k = entry
+        .get("topK")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    let thinking = entry.get("thinking").and_then(Value::as_bool);
+    Some(ListedModel {
+        id: id.to_owned(),
+        display_name,
+        input_token_limit,
+        output_token_limit,
+        temperature,
+        max_temperature,
+        top_p,
+        top_k,
+        thinking,
+    })
+}
+
 /// Decodes one page of `GET /v1beta/models`. Prefers `name` (the callable model
 /// resource id without `models/`) over `baseModelId`, skips malformed entries
 /// instead of failing the page, and skips entries whose
@@ -659,43 +804,9 @@ fn parse_models_page(body: &[u8]) -> Result<(Vec<ListedModel>, Option<String>)> 
     };
     let mut models = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(entry) = entry.as_object() else {
-            continue;
-        };
-        if let Some(methods) = entry
-            .get("supportedGenerationMethods")
-            .and_then(Value::as_array)
-            && !methods
-                .iter()
-                .any(|method| method.as_str() == Some("generateContent"))
-        {
-            continue;
+        if let Some(parsed) = parse_model_object(entry) {
+            models.push(parsed);
         }
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .map(|name| name.strip_prefix("models/").unwrap_or(name))
-            .filter(|name| !name.is_empty());
-        let base_id = entry
-            .get("baseModelId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .map(|id| id.strip_prefix("models/").unwrap_or(id))
-            .filter(|id| !id.is_empty());
-        let Some(id) = name.or(base_id) else {
-            continue;
-        };
-        let display_name = entry
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        models.push(ListedModel {
-            id: id.to_owned(),
-            display_name,
-        });
     }
     let next = object
         .get("nextPageToken")
@@ -706,40 +817,84 @@ fn parse_models_page(body: &[u8]) -> Result<(Vec<ListedModel>, Option<String>)> 
     Ok((models, next))
 }
 
-fn specs_from_listed(vendor: ProviderId, listed: Vec<ListedModel>) -> Vec<ModelSpec> {
-    let catalog = Catalog::builtin();
+fn model_from_listed(
+    vendor: ProviderId,
+    listed: ListedModel,
+    live_catalog: &Catalog,
+) -> Option<Model> {
+    let found = catalog::lookup_spec(live_catalog, vendor, &listed.id);
+    if found
+        .as_ref()
+        .is_some_and(|spec| !spec.tools && !spec.structured_output)
+    {
+        return None;
+    }
+    if found
+        .as_ref()
+        .is_some_and(|spec| spec.details.output.is_some_and(|output| output.image))
+    {
+        return None;
+    }
+    let spec = found.unwrap_or_else(|| {
+        let name = listed
+            .display_name
+            .clone()
+            .unwrap_or_else(|| listed.id.clone());
+        unlisted(vendor, &listed.id).with_display_name(name)
+    });
+    let mut model = Model::from(&spec);
+    model.metadata_source = "live".to_owned();
+    if let Some(limit) = listed.input_token_limit {
+        model.context_window = Some(limit);
+    }
+    if let Some(limit) = listed.output_token_limit {
+        model.max_output_tokens = Some(limit);
+    }
+    if model.sampling.mode != "never" {
+        if let Some(max_temp) = listed.max_temperature {
+            model.sampling.max_temperature = Some(max_temp);
+        }
+        if let Some(temp) = listed.temperature {
+            model.sampling.default_temperature = Some(temp);
+        }
+        if let Some(top_p) = listed.top_p {
+            model.sampling.default_top_p = Some(top_p);
+        }
+        if let Some(top_k) = listed.top_k {
+            model.sampling.default_top_k = Some(top_k);
+        }
+    }
+    if let Some(thinking) = listed.thinking {
+        if !thinking {
+            model.reasoning = false;
+            model.reasoning_levels.clear();
+            model.reasoning_default = None;
+            model.reasoning_source = "live".to_owned();
+        } else if !model.reasoning {
+            model.reasoning = true;
+            if model.reasoning_levels.is_empty() {
+                model.reasoning_source = "unknown".to_owned();
+            }
+        }
+    }
+    Some(model)
+}
+
+fn models_from_listed(
+    vendor: ProviderId,
+    listed: Vec<ListedModel>,
+    live_catalog: &Catalog,
+) -> Vec<Model> {
     let mut seen = HashSet::new();
     listed
         .into_iter()
         .filter(|model| seen.insert(model.id.clone()))
-        .filter_map(|model| {
-            let found = catalog.get(vendor, &model.id).map(|found| {
-                let mut spec = found.spec.clone();
-                spec.id = model.id.clone();
-                spec
-            });
-            if found
-                .as_ref()
-                .is_some_and(|spec| !spec.tools && !spec.structured_output)
-            {
-                return None;
-            }
-            if found
-                .as_ref()
-                .is_some_and(|spec| spec.details.output.is_some_and(|output| output.image))
-            {
-                return None;
-            }
-            Some(found.unwrap_or_else(|| {
-                let name = model.display_name.unwrap_or_else(|| model.id.clone());
-                unlisted(vendor, &model.id).with_display_name(name)
-            }))
-        })
+        .filter_map(|model| model_from_listed(vendor, model, live_catalog))
         .collect()
 }
 
-fn catalog_models(vendor: ProviderId) -> Vec<ModelSpec> {
-    let mut listed: Vec<ModelSpec> = Catalog::builtin()
+fn catalog_models(vendor: ProviderId, live_catalog: &Catalog) -> Vec<Model> {
+    let mut listed: Vec<ModelSpec> = live_catalog
         .iter()
         .filter(|spec| spec.provider.vendor() == vendor.vendor())
         .filter(|spec| {
@@ -749,7 +904,7 @@ fn catalog_models(vendor: ProviderId) -> Vec<ModelSpec> {
         .cloned()
         .collect();
     listed.sort_by(|left, right| left.id.cmp(&right.id));
-    listed
+    listed.iter().map(Model::from).collect()
 }
 
 /// Verifies that the credential is accepted on `models_base` via a free
@@ -879,21 +1034,51 @@ mod tests {
         let (listed, next) = parse_models_page(body.to_string().as_bytes()).unwrap();
         assert_eq!(next.as_deref(), Some("page-2"));
         let vendor = catalog_id(PROVIDER_NAME).unwrap();
-        let specs = specs_from_listed(vendor, listed);
-        let ids: Vec<&str> = specs.iter().map(|spec| spec.id.as_str()).collect();
+        let models = models_from_listed(vendor, listed, Catalog::builtin());
+        let refs: Vec<&str> = models
+            .iter()
+            .map(|model| model.reference.as_str())
+            .collect();
         assert_eq!(
-            ids,
+            refs,
             vec![
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-20250601",
-                "gemini-next-gen",
+                "gcp.gemini/gemini-2.5-flash",
+                "gcp.gemini/gemini-2.5-flash-20250601",
+                "gcp.gemini/gemini-next-gen",
             ]
         );
-        assert!(
-            specs
-                .iter()
-                .all(|spec| spec.provider.vendor() == PROVIDER_NAME)
-        );
+        assert!(models.iter().all(|model| model.vendor == PROVIDER_NAME));
+        assert!(models.iter().all(|model| model.metadata_source == "live"));
+    }
+
+    #[test]
+    fn parses_live_gemini_limits_sampling_defaults_and_thinking() {
+        let body = json!({
+            "models": [{
+                "name": "models/gemini-2.5-flash",
+                "displayName": "Gemini 2.5 Flash",
+                "inputTokenLimit": 1048576,
+                "outputTokenLimit": 65536,
+                "temperature": 1.0,
+                "maxTemperature": 2.0,
+                "topP": 0.95,
+                "topK": 64,
+                "thinking": true,
+                "supportedGenerationMethods": ["generateContent"]
+            }]
+        });
+        let (listed, _) = parse_models_page(body.to_string().as_bytes()).unwrap();
+        let vendor = catalog_id(PROVIDER_NAME).unwrap();
+        let models = models_from_listed(vendor, listed, Catalog::builtin());
+        assert_eq!(models.len(), 1);
+        let m = &models[0];
+        assert_eq!(m.context_window, Some(1_048_576));
+        assert_eq!(m.max_output_tokens, Some(65_536));
+        assert_eq!(m.sampling.default_temperature, Some(1.0));
+        assert_eq!(m.sampling.max_temperature, Some(2.0));
+        assert_eq!(m.sampling.default_top_p, Some(0.95));
+        assert_eq!(m.sampling.default_top_k, Some(64));
+        assert!(!m.safety_filters.is_empty());
     }
 
     #[tokio::test]
@@ -918,11 +1103,16 @@ mod tests {
             None,
             &gl_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await
         .unwrap();
-        assert!(models.iter().any(|m| m.id == "gemini-2.5-flash"));
-        assert!(models.iter().all(|m| m.provider.vendor() == PROVIDER_NAME));
+        assert!(
+            models
+                .iter()
+                .any(|m| m.reference == "gcp.gemini/gemini-2.5-flash")
+        );
+        assert!(models.iter().all(|m| m.vendor == PROVIDER_NAME));
     }
 
     #[tokio::test]
@@ -948,6 +1138,7 @@ mod tests {
             None,
             &gl_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await;
         assert!(result.is_err());
@@ -986,11 +1177,16 @@ mod tests {
             None,
             &gl_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await
         .unwrap();
-        assert!(models.iter().any(|m| m.id == "gemini-3.8-flash"));
-        assert!(models.iter().all(|m| m.provider.vendor() == PROVIDER_NAME));
+        assert!(
+            models
+                .iter()
+                .any(|m| m.reference == "gcp.gemini/gemini-3.8-flash")
+        );
+        assert!(models.iter().all(|m| m.vendor == PROVIDER_NAME));
 
         let connected = connect_with(
             "gemini-3.8-flash",
@@ -1035,11 +1231,15 @@ mod tests {
             None,
             &paged_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await
         .unwrap();
-        let ids: Vec<&str> = paged.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+        let refs: Vec<&str> = paged.iter().map(|m| m.reference.as_str()).collect();
+        assert_eq!(
+            refs,
+            vec!["gcp.gemini/gemini-2.5-flash", "gcp.gemini/gemini-2.5-pro"]
+        );
 
         let broken_body_base = spawn_server(|method, path| {
             if method == "GET" && path.starts_with("/v1beta/models") {
@@ -1057,10 +1257,15 @@ mod tests {
             None,
             &broken_body_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await
         .unwrap();
-        assert!(fallback.iter().any(|m| m.id == "gemini-2.5-flash"));
+        assert!(
+            fallback
+                .iter()
+                .any(|m| m.reference == "gcp.gemini/gemini-2.5-flash")
+        );
     }
 
     #[tokio::test]
@@ -1086,6 +1291,7 @@ mod tests {
             None,
             &gl_base,
             &vertex_base,
+            Catalog::builtin(),
         )
         .await;
         assert!(result.is_err());
@@ -1140,11 +1346,17 @@ mod tests {
         .to_string();
         let cred = crate::hosted::google_auth::parse_credential(&adc_json).unwrap();
 
-        let models = models_with(cred.clone(), None, &gl_base, &vertex_base)
-            .await
-            .unwrap();
+        let models = models_with(
+            cred.clone(),
+            None,
+            &gl_base,
+            &vertex_base,
+            Catalog::builtin(),
+        )
+        .await
+        .unwrap();
         assert!(!models.is_empty());
-        assert!(models.iter().all(|m| m.provider.vendor() == PROVIDER_NAME));
+        assert!(models.iter().all(|m| m.vendor == PROVIDER_NAME));
 
         let connected = connect_with_bases("gemini-3.8-flash", cred, None, &gl_base, &vertex_base)
             .await

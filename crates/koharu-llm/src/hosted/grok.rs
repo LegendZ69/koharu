@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{Http, SignIn, reqwest, unlisted, untimed};
-use crate::SignInPrompt;
+use super::{Http, SignIn, catalog, reqwest, unlisted, untimed};
+use crate::{Model, SignInPrompt};
 
 pub(crate) const PROVIDER_NAME: &str = "grok";
 
@@ -263,12 +263,12 @@ impl SignIn for Plan {
     }
 }
 
-/// What rig's catalog says of xAI's `id`, filed under the plan, or nothing
+/// What the live catalog says of xAI's `id`, filed under the plan, or nothing
 /// certain of a model it doesn't list.
-fn spec(id: &str) -> Result<ModelSpec> {
+fn spec(id: &str, live_catalog: &Catalog) -> Result<ModelSpec> {
     let plan = ProviderId::declare(PROVIDER_NAME)?;
     let api = ProviderId::catalog(xai::PROVIDER_NAME).context("rig knows no xAI vendor")?;
-    Ok(match Catalog::builtin().get(api, id) {
+    Ok(match live_catalog.get(api, id) {
         Some(found) => {
             let mut spec = found.spec.clone();
             spec.provider = plan;
@@ -285,18 +285,21 @@ pub(super) async fn connect(id: &str, base_url: Option<String>) -> Result<DynMod
     if secrets::get(PROVIDER_NAME).await?.is_none() {
         bail!("Grok isn't signed in");
     }
+    let live_catalog = catalog::current();
     // The HTTP client puts the sign-in's token on each request.
     let mut model = OpenAIConfig::with_key(&xai::DIALECT, String::new())
         .with_base_url(base_url.unwrap_or_else(|| URL.to_owned()))
         .connect(Http::signed_in(Plan(id.to_owned())))
         .completion(id);
-    model.wire = model.wire.with_facts(ModelFacts::new(spec(id)?));
+    model.wire = model
+        .wire
+        .with_facts(ModelFacts::new(spec(id, &live_catalog)?).with_catalog(&live_catalog));
     Ok(untimed(model))
 }
 
 /// The plan's language models, from its endpoint's list, or none when
 /// nobody signed in.
-pub(super) async fn models(base_url: Option<String>) -> Result<Vec<ModelSpec>> {
+pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> Result<Vec<Model>> {
     if secrets::get(PROVIDER_NAME).await?.is_none() {
         return Ok(Vec::new());
     }
@@ -330,7 +333,7 @@ pub(super) async fn models(base_url: Option<String>) -> Result<Vec<ModelSpec>> {
         }) {
             continue;
         }
-        let mut spec = spec(id)?;
+        let mut spec = spec(id, live_catalog)?;
         // A model the catalog knows as neither calling tools nor keeping to a
         // schema writes no text Koharu reads.
         if !spec.tools && !spec.structured_output {
@@ -339,7 +342,9 @@ pub(super) async fn models(base_url: Option<String>) -> Result<Vec<ModelSpec>> {
         if let Some(name) = row.get("name").and_then(Value::as_str) {
             spec = spec.with_display_name(name);
         }
-        models.push(spec);
+        let mut model = Model::from(&spec);
+        model.metadata_source = "live".to_owned();
+        models.push(model);
     }
     Ok(models)
 }

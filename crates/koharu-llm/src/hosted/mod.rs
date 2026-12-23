@@ -1,6 +1,9 @@
 //! Hosted models through rig's providers, on Koharu's HTTP client, and the
 //! models each vendor lists, as rig's catalog describes them.
 
+#[path = "anthropic.rs"]
+mod anthropic_live;
+pub(crate) mod catalog;
 pub(crate) mod chatgpt;
 mod copilot;
 mod gemini;
@@ -9,6 +12,8 @@ pub(crate) mod grok;
 mod http;
 mod lm_studio;
 pub(crate) mod openai_compatible;
+#[path = "openrouter.rs"]
+mod openrouter_live;
 pub(crate) mod tokens;
 pub(crate) mod vertex;
 pub mod vertex_batch;
@@ -38,6 +43,7 @@ use rig_core::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
+use crate::Model as KoharuModel;
 pub(crate) use http::{Http, SignIn, reqwest};
 pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
 pub use tokens::TokenCountRequest;
@@ -332,7 +338,8 @@ fn config(filed: ProviderId, key: String, base_url: Option<String>) -> Result<Pr
 /// xAI otherwise do for 30 days.
 fn model(config: ProviderConfig, spec: ModelSpec, http: DynHttpClient) -> DynModel<Completion> {
     let id = spec.id.clone();
-    let facts = ModelFacts::new(spec).with_catalog(Catalog::builtin());
+    let live_catalog = catalog::current();
+    let facts = ModelFacts::new(spec).with_catalog(&live_catalog);
     match config {
         ProviderConfig::OpenAi(config) => {
             let mut model = config.connect(http).completion(id);
@@ -362,17 +369,10 @@ fn untimed<W: Wire, T: Transport<W>>(model: Model<W, T>) -> DynModel<W::Op> {
     model.with_idle_timeout(None).erase()
 }
 
-/// What the catalog says of `id`, or nothing certain of a model newer than it.
+/// What the live catalog says of `id`, or nothing certain of a model newer than it.
 fn spec(vendor: ProviderId, id: &str) -> ModelSpec {
-    match Catalog::builtin().get(vendor, id) {
-        Some(found) => {
-            // The catalog also answers for dated ids, which go out as asked.
-            let mut spec = found.spec.clone();
-            spec.id = id.to_owned();
-            spec
-        }
-        None => unlisted(vendor, id),
-    }
+    let live_catalog = catalog::current();
+    catalog::lookup_spec(&live_catalog, vendor, id).unwrap_or_else(|| unlisted(vendor, id))
 }
 
 /// A model rig's catalog doesn't know: rig refuses nothing it might do, such
@@ -387,18 +387,26 @@ fn unlisted(vendor: ProviderId, id: &str) -> ModelSpec {
 }
 
 /// The models `vendor` lists, or none when it needs a key or a sign-in and
-/// has none, as rig's catalog describes them.
-pub(crate) async fn models(vendor: &str) -> Result<Vec<ModelSpec>> {
+/// has none, combining live provider metadata with `live_catalog`.
+pub(crate) async fn models(vendor: &str, live_catalog: &Catalog) -> Result<Vec<KoharuModel>> {
     match vendor {
-        chatgpt::PROVIDER_NAME => return chatgpt::models(&reqwest()?).await,
-        gemini::PROVIDER_NAME => return gemini::models(endpoint(vendor)?.as_ref()).await,
-        grok::PROVIDER_NAME => return grok::models(base_url(vendor)?).await,
+        anthropic::PROVIDER_NAME => {
+            return anthropic_live::models(base_url(vendor)?, live_catalog).await;
+        }
+        chatgpt::PROVIDER_NAME => return chatgpt::models(&reqwest()?, live_catalog).await,
+        gemini::PROVIDER_NAME => {
+            return gemini::models(endpoint(vendor)?.as_ref(), live_catalog).await;
+        }
+        grok::PROVIDER_NAME => return grok::models(base_url(vendor)?, live_catalog).await,
         lm_studio::PROVIDER_NAME => return lm_studio::models(base_url(vendor)?).await,
         openai_compatible::PROVIDER_NAME => {
             return openai_compatible::models(base_url(vendor)?, context_window(vendor)?).await;
         }
+        openrouter::PROVIDER_NAME => {
+            return openrouter_live::models(base_url(vendor)?, live_catalog).await;
+        }
         vertex::PROVIDER_NAME => {
-            return vertex::models(endpoint(vendor)?.as_ref()).await;
+            return vertex::models(endpoint(vendor)?.as_ref(), live_catalog).await;
         }
         _ => {}
     }
@@ -411,13 +419,10 @@ pub(crate) async fn models(vendor: &str) -> Result<Vec<ModelSpec>> {
         ProviderConfig::Anthropic(config) => config.connect(http).list_models().await?,
         ProviderConfig::Gemini(config) => config.connect(http).list_models().await?,
     };
-    let catalog = Catalog::builtin();
     Ok(listed
         .into_iter()
         .filter_map(|model| {
-            let found = catalog
-                .get(filed, &model.id)
-                .map(|found| found.spec.clone());
+            let found = catalog::lookup_spec(live_catalog, filed, &model.id);
             // A model the catalog knows as neither calling tools nor keeping
             // to a schema, such as an embedding or image model, writes no text
             // Koharu reads.
@@ -427,12 +432,51 @@ pub(crate) async fn models(vendor: &str) -> Result<Vec<ModelSpec>> {
             {
                 return None;
             }
-            Some(found.unwrap_or_else(|| {
+            let spec = found.unwrap_or_else(|| {
                 let name = model.name.clone().unwrap_or_else(|| model.id.clone());
                 unlisted(filed, &model.id).with_display_name(name)
-            }))
+            });
+            let mut out = KoharuModel::from(&spec);
+            out.metadata_source = "live".to_owned();
+            if let Some(ctx) = model.context_length.filter(|&v| v > 0) {
+                out.context_window = Some(ctx);
+            }
+            Some(out)
         })
         .collect())
+}
+
+/// Inspects a single hosted model live against its provider API and the
+/// refreshed `live_catalog`.
+pub(crate) async fn inspect_model(
+    vendor: &str,
+    id: &str,
+    live_catalog: &Catalog,
+) -> Result<Option<KoharuModel>> {
+    match vendor {
+        anthropic::PROVIDER_NAME => {
+            return anthropic_live::inspect_model(id, base_url(vendor)?, live_catalog).await;
+        }
+        gemini::PROVIDER_NAME => {
+            return gemini::inspect_model(id, endpoint(vendor)?.as_ref(), live_catalog).await;
+        }
+        openrouter::PROVIDER_NAME => {
+            return openrouter_live::inspect_model(id, base_url(vendor)?, live_catalog).await;
+        }
+        vertex::PROVIDER_NAME => {
+            return vertex::inspect_model(id, endpoint(vendor)?.as_ref(), live_catalog).await;
+        }
+        _ => {}
+    }
+    if let Ok(listed) = models(vendor, live_catalog).await {
+        let target = format!("{vendor}/{id}");
+        if let Some(found) = listed.into_iter().find(|m| m.reference == target) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(ProviderId::catalog(vendor)
+        .and_then(|provider| catalog::lookup_spec(live_catalog, provider, id))
+        .map(|s| KoharuModel::from(&s)))
 }
 
 #[cfg(test)]

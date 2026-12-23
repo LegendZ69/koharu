@@ -11,6 +11,7 @@ use rig_core::{
 use serde_json::Value;
 
 use super::{Http, key, reqwest, unlisted, untimed};
+use crate::Model;
 
 /// LM Studio, which rig has no dialect for, so Koharu declares it.
 pub(super) const PROVIDER_NAME: &str = "lmstudio";
@@ -31,7 +32,7 @@ pub(super) async fn connect(id: &str, base_url: Option<String>) -> Result<DynMod
 
 /// LM Studio's language models, from its own list, which says what each can
 /// do: rig neither lists nor catalogs them.
-pub(super) async fn models(base_url: Option<String>) -> Result<Vec<ModelSpec>> {
+pub(super) async fn models(base_url: Option<String>) -> Result<Vec<Model>> {
     // https://lmstudio.ai/docs/developer/rest/list
     let base_url = base_url.as_deref().unwrap_or(URL);
     let mut request = reqwest()?.get(format!("{base_url}/api/v1/models"));
@@ -57,19 +58,30 @@ pub(super) async fn models(base_url: Option<String>) -> Result<Vec<ModelSpec>> {
                 Some("llm" | "vlm")
             )
         })
-        .filter_map(|model| {
-            let id = model.get("key")?.as_str()?;
-            let yes = |capability: &str| model.pointer(capability) == Some(&Value::Bool(true));
+        .filter_map(|row| {
+            let id = row.get("key")?.as_str()?;
+            let yes = |capability: &str| row.pointer(capability) == Some(&Value::Bool(true));
             let mut spec =
                 ModelSpec::new(vendor, id).with_tools(yes("/capabilities/trained_for_tool_use"));
-            if let Some(name) = model.get("display_name").and_then(Value::as_str) {
+            if let Some(name) = row.get("display_name").and_then(Value::as_str) {
                 spec = spec.with_display_name(name);
             }
-            if model.pointer("/capabilities/reasoning").is_some() {
+            if row.pointer("/capabilities/reasoning").is_some() {
                 spec = spec.with_reasoning(ReasoningSupport::Unknown { default: None });
             }
             spec.input.image = yes("/capabilities/vision");
-            Some(spec)
+            let mut model = Model::from(&spec);
+            model.metadata_source = "live".to_owned();
+            if let Some(ctx) = row
+                .pointer("/loaded_instances/0/config/context_length")
+                .and_then(Value::as_u64)
+                .or_else(|| row.get("max_context_length").and_then(Value::as_u64))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            {
+                model.context_window = Some(ctx);
+            }
+            Some(model)
         })
         .collect())
 }

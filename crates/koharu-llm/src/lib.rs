@@ -70,7 +70,31 @@ pub async fn count_tokens(reference: &str, request: &TokenCountRequest<'_>) -> R
     hosted::tokens::count_tokens(vendor, id, request).await
 }
 
-/// A model the translator or the agent can use, as rig's catalog describes it.
+/// Sampling parameter availability, bounds, and defaults for a model.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, specta::Type)]
+pub struct ModelSampling {
+    /// `"any"` (always accepted), `"reasoning_off"` (accepted only when
+    /// reasoning is off), `"never"` (model ignores/rejects sampling overrides),
+    /// or `"unknown"`.
+    pub mode: String,
+    /// Parameter keys accepted by this model/wire: subset of
+    /// `["temperature", "top_p", "top_k", "max_tokens", "min_p",
+    /// "repeat_penalty", "frequency_penalty", "presence_penalty"]`.
+    pub supported: Vec<String>,
+    /// Upper bound for `temperature` when known (e.g. `2.0` or `1.0`).
+    pub max_temperature: Option<f64>,
+    /// Model/provider default sampling values when known.
+    pub default_temperature: Option<f64>,
+    pub default_top_p: Option<f64>,
+    pub default_top_k: Option<u32>,
+    pub default_min_p: Option<f32>,
+    pub default_repeat_penalty: Option<f32>,
+    pub default_frequency_penalty: Option<f32>,
+    pub default_presence_penalty: Option<f32>,
+}
+
+/// A model the translator or the agent can use, combining live provider
+/// metadata with the live `models.dev` + built-in catalog.
 #[derive(Clone, Debug, serde::Serialize, specta::Type)]
 pub struct Model {
     /// A `vendor/model` reference, as the preferences hold one.
@@ -81,17 +105,26 @@ pub struct Model {
     pub images: bool,
     /// Whether it calls tools, as the agent needs.
     pub tools: bool,
-    /// Maximum context / input tokens reported by the provider or models.dev catalog.
+    /// Maximum context / input tokens reported by the live provider or catalog.
     pub context_window: Option<u32>,
-    /// Maximum output tokens reported by the provider or models.dev catalog.
+    /// Maximum output tokens reported by the live provider or catalog.
     pub max_output_tokens: Option<u32>,
     /// Whether the model supports reasoning.
     pub reasoning: bool,
-    /// Verified reasoning levels from the catalog (e.g. `["off", "low", "medium", "high"]`),
-    /// empty when the catalog doesn't enumerate them or the model does not reason.
+    /// Verified reasoning levels (e.g. `["minimal", "low", "medium", "high", "xhigh"]`),
+    /// empty when unknown or when the model does not reason.
     pub reasoning_levels: Vec<String>,
-    /// Where reasoning metadata came from: `"listed"`, `"unknown"`, or `"none"`.
+    /// Provider/model default reasoning level when known (e.g. `"high"`, `"medium"`).
+    pub reasoning_default: Option<String>,
+    /// Where reasoning metadata came from: `"live"`, `"listed"`, `"unknown"`, or `"none"`.
     pub reasoning_source: String,
+    /// Live/catalog sampling parameter availability, bounds, and defaults.
+    pub sampling: ModelSampling,
+    /// Configurable safety filter levels supported by this model (empty when
+    /// the provider does not expose adjustable safety thresholds).
+    pub safety_filters: Vec<String>,
+    /// Where this model's metadata came from: `"live"`, `"catalog"`, or `"local"`.
+    pub metadata_source: String,
     /// Catalog model kind (e.g. `"translation"`), if specified.
     pub kind: Option<String>,
     /// Whether this model runs locally on the user's machine.
@@ -102,6 +135,36 @@ pub struct Model {
     pub output_price: Option<f64>,
 }
 
+const CANONICAL_REASONING_ORDER: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const GEMINI_SAFETY_FILTERS: &[&str] = &[
+    "default",
+    "off",
+    "block_only_high",
+    "block_medium_and_above",
+    "block_low_and_above",
+];
+
+pub(crate) fn canonical_reasoning_levels(levels: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for &canonical in CANONICAL_REASONING_ORDER {
+        if levels
+            .iter()
+            .any(|level| level.eq_ignore_ascii_case(canonical))
+        {
+            out.push(canonical.to_owned());
+        }
+    }
+    for level in levels {
+        let lower = level.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+    out
+}
+
 fn effort_name(effort: rig_core::completion::Effort) -> String {
     serde_json::to_value(effort)
         .ok()
@@ -109,33 +172,222 @@ fn effort_name(effort: rig_core::completion::Effort) -> String {
         .unwrap_or_else(|| format!("{effort:?}").to_ascii_lowercase())
 }
 
+fn default_gemini_reasoning_level(id: &str) -> Option<String> {
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("flash-lite") && (lower.contains("3.1") || lower.contains("3.5")) {
+        return Some("minimal".to_owned());
+    }
+    if lower.contains("4-neon")
+        || lower.contains("4-hydrogen")
+        || lower.contains("helium")
+        || lower.contains("3.1-pro")
+        || lower.contains("3-flash")
+    {
+        return Some("high".to_owned());
+    }
+    if batch_policy::is_gemini_4(&lower) || batch_policy::is_gemini_3(&lower) {
+        return Some("medium".to_owned());
+    }
+    None
+}
+
+fn default_sampling_for(spec: &ModelSpec) -> ModelSampling {
+    use rig_core::catalog::Sampling as CatalogSampling;
+
+    let vendor = spec.provider.vendor();
+    let id = spec.id.as_str();
+    let is_gemini_wire = vendor == rig_core::providers::gemini::PROVIDER_NAME
+        || (vendor == "vertexai" && id.starts_with("gemini-"));
+    let is_anthropic_wire = vendor == rig_core::providers::anthropic::PROVIDER_NAME
+        || (vendor == "vertexai" && id.starts_with("claude-"));
+
+    if vendor == KOHARU {
+        let card = local::catalog::entry(id).ok().map(|entry| &entry.sampling);
+        return ModelSampling {
+            mode: "any".to_owned(),
+            supported: [
+                "temperature",
+                "top_p",
+                "top_k",
+                "max_tokens",
+                "min_p",
+                "repeat_penalty",
+                "frequency_penalty",
+                "presence_penalty",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            max_temperature: Some(2.0),
+            default_temperature: card.and_then(|s| s.temperature),
+            default_top_p: card.and_then(|s| s.top_p),
+            default_top_k: card.and_then(|s| s.top_k),
+            default_min_p: card.and_then(|s| s.min_p),
+            default_repeat_penalty: card.and_then(|s| s.repeat_penalty),
+            default_frequency_penalty: card.and_then(|s| s.frequency_penalty),
+            default_presence_penalty: card.and_then(|s| s.presence_penalty),
+        };
+    }
+
+    if is_gemini_wire {
+        if batch_policy::is_gemini_4(id)
+            || batch_policy::is_gemini_36_plus(id)
+            || matches!(spec.sampling, Some(CatalogSampling::Never))
+        {
+            return ModelSampling {
+                mode: "never".to_owned(),
+                supported: vec!["max_tokens".to_owned()],
+                max_temperature: None,
+                ..ModelSampling::default()
+            };
+        }
+        return ModelSampling {
+            mode: match spec.sampling {
+                Some(CatalogSampling::ReasoningOff) => "reasoning_off",
+                Some(CatalogSampling::Never) => "never",
+                _ => "any",
+            }
+            .to_owned(),
+            supported: ["temperature", "top_p", "top_k", "max_tokens"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            max_temperature: Some(2.0),
+            ..ModelSampling::default()
+        };
+    }
+
+    let mode = match spec.sampling {
+        Some(CatalogSampling::Any) => "any",
+        Some(CatalogSampling::ReasoningOff) => "reasoning_off",
+        Some(CatalogSampling::Never) => "never",
+        _ => "any",
+    };
+
+    if mode == "never" {
+        return ModelSampling {
+            mode: "never".to_owned(),
+            supported: vec!["max_tokens".to_owned()],
+            max_temperature: None,
+            ..ModelSampling::default()
+        };
+    }
+
+    if is_anthropic_wire {
+        return ModelSampling {
+            mode: mode.to_owned(),
+            supported: ["temperature", "top_p", "top_k", "max_tokens"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            max_temperature: Some(1.0),
+            ..ModelSampling::default()
+        };
+    }
+
+    if matches!(
+        vendor,
+        "openrouter" | "ollama" | "lmstudio" | "openai-compatible"
+    ) {
+        return ModelSampling {
+            mode: mode.to_owned(),
+            supported: [
+                "temperature",
+                "top_p",
+                "top_k",
+                "max_tokens",
+                "min_p",
+                "repeat_penalty",
+                "frequency_penalty",
+                "presence_penalty",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            max_temperature: Some(2.0),
+            ..ModelSampling::default()
+        };
+    }
+
+    ModelSampling {
+        mode: mode.to_owned(),
+        supported: [
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "frequency_penalty",
+            "presence_penalty",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        max_temperature: Some(2.0),
+        ..ModelSampling::default()
+    }
+}
+
+fn safety_filters_for(vendor: &str, id: &str) -> Vec<String> {
+    if vendor == rig_core::providers::gemini::PROVIDER_NAME
+        || (vendor == "vertexai" && id.starts_with("gemini-"))
+    {
+        GEMINI_SAFETY_FILTERS
+            .iter()
+            .map(|&level| level.to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 impl From<&ModelSpec> for Model {
     fn from(spec: &ModelSpec) -> Self {
         use rig_core::catalog::ReasoningSupport;
-        let (reasoning, reasoning_levels, reasoning_source) = match &spec.reasoning {
-            ReasoningSupport::None => (false, Vec::new(), "none".to_owned()),
-            ReasoningSupport::Unknown { .. } => (true, Vec::new(), "unknown".to_owned()),
-            ReasoningSupport::Listed {
-                levels,
-                can_disable,
-                ..
-            } => {
-                let mut out = Vec::with_capacity(levels.len() + usize::from(*can_disable));
-                if *can_disable {
-                    out.push("off".to_owned());
-                }
-                for &level in levels {
-                    let name = effort_name(level);
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                }
-                (true, out, "listed".to_owned())
-            }
-            _ => (true, Vec::new(), "unknown".to_owned()),
-        };
         let vendor = spec.provider.vendor().to_string();
+        let is_gemini_wire = vendor == rig_core::providers::gemini::PROVIDER_NAME
+            || (vendor == "vertexai" && spec.id.starts_with("gemini-"));
+        let (reasoning, reasoning_levels, reasoning_default, reasoning_source) =
+            match &spec.reasoning {
+                ReasoningSupport::None => (false, Vec::new(), None, "none".to_owned()),
+                ReasoningSupport::Unknown { default } => (
+                    true,
+                    Vec::new(),
+                    default.map(effort_name),
+                    "unknown".to_owned(),
+                ),
+                ReasoningSupport::Listed {
+                    levels,
+                    can_disable,
+                    default,
+                    ..
+                } => {
+                    let mut out = Vec::with_capacity(levels.len() + usize::from(*can_disable));
+                    if *can_disable {
+                        out.push("off".to_owned());
+                    }
+                    for &level in levels {
+                        let name = effort_name(level);
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                    let default = default.map(effort_name).or_else(|| {
+                        is_gemini_wire
+                            .then(|| default_gemini_reasoning_level(&spec.id))
+                            .flatten()
+                    });
+                    (
+                        true,
+                        canonical_reasoning_levels(&out),
+                        default,
+                        "listed".to_owned(),
+                    )
+                }
+                _ => (true, Vec::new(), None, "unknown".to_owned()),
+            };
         let local = matches!(vendor.as_str(), KOHARU | "ollama" | "lmstudio");
+        let metadata_source = if vendor == KOHARU { "local" } else { "catalog" }.to_owned();
+        let sampling = default_sampling_for(spec);
+        let safety_filters = safety_filters_for(&vendor, &spec.id);
         Self {
             reference: spec.reference(),
             name: spec.display_name.clone(),
@@ -146,7 +398,11 @@ impl From<&ModelSpec> for Model {
             max_output_tokens: spec.output_limit().or(spec.max_output_tokens),
             reasoning,
             reasoning_levels,
+            reasoning_default,
             reasoning_source,
+            sampling,
+            safety_filters,
+            metadata_source,
             kind: spec.details.kind.clone(),
             local,
             input_price: spec.pricing.as_ref().map(|pricing| pricing.input),
@@ -155,7 +411,8 @@ impl From<&ModelSpec> for Model {
     }
 }
 
-/// Resolves catalog metadata for a `vendor/model` reference without making a network request.
+/// Resolves catalog metadata for a `vendor/model` reference without making a
+/// network request, using the latest live `models.dev` overlay + built-in catalog.
 pub fn catalog_model(reference: &str) -> Option<Model> {
     let (vendor, id) = reference.split_once('/')?;
     if vendor == KOHARU {
@@ -165,38 +422,58 @@ pub fn catalog_model(reference: &str) -> Option<Model> {
             .as_ref()
             .map(Model::from);
     }
-    let catalog = rig_core::catalog::Catalog::builtin();
+    let catalog = hosted::catalog::current();
     let spec = rig_core::providers::registry::ProviderId::catalog(vendor)
-        .and_then(|provider| catalog.get(provider, id))
-        .map(|found| found.spec)
+        .and_then(|provider| hosted::catalog::lookup_spec(&catalog, provider, id))
         .or_else(|| {
-            catalog
-                .resolve(reference)
-                .ok()
-                .map(|resolved| resolved.spec)
-        })
-        .or_else(|| {
-            (vendor == "vertexai")
-                .then(|| catalog.resolve(&format!("gcp.gemini/{id}")).ok())
-                .flatten()
-                .map(|resolved| resolved.spec)
+            catalog.resolve(reference).ok().map(|resolved| {
+                let mut spec = resolved.spec.clone();
+                spec.id = id.to_owned();
+                spec
+            })
         })?;
-    let mut model = Model::from(spec);
+    let mut model = Model::from(&spec);
     model.vendor = vendor.to_owned();
     model.reference = reference.to_owned();
     Some(model)
 }
 
+/// Inspects live capabilities (context/output limits, reasoning levels and
+/// default, supported sampling parameters and defaults, safety filters) for a
+/// `vendor/model` reference by querying the live provider API and refreshing
+/// the live `models.dev` catalog overlay.
+pub async fn inspect_model(reference: &str) -> Option<Model> {
+    let (vendor, id) = reference.split_once('/')?;
+    if vendor == KOHARU {
+        return catalog_model(reference);
+    }
+    let live_catalog = hosted::catalog::refresh(true).await;
+    if let Ok(Some(live)) = hosted::inspect_model(vendor, id, &live_catalog).await {
+        return Some(live);
+    }
+    catalog_model(reference)
+}
+
 /// Every model the user can pick: Koharu's own, and each vendor's that has a
-/// key or a sign-in. A vendor whose list fails is left out, with the failure
-/// logged.
+/// key or a sign-in. Refreshes the live `models.dev` catalog overlay (within
+/// TTL) and queries each configured vendor live in parallel.
 pub async fn models() -> Vec<Model> {
-    let mut models = local::specs();
-    let listed = futures::future::join_all(
-        VENDORS
-            .iter()
-            .map(|&vendor| async move { (vendor, hosted::models(vendor).await) }),
-    )
+    models_with_refresh(false).await
+}
+
+/// Like [`models`], forcing a fresh pull of the live `models.dev` catalog
+/// overlay alongside live vendor model endpoints.
+pub async fn refresh_models() -> Vec<Model> {
+    models_with_refresh(true).await
+}
+
+async fn models_with_refresh(force_catalog: bool) -> Vec<Model> {
+    let live_catalog = hosted::catalog::refresh(force_catalog).await;
+    let mut models: Vec<Model> = local::specs().iter().map(Model::from).collect();
+    let listed = futures::future::join_all(VENDORS.iter().map(|&vendor| {
+        let catalog = live_catalog.clone();
+        async move { (vendor, hosted::models(vendor, &catalog).await) }
+    }))
     .await;
     for (vendor, listed) in listed {
         match listed {
@@ -204,7 +481,7 @@ pub async fn models() -> Vec<Model> {
             Err(error) => tracing::warn!("couldn't list {vendor}'s models: {error:#}"),
         }
     }
-    models.iter().map(Model::from).collect()
+    models
 }
 
 #[cfg(test)]

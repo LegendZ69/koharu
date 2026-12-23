@@ -1,6 +1,6 @@
 'use client'
 
-import { ChevronDown, ChevronRight, ListChecks, LoaderCircle } from 'lucide-react'
+import { ChevronDown, ChevronRight, ListChecks, LoaderCircle, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -14,7 +14,7 @@ import {
   ReadOnlyPrompt,
 } from '@/components/preferences/PreferenceFields'
 import { modelName, REASONING, vendorOf } from '@/lib/models'
-import { useDefaultPrompts } from '@/lib/queries'
+import { modelsKey, queryClient, useDefaultPrompts } from '@/lib/queries'
 import { languageNames } from '@/lib/translation'
 import { vendorName } from '@/lib/vendors'
 import {
@@ -35,14 +35,44 @@ import {
 import { Input } from '@koharu/ui/components/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@koharu/ui/components/popover'
 import { Switch } from '@koharu/ui/components/switch'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 
-const SAFETY_FILTERS: readonly SafetyFilter[] = [
+const ALL_SAFETY_FILTERS: readonly SafetyFilter[] = [
   'default',
   'off',
   'block_only_high',
   'block_medium_and_above',
   'block_low_and_above',
 ]
+
+const ALL_SAMPLING_PARAMS = [
+  'temperature',
+  'top_k',
+  'top_p',
+  'max_tokens',
+  'min_p',
+  'repeat_penalty',
+  'frequency_penalty',
+  'presence_penalty',
+] as const
+
+const ADVANCED_SAMPLING_KEYS = [
+  'min_p',
+  'repeat_penalty',
+  'frequency_penalty',
+  'presence_penalty',
+] as const
+
+function upsertModelInCache(updated: Model) {
+  queryClient.setQueryData<Model[]>(modelsKey, (previous) => {
+    if (!previous) return [updated]
+    const index = previous.findIndex((m) => m.reference === updated.reference)
+    if (index < 0) return [...previous, updated]
+    const next = [...previous]
+    next[index] = updated
+    return next
+  })
+}
 
 export function TranslationPreferences({
   value,
@@ -52,6 +82,7 @@ export function TranslationPreferences({
   vertexBatchBucket = '',
   onVertexBatchBucketChange,
   onRefreshModels,
+  onRefreshLiveModels,
   onChange,
   onResetAll,
 }: {
@@ -62,6 +93,7 @@ export function TranslationPreferences({
   vertexBatchBucket?: string
   onVertexBatchBucketChange?: (bucket: string) => void
   onRefreshModels?: () => void
+  onRefreshLiveModels?: () => void | Promise<void>
   onChange: (value: TranslatorConfig) => void
   onResetAll?: () => void
 }) {
@@ -69,6 +101,7 @@ export function TranslationPreferences({
   const [modelOpen, setModelOpen] = useState(false)
   const [checkedModel, setCheckedModel] = useState<Model | null>(null)
   const [checkingLevels, setCheckingLevels] = useState(false)
+  const [refreshingLive, setRefreshingLive] = useState(false)
   const [bucketDraft, setBucketDraft] = useState(vertexBatchBucket)
   useEffect(() => {
     setBucketDraft(vertexBatchBucket)
@@ -76,12 +109,36 @@ export function TranslationPreferences({
   const defaults = useDefaultPrompts().data
 
   const modelRef = value.model ?? ''
-  const selectedModel = useMemo(
-    () =>
-      models.find((m) => m.reference === modelRef) ??
-      (checkedModel?.reference === modelRef ? checkedModel : null),
-    [models, modelRef, checkedModel],
-  )
+  const selectedModel = useMemo(() => {
+    const fromList = models.find((m) => m.reference === modelRef) ?? null
+    if (checkedModel?.reference === modelRef) return checkedModel
+    return fromList
+  }, [models, modelRef, checkedModel])
+
+  // Auto-inspect selected model live when its metadata isn't already live/local
+  // so limits, reasoning levels, sampling defaults, and safety filters stay current.
+  useEffect(() => {
+    if (!modelRef) return
+    const existing = models.find((m) => m.reference === modelRef)
+    if (existing && (existing.metadata_source === 'live' || existing.metadata_source === 'local')) {
+      return
+    }
+    if (checkedModel?.reference === modelRef) return
+    let cancelled = false
+    void commands
+      .checkModelCapabilities(modelRef)
+      .then((info) => {
+        if (!cancelled && info) {
+          setCheckedModel(info)
+          upsertModelInCache(info)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [modelRef, models, checkedModel])
+
   const providerLabel = modelRef ? vendorName(vendorOf(modelRef), t) : t('inference.noModel')
   const providerPlaceholder = t('settings.translation.setByProvider', { provider: providerLabel })
   const generation: GenerationSettings = value.generation ?? {}
@@ -90,6 +147,7 @@ export function TranslationPreferences({
   const batching: Batching = value.batching ?? { mode: 'single' }
   const customPages = batching.mode === 'custom' ? batching.pages : 4
   const languageChoices = useMemo(() => languageNames(i18n.language), [i18n.language])
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language])
 
   const updateGen = (patch: Partial<GenerationSettings>) =>
     onChange({ ...value, generation: { ...generation, ...patch } })
@@ -99,9 +157,33 @@ export function TranslationPreferences({
     setCheckingLevels(true)
     try {
       const info = await commands.checkModelCapabilities(modelRef)
-      if (info) setCheckedModel(info)
+      if (info) {
+        setCheckedModel(info)
+        upsertModelInCache(info)
+      }
     } finally {
       setCheckingLevels(false)
+    }
+  }
+
+  const triggerLiveRefresh = async () => {
+    if (refreshingLive) return
+    setRefreshingLive(true)
+    try {
+      if (onRefreshLiveModels) {
+        await onRefreshLiveModels()
+      } else {
+        onRefreshModels?.()
+      }
+      if (modelRef) {
+        const info = await commands.checkModelCapabilities(modelRef)
+        if (info) {
+          setCheckedModel(info)
+          upsertModelInCache(info)
+        }
+      }
+    } finally {
+      setRefreshingLive(false)
     }
   }
 
@@ -114,28 +196,84 @@ export function TranslationPreferences({
     vertex_batch: t('settings.pipeline.translator.batchModes.vertex_batch'),
   } as const
 
-  const safetyChoices = Object.fromEntries(
-    SAFETY_FILTERS.map((level) => [level, t(`settings.translation.safetyLevels.${level}`)]),
-  ) as Record<SafetyFilter, string>
+  const supportedSafetyFilters = useMemo(() => {
+    if (!selectedModel) return ALL_SAFETY_FILTERS
+    const filtered = selectedModel.safety_filters.filter((level): level is SafetyFilter =>
+      (ALL_SAFETY_FILTERS as readonly string[]).includes(level),
+    )
+    return filtered
+  }, [selectedModel])
+
+  const safetySupported = supportedSafetyFilters.length > 0
+
+  const safetyChoices = useMemo(
+    () =>
+      Object.fromEntries(
+        supportedSafetyFilters.map((level) => [
+          level,
+          t(`settings.translation.safetyLevels.${level}`),
+        ]),
+      ) as Record<SafetyFilter, string>,
+    [supportedSafetyFilters, t],
+  )
+
+  const reasoningSupported = selectedModel ? selectedModel.reasoning : true
 
   const reasoningChoices = useMemo(() => {
     const allowed =
-      selectedModel?.reasoning_source === 'listed' && selectedModel.reasoning_levels.length > 0
+      (selectedModel?.reasoning_source === 'live' ||
+        selectedModel?.reasoning_source === 'listed') &&
+      selectedModel.reasoning_levels.length > 0
         ? selectedModel.reasoning_levels
         : [...REASONING]
+    const defaultLabel = selectedModel?.reasoning_default
+      ? t('settings.translation.providerDefaultWithLevel', {
+          level: t(`reasoning.${selectedModel.reasoning_default}`, {
+            defaultValue: selectedModel.reasoning_default,
+          }),
+        })
+      : t('inference.providerDefault')
     return Object.fromEntries([
-      ['default', t('inference.providerDefault')],
+      ['default', defaultLabel],
       ...allowed.map((level) => [level, t(`reasoning.${level}`, { defaultValue: level })]),
     ])
   }, [selectedModel, t])
+
+  const samplingMeta = selectedModel?.sampling
+  const samplingMode = samplingMeta?.mode ?? 'any'
+  const supportedSampling = useMemo(() => {
+    if (!samplingMeta) return new Set<string>(ALL_SAMPLING_PARAMS)
+    return new Set<string>(samplingMeta.supported)
+  }, [samplingMeta])
+
+  const samplingOverridesIgnored = samplingMode === 'never'
+  const samplingNeedsReasoningOff = samplingMode === 'reasoning_off' && reasoning !== 'off'
+  const hasAdvancedSampling =
+    !samplingOverridesIgnored && ADVANCED_SAMPLING_KEYS.some((key) => supportedSampling.has(key))
+
+  const placeholderFor = (defaultVal: number | null | undefined, formatCount = false) => {
+    if (defaultVal === null || defaultVal === undefined) return providerPlaceholder
+    return t('settings.translation.defaultValue', {
+      value: formatCount ? numberFormatter.format(defaultVal) : String(defaultVal),
+    })
+  }
+
+  const maxOutputCap = selectedModel?.max_output_tokens ?? 131072
+  const maxTemperature = samplingMeta?.max_temperature ?? 2
+
+  const metadataBadgeLabel = selectedModel
+    ? selectedModel.metadata_source === 'live'
+      ? t('settings.translation.liveMetadata')
+      : selectedModel.metadata_source === 'local'
+        ? t('settings.translation.localMetadata')
+        : t('settings.translation.catalogMetadata')
+    : null
 
   const setBatchMode = (mode: Batching['mode']) => {
     const next: Batching =
       mode === 'custom' ? { mode: 'custom', pages: Math.max(1, customPages) } : { mode }
     onChange({ ...value, batching: next })
   }
-
-  const numberFormatter = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language])
 
   const defaultModelRef =
     defaultTranslator && 'model' in defaultTranslator
@@ -196,47 +334,75 @@ export function TranslationPreferences({
               : undefined
           }
         >
-          <Popover
-            open={modelOpen}
-            onOpenChange={(next) => {
-              setModelOpen(next)
-              if (next) onRefreshModels?.()
-            }}
-          >
-            <PopoverTrigger
-              type='button'
-              aria-label={t('settings.translation.translationModel')}
-              className='flex min-h-9 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-input bg-transparent px-2.5 py-1 text-[11px] transition-colors outline-none hover:bg-foreground/[0.03] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50'
+          <div className='flex min-w-0 items-center gap-1.5'>
+            <Popover
+              open={modelOpen}
+              onOpenChange={(next) => {
+                setModelOpen(next)
+                if (next) onRefreshModels?.()
+              }}
             >
-              <span className='flex min-w-0 flex-1 items-center gap-2 text-left'>
-                {modelRef && (
-                  <Badge variant='outline' className='shrink-0 px-1.5 py-0 text-[9px] font-medium'>
-                    {providerLabel}
-                  </Badge>
-                )}
-                <span className='min-w-0 truncate'>
-                  {modelName(models, modelRef) || t('inference.noModel')}
+              <PopoverTrigger
+                type='button'
+                aria-label={t('settings.translation.translationModel')}
+                className='flex min-h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-input bg-transparent px-2.5 py-1 text-[11px] transition-colors outline-none hover:bg-foreground/[0.03] focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50'
+              >
+                <span className='flex min-w-0 flex-1 items-center gap-2 text-left'>
+                  {modelRef && (
+                    <Badge
+                      variant='outline'
+                      className='shrink-0 px-1.5 py-0 text-[9px] font-medium'
+                    >
+                      {providerLabel}
+                    </Badge>
+                  )}
+                  <span className='min-w-0 truncate'>
+                    {modelName(models, modelRef) || t('inference.noModel')}
+                  </span>
                 </span>
-              </span>
-              <ChevronDown className='size-3.5 shrink-0 text-muted-foreground' />
-            </PopoverTrigger>
-            <PopoverContent
-              align='start'
-              sideOffset={4}
-              className='w-(--anchor-width) min-w-72 gap-0 overflow-hidden p-1'
-            >
-              <ModelPicker
-                value={modelRef}
-                models={models}
-                loading={modelsLoading}
-                onSelect={(reference) => {
-                  onChange({ ...value, model: reference })
-                  setCheckedModel(null)
-                  setModelOpen(false)
-                }}
-              />
-            </PopoverContent>
-          </Popover>
+                <ChevronDown className='size-3.5 shrink-0 text-muted-foreground' />
+              </PopoverTrigger>
+              <PopoverContent
+                align='start'
+                sideOffset={4}
+                className='w-(--anchor-width) min-w-72 gap-0 overflow-hidden p-1'
+              >
+                <ModelPicker
+                  value={modelRef}
+                  models={models}
+                  loading={modelsLoading || refreshingLive}
+                  onSelect={(reference) => {
+                    onChange({ ...value, model: reference })
+                    setCheckedModel(null)
+                    setModelOpen(false)
+                  }}
+                />
+              </PopoverContent>
+            </Popover>
+
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='icon-sm'
+                    className='size-9 shrink-0 rounded-lg'
+                    disabled={refreshingLive || modelsLoading}
+                    aria-label={t('settings.translation.refreshLiveModels')}
+                    onClick={() => void triggerLiveRefresh()}
+                  />
+                }
+              >
+                <RefreshCw
+                  className={refreshingLive || modelsLoading ? 'size-3.5 animate-spin' : 'size-3.5'}
+                />
+              </TooltipTrigger>
+              <TooltipContent side='top'>
+                {t('settings.translation.refreshLiveModels')}
+              </TooltipContent>
+            </Tooltip>
+          </div>
         </PreferenceRow>
       </PreferenceSection>
 
@@ -246,7 +412,13 @@ export function TranslationPreferences({
       >
         <PreferenceRow
           title={t('settings.translation.sampling')}
-          description={t('settings.translation.samplingDescription')}
+          description={
+            samplingOverridesIgnored
+              ? t('settings.translation.samplingUnsupported')
+              : samplingNeedsReasoningOff
+                ? t('settings.translation.samplingReasoningOffHint')
+                : t('settings.translation.samplingDescription')
+          }
           align='start'
           onReset={
             samplingModified ? () => onChange({ ...value, generation: undefined }) : undefined
@@ -254,92 +426,110 @@ export function TranslationPreferences({
         >
           <div className='space-y-2'>
             <div className='grid grid-cols-2 gap-2'>
-              <NumberField
-                label={t('settings.translation.temperature')}
-                value={generation.temperature ?? null}
-                min={0}
-                max={2}
-                step={0.1}
-                placeholder={providerPlaceholder}
-                onChange={(temperature) => updateGen({ temperature })}
-              />
-              <NumberField
-                label={t('settings.translation.topK')}
-                value={generation.top_k ?? null}
-                min={1}
-                max={500}
-                step={1}
-                integer
-                placeholder={providerPlaceholder}
-                onChange={(top_k) => updateGen({ top_k })}
-              />
-              <NumberField
-                label={t('settings.translation.topP')}
-                value={generation.top_p ?? null}
-                min={0}
-                max={1}
-                step={0.05}
-                placeholder={providerPlaceholder}
-                onChange={(top_p) => updateGen({ top_p })}
-              />
-              <NumberField
-                label={t('settings.translation.maxTokensPerPage')}
-                value={generation.max_tokens ?? null}
-                min={64}
-                max={131072}
-                step={256}
-                integer
-                placeholder={providerPlaceholder}
-                onChange={(max_tokens) => updateGen({ max_tokens })}
-              />
+              {!samplingOverridesIgnored && supportedSampling.has('temperature') && (
+                <NumberField
+                  label={t('settings.translation.temperature')}
+                  value={generation.temperature ?? null}
+                  min={0}
+                  max={maxTemperature}
+                  step={0.1}
+                  placeholder={placeholderFor(samplingMeta?.default_temperature)}
+                  onChange={(temperature) => updateGen({ temperature })}
+                />
+              )}
+              {!samplingOverridesIgnored && supportedSampling.has('top_k') && (
+                <NumberField
+                  label={t('settings.translation.topK')}
+                  value={generation.top_k ?? null}
+                  min={1}
+                  max={500}
+                  step={1}
+                  integer
+                  placeholder={placeholderFor(samplingMeta?.default_top_k)}
+                  onChange={(top_k) => updateGen({ top_k })}
+                />
+              )}
+              {!samplingOverridesIgnored && supportedSampling.has('top_p') && (
+                <NumberField
+                  label={t('settings.translation.topP')}
+                  value={generation.top_p ?? null}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  placeholder={placeholderFor(samplingMeta?.default_top_p)}
+                  onChange={(top_p) => updateGen({ top_p })}
+                />
+              )}
+              {supportedSampling.has('max_tokens') && (
+                <NumberField
+                  label={t('settings.translation.maxTokensPerPage')}
+                  value={generation.max_tokens ?? null}
+                  min={64}
+                  max={maxOutputCap}
+                  step={256}
+                  integer
+                  placeholder={placeholderFor(selectedModel?.max_output_tokens, true)}
+                  onChange={(max_tokens) => updateGen({ max_tokens })}
+                />
+              )}
             </div>
 
-            <Collapsible>
-              <CollapsibleTrigger className='group flex items-center gap-1 pt-1 text-[10px] font-medium text-muted-foreground transition-colors hover:text-foreground'>
-                <ChevronRight className='size-3 transition-transform group-data-[panel-open]:rotate-90' />
-                {t('settings.translation.advancedSampling')}
-              </CollapsibleTrigger>
-              <CollapsibleContent className='pt-2'>
-                <div className='grid grid-cols-2 gap-2'>
-                  <NumberField
-                    label={t('settings.translation.minP')}
-                    value={generation.min_p ?? null}
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    placeholder={providerPlaceholder}
-                    onChange={(min_p) => updateGen({ min_p })}
-                  />
-                  <NumberField
-                    label={t('settings.translation.repeatPenalty')}
-                    value={generation.repeat_penalty ?? null}
-                    min={0.1}
-                    max={3}
-                    step={0.05}
-                    placeholder={providerPlaceholder}
-                    onChange={(repeat_penalty) => updateGen({ repeat_penalty })}
-                  />
-                  <NumberField
-                    label={t('settings.translation.frequencyPenalty')}
-                    value={generation.frequency_penalty ?? null}
-                    min={-2}
-                    max={2}
-                    step={0.1}
-                    placeholder={providerPlaceholder}
-                    onChange={(frequency_penalty) => updateGen({ frequency_penalty })}
-                  />
-                  <NumberField
-                    label={t('settings.translation.presencePenalty')}
-                    value={generation.presence_penalty ?? null}
-                    min={-2}
-                    max={2}
-                    step={0.1}
-                    placeholder={providerPlaceholder}
-                    onChange={(presence_penalty) => updateGen({ presence_penalty })}
-                  />
-                </div>
-              </CollapsibleContent>
-            </Collapsible>
+            {hasAdvancedSampling && (
+              <Collapsible>
+                <CollapsibleTrigger className='group flex items-center gap-1 pt-1 text-[10px] font-medium text-muted-foreground transition-colors hover:text-foreground'>
+                  <ChevronRight className='size-3 transition-transform group-data-[panel-open]:rotate-90' />
+                  {t('settings.translation.advancedSampling')}
+                </CollapsibleTrigger>
+                <CollapsibleContent className='pt-2'>
+                  <div className='grid grid-cols-2 gap-2'>
+                    {supportedSampling.has('min_p') && (
+                      <NumberField
+                        label={t('settings.translation.minP')}
+                        value={generation.min_p ?? null}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        placeholder={placeholderFor(samplingMeta?.default_min_p)}
+                        onChange={(min_p) => updateGen({ min_p })}
+                      />
+                    )}
+                    {supportedSampling.has('repeat_penalty') && (
+                      <NumberField
+                        label={t('settings.translation.repeatPenalty')}
+                        value={generation.repeat_penalty ?? null}
+                        min={0.1}
+                        max={3}
+                        step={0.05}
+                        placeholder={placeholderFor(samplingMeta?.default_repeat_penalty)}
+                        onChange={(repeat_penalty) => updateGen({ repeat_penalty })}
+                      />
+                    )}
+                    {supportedSampling.has('frequency_penalty') && (
+                      <NumberField
+                        label={t('settings.translation.frequencyPenalty')}
+                        value={generation.frequency_penalty ?? null}
+                        min={-2}
+                        max={2}
+                        step={0.1}
+                        placeholder={placeholderFor(samplingMeta?.default_frequency_penalty)}
+                        onChange={(frequency_penalty) => updateGen({ frequency_penalty })}
+                      />
+                    )}
+                    {supportedSampling.has('presence_penalty') && (
+                      <NumberField
+                        label={t('settings.translation.presencePenalty')}
+                        value={generation.presence_penalty ?? null}
+                        min={-2}
+                        max={2}
+                        step={0.1}
+                        placeholder={placeholderFor(samplingMeta?.default_presence_penalty)}
+                        onChange={(presence_penalty) => updateGen({ presence_penalty })}
+                      />
+                    )}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
           </div>
         </PreferenceRow>
 
@@ -347,32 +537,47 @@ export function TranslationPreferences({
           title={t('settings.translation.limits')}
           description={t('settings.translation.limitsDescription')}
         >
-          <div className='space-y-0.5 text-[11px] tabular-nums'>
-            <p className='text-foreground'>
-              {selectedModel?.context_window
-                ? t('settings.translation.contextTokens', {
-                    count: numberFormatter.format(selectedModel.context_window),
-                  })
-                : t('settings.translation.contextUnknown')}
-            </p>
-            <p className='text-muted-foreground'>
-              {selectedModel?.max_output_tokens
-                ? t('settings.translation.outputTokens', {
-                    count: numberFormatter.format(selectedModel.max_output_tokens),
-                  })
-                : t('settings.translation.outputUnknown')}
-            </p>
+          <div className='flex items-start justify-between gap-2'>
+            <div className='space-y-0.5 text-[11px] tabular-nums'>
+              <p className='text-foreground'>
+                {selectedModel?.context_window
+                  ? t('settings.translation.contextTokens', {
+                      count: numberFormatter.format(selectedModel.context_window),
+                    })
+                  : t('settings.translation.contextUnknown')}
+              </p>
+              <p className='text-muted-foreground'>
+                {selectedModel?.max_output_tokens
+                  ? t('settings.translation.outputTokens', {
+                      count: numberFormatter.format(selectedModel.max_output_tokens),
+                    })
+                  : t('settings.translation.outputUnknown')}
+              </p>
+            </div>
+            {metadataBadgeLabel && (
+              <Badge variant='outline' className='shrink-0 px-1.5 py-0 text-[9px] font-medium'>
+                {metadataBadgeLabel}
+              </Badge>
+            )}
           </div>
         </PreferenceRow>
 
         <PreferenceRow
           title={t('settings.pipeline.translator.reasoning')}
           description={
-            selectedModel?.reasoning_source === 'listed'
-              ? t('settings.translation.reasoningFromCatalog', {
-                  levels: selectedModel.reasoning_levels.join(', '),
-                })
-              : t('settings.pipeline.translator.reasoningDescription')
+            !reasoningSupported
+              ? t('settings.translation.reasoningUnsupported')
+              : selectedModel?.reasoning_source === 'live' &&
+                  selectedModel.reasoning_levels.length > 0
+                ? t('settings.translation.reasoningFromLive', {
+                    levels: selectedModel.reasoning_levels.join(', '),
+                  })
+                : selectedModel?.reasoning_source === 'listed' &&
+                    selectedModel.reasoning_levels.length > 0
+                  ? t('settings.translation.reasoningFromCatalog', {
+                      levels: selectedModel.reasoning_levels.join(', '),
+                    })
+                  : t('settings.pipeline.translator.reasoningDescription')
           }
           align='start'
           onReset={
@@ -382,14 +587,20 @@ export function TranslationPreferences({
           }
         >
           <div className='space-y-2'>
-            <Choice
-              value={reasoning in reasoningChoices ? reasoning : 'default'}
-              choices={reasoningChoices}
-              label={t('settings.pipeline.translator.reasoning')}
-              onChange={(level) =>
-                onChange({ ...value, reasoning: level === 'default' ? null : level })
-              }
-            />
+            {reasoningSupported ? (
+              <Choice
+                value={reasoning in reasoningChoices ? reasoning : 'default'}
+                choices={reasoningChoices}
+                label={t('settings.pipeline.translator.reasoning')}
+                onChange={(level) =>
+                  onChange({ ...value, reasoning: level === 'default' ? null : level })
+                }
+              />
+            ) : (
+              <p className='py-1 text-[11px] text-muted-foreground'>
+                {t('settings.translation.reasoningUnsupported')}
+              </p>
+            )}
             <Button
               type='button'
               variant='outline'
@@ -417,12 +628,18 @@ export function TranslationPreferences({
               : undefined
           }
         >
-          <Choice
-            value={safety}
-            choices={safetyChoices}
-            label={t('settings.translation.safetyFilter')}
-            onChange={(safety_filter) => onChange({ ...value, safety_filter })}
-          />
+          {safetySupported ? (
+            <Choice
+              value={safety in safetyChoices ? safety : 'default'}
+              choices={safetyChoices}
+              label={t('settings.translation.safetyFilter')}
+              onChange={(safety_filter) => onChange({ ...value, safety_filter })}
+            />
+          ) : (
+            <p className='text-[11px] text-muted-foreground'>
+              {t('settings.translation.safetyFilterUnsupported', { provider: providerLabel })}
+            </p>
+          )}
         </PreferenceRow>
 
         <PreferenceRow

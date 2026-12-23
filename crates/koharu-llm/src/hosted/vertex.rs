@@ -4,7 +4,10 @@
 //! OpenAI-compatible Model-as-a-Service (DeepSeek, Llama, Qwen, GLM, Kimi,
 //! Gemma, GPT-OSS, Grok) models from rig's `vertexai` catalog.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, bail};
 use http::header::CONTENT_TYPE;
@@ -14,7 +17,7 @@ use rig_core::{
         Accepts, CompletionRequest, LaterSystem, Media, Pairing, ReplayTarget,
         options::{OptionFields, OptionMap},
     },
-    driver::{DynModel, Model},
+    driver::{DynModel, Model as RigModel},
     error::EncodeError,
     http_client::DynHttpClient,
     message::{Api, AssistantContent, Origin},
@@ -25,6 +28,7 @@ use rig_core::{
             wire::{Addressing, AnthropicConfig, Messages, ToolInputStreaming},
         },
         gemini::{
+            self as rig_gemini,
             completion::{GenerateContentWire, Route, request_body},
             streaming::{
                 GenerateContentChunk, GenerateContentDecoder, document::GenerateContentResponse,
@@ -39,13 +43,14 @@ use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
 use super::{
-    Endpoint, Http,
+    Endpoint, Http, catalog,
     google_auth::{
         Bearer, GoogleCredential, OAuthIdentity, gcloud_default_project, list_accessible_projects,
         load_credential,
     },
-    spec, untimed,
+    reqwest, spec, unlisted, untimed,
 };
+use crate::Model;
 
 /// rig's catalog vendor name for Vertex AI (`models.json` key `"vertexai"`).
 pub(crate) const PROVIDER_NAME: &str = "vertexai";
@@ -79,6 +84,47 @@ pub(super) fn route_kind(id: &str) -> Option<RouteKind> {
     }
 }
 
+const PUBLISHER_LIST_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PUBLISHER_PAGES: usize = 5;
+
+/// Whether `id` is a Vertex AI callable Gemini text/multimodal model (filtering
+/// out AI-Studio-only aliases like `*-latest` as well as image, TTS, live audio,
+/// embedding, deep-research, omni, and legacy 1.x models).
+pub(super) fn is_vertex_gemini_text_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    if !lower.starts_with("gemini-") {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "gemini-flash" | "gemini-flash-lite" | "gemini-pro"
+    ) || lower.ends_with("-latest")
+    {
+        return false;
+    }
+    ![
+        "-embedding",
+        "-tts",
+        "-image",
+        "-live",
+        "-audio",
+        "-robotics",
+        "-deep-research",
+        "-omni",
+        "-nano-banana",
+        "-grpc",
+        "-decision",
+        "-exp-",
+        "gemini-1.",
+        "gemini-pro-vision",
+    ]
+    .iter()
+    .any(|excluded| lower.contains(excluded))
+}
+
+fn is_vertex_claude_id(id: &str) -> bool {
+    id.starts_with("claude-")
+}
 /// Vertex AI REST API model id for a Claude catalog id: strips the synthetic
 /// `@default` tag used for unversioned 4.6+/5.x models while preserving dated
 /// revisions such as `claude-sonnet-4-5@20250929`.
@@ -222,7 +268,8 @@ impl VertexAnthropic {
             .completion(lookup_id)
             .with_tool_input_streaming(ToolInputStreaming::Off);
         messages.default_max_tokens = max_tokens;
-        let facts = ModelFacts::new(spec).with_catalog(Catalog::builtin());
+        let live_catalog = catalog::current();
+        let facts = ModelFacts::new(spec).with_catalog(&live_catalog);
         Self {
             models_base,
             id: id.to_owned(),
@@ -344,16 +391,17 @@ pub(super) fn connect_express_gemini(
     vendor: ProviderId,
     base_url: Option<&str>,
 ) -> DynModel<Completion> {
-    let spec = spec(vendor, id);
+    let live_catalog = catalog::current();
+    let spec = catalog::lookup_spec(&live_catalog, vendor, id).unwrap_or_else(|| spec(vendor, id));
     let host = host_of(DEFAULT_LOCATION, base_url);
     let wire = VertexGemini {
         provider: vendor.vendor(),
         models_base: format!("{host}/v1/publishers/google/models"),
         api_key: Some(api_key),
         model: id.to_owned(),
-        facts: ModelFacts::new(spec).with_catalog(Catalog::builtin()),
+        facts: ModelFacts::new(spec).with_catalog(&live_catalog),
     };
-    untimed(Model::new(wire, DynHttpClient::new(Http::default())))
+    untimed(RigModel::new(wire, DynHttpClient::new(Http::default())))
 }
 
 /// Connects an OAuth2 Google Cloud identity (`service_account` or
@@ -367,7 +415,8 @@ pub(super) fn connect_oauth_gemini(
     vendor: ProviderId,
     base_url: Option<&str>,
 ) -> DynModel<Completion> {
-    let spec = spec(vendor, id);
+    let live_catalog = catalog::current();
+    let spec = catalog::lookup_spec(&live_catalog, vendor, id).unwrap_or_else(|| spec(vendor, id));
     let host = host_of(DEFAULT_LOCATION, base_url);
     let http = Http::signed_in(Bearer::new(identity, Some(project.clone())));
     let wire = VertexGemini {
@@ -377,14 +426,19 @@ pub(super) fn connect_oauth_gemini(
         ),
         api_key: None,
         model: id.to_owned(),
-        facts: ModelFacts::new(spec).with_catalog(Catalog::builtin()),
+        facts: ModelFacts::new(spec).with_catalog(&live_catalog),
     };
-    untimed(Model::new(wire, DynHttpClient::new(http)))
+    untimed(RigModel::new(wire, DynHttpClient::new(http)))
 }
 
-/// Vertex AI Express Mode Gemini text models filed under `vendor`.
-pub(super) fn express_gemini_models(vendor: ProviderId) -> Vec<ModelSpec> {
-    let mut listed: Vec<ModelSpec> = Catalog::builtin()
+/// Vertex AI Express Mode Gemini text models filed under `vendor`, merging
+/// live `vertexai` and eligible `gcp.gemini` catalog entries (such as newly
+/// released `gemini-helium`).
+pub(super) fn express_gemini_models(vendor: ProviderId, live_catalog: &Catalog) -> Vec<Model> {
+    let mut seen = HashSet::new();
+    let mut listed: Vec<ModelSpec> = Vec::new();
+
+    for entry in live_catalog
         .iter()
         .filter(|spec| spec.provider.vendor() == PROVIDER_NAME)
         .filter(|spec| {
@@ -392,16 +446,32 @@ pub(super) fn express_gemini_models(vendor: ProviderId) -> Vec<ModelSpec> {
                 && (spec.tools || spec.structured_output)
                 && route_kind(&spec.id) == Some(RouteKind::Gemini)
         })
-        .map(|entry| {
-            if vendor.vendor() == PROVIDER_NAME {
-                entry.clone()
-            } else {
-                spec(vendor, &entry.id)
-            }
+    {
+        if seen.insert(entry.id.clone()) {
+            let mut spec = entry.clone();
+            spec.provider = vendor;
+            listed.push(spec);
+        }
+    }
+
+    for entry in live_catalog
+        .iter()
+        .filter(|spec| spec.provider.vendor() == rig_gemini::PROVIDER_NAME)
+        .filter(|spec| {
+            !spec.details.output.is_some_and(|output| output.image)
+                && (spec.tools || spec.structured_output)
+                && is_vertex_gemini_text_id(&spec.id)
         })
-        .collect();
+    {
+        if seen.insert(entry.id.clone()) {
+            let mut spec = entry.clone();
+            spec.provider = vendor;
+            listed.push(spec);
+        }
+    }
+
     listed.sort_by(|left, right| left.id.cmp(&right.id));
-    listed
+    listed.iter().map(Model::from).collect()
 }
 
 static RESOLVED_PROJECTS: Mutex<Option<HashMap<[u8; 32], String>>> = Mutex::const_new(None);
@@ -472,7 +542,8 @@ fn connect_with(
     endpoint: Option<&Endpoint>,
 ) -> Result<DynModel<Completion>> {
     let vendor = ProviderId::catalog(PROVIDER_NAME).context("rig knows no Vertex AI vendor")?;
-    let spec = spec(vendor, id);
+    let live_catalog = catalog::current();
+    let spec = catalog::lookup_spec(&live_catalog, vendor, id).unwrap_or_else(|| spec(vendor, id));
     let base_url = endpoint
         .and_then(|endpoint| endpoint.base_url.as_ref())
         .map(|url| url.as_str().trim_end_matches('/'));
@@ -494,6 +565,7 @@ fn connect_with(
         GoogleCredential::ServiceAccount(sa) => connect_oauth(
             id,
             spec,
+            &live_catalog,
             kind,
             OAuthIdentity::ServiceAccount(sa),
             endpoint,
@@ -502,6 +574,7 @@ fn connect_with(
         GoogleCredential::AuthorizedUser(user) => connect_oauth(
             id,
             spec,
+            &live_catalog,
             kind,
             OAuthIdentity::AuthorizedUser(user),
             endpoint,
@@ -513,6 +586,7 @@ fn connect_with(
 fn connect_oauth(
     id: &str,
     spec: ModelSpec,
+    live_catalog: &Catalog,
     kind: RouteKind,
     identity: OAuthIdentity,
     endpoint: Option<&Endpoint>,
@@ -531,9 +605,9 @@ fn connect_oauth(
                 ),
                 api_key: None,
                 model: id.to_owned(),
-                facts: ModelFacts::new(spec).with_catalog(Catalog::builtin()),
+                facts: ModelFacts::new(spec).with_catalog(live_catalog),
             };
-            Ok(untimed(Model::new(wire, DynHttpClient::new(http))))
+            Ok(untimed(RigModel::new(wire, DynHttpClient::new(http))))
         }
         RouteKind::Anthropic => {
             let wire = VertexAnthropic::new(
@@ -543,7 +617,7 @@ fn connect_oauth(
                 id,
                 spec,
             );
-            Ok(untimed(Model::new(wire, DynHttpClient::new(http))))
+            Ok(untimed(RigModel::new(wire, DynHttpClient::new(http))))
         }
         RouteKind::OpenAiMaas => {
             let openapi_base =
@@ -554,39 +628,170 @@ fn connect_oauth(
                 .chat(id);
             model.wire = model
                 .wire
-                .with_facts(ModelFacts::new(spec).with_catalog(Catalog::builtin()));
+                .with_facts(ModelFacts::new(spec).with_catalog(live_catalog));
             Ok(untimed(model))
         }
     }
 }
 
-/// Lists Vertex AI models from rig's catalog for the configured credential:
-/// Gemini models in Express Mode, and Gemini + Claude + OpenAI-compatible MaaS
-/// models (including DeepSeek) for a service account or Google sign-in / ADC.
-pub(super) async fn models(endpoint: Option<&Endpoint>) -> Result<Vec<ModelSpec>> {
+/// Lists Vertex AI models by combining the live Vertex AI Model Garden
+/// Publisher API (`v1beta1/publishers/google/models` and, for OAuth/SA,
+/// `publishers/anthropic/models`) with the live `models.dev` catalog overlay
+/// (including newly released `gcp.gemini` models such as `gemini-helium`).
+pub(super) async fn models(
+    endpoint: Option<&Endpoint>,
+    live_catalog: &Catalog,
+) -> Result<Vec<Model>> {
     let Some(credential) = load_credential(PROVIDER_NAME).await? else {
         return Ok(Vec::new());
     };
     let resolved = endpoint_with_project(&credential, endpoint).await;
-    models_for(&credential, resolved.as_ref())
+    models_live(&credential, resolved.as_ref(), live_catalog).await
 }
 
-fn models_for(
-    credential: &GoogleCredential,
+/// Inspects a single Vertex AI model live against the Publisher Models API
+/// (falling back to the refreshed live `models.dev` catalog overlay).
+pub(super) async fn inspect_model(
+    id: &str,
     endpoint: Option<&Endpoint>,
-) -> Result<Vec<ModelSpec>> {
-    let express = match credential {
-        GoogleCredential::ApiKey(_) => true,
+    live_catalog: &Catalog,
+) -> Result<Option<Model>> {
+    let vendor = ProviderId::catalog(PROVIDER_NAME).context("rig knows no Vertex AI vendor")?;
+    let mut model = catalog::lookup_spec(live_catalog, vendor, id)
+        .map(|s| Model::from(&s))
+        .unwrap_or_else(|| Model::from(&unlisted(vendor, id)));
+
+    let Some(credential) = load_credential(PROVIDER_NAME).await? else {
+        return Ok(Some(model));
+    };
+    let resolved = endpoint_with_project(&credential, endpoint).await;
+    let ep = resolved.as_ref();
+    let base_url = ep
+        .and_then(|e| e.base_url.as_ref())
+        .map(|u| u.as_str().trim_end_matches('/'));
+    let host = host_of(DEFAULT_LOCATION, base_url);
+
+    let (publisher, api_id) = match route_kind(id) {
+        Some(RouteKind::Gemini) => ("google", id),
+        Some(RouteKind::Anthropic) => ("anthropic", vertex_claude_id(id)),
+        _ => return Ok(Some(model)),
+    };
+
+    let (http, api_key) = match &credential {
+        GoogleCredential::ApiKey(key) if publisher == "google" => {
+            (Http::default(), Some(key.as_str()))
+        }
         GoogleCredential::ServiceAccount(sa) => {
-            project_of(endpoint, &OAuthIdentity::ServiceAccount(sa.clone()))?;
-            false
+            let identity = OAuthIdentity::ServiceAccount(sa.clone());
+            let project = project_of(ep, &identity).ok();
+            (Http::signed_in(Bearer::new(identity, project)), None)
         }
         GoogleCredential::AuthorizedUser(user) => {
-            project_of(endpoint, &OAuthIdentity::AuthorizedUser(user.clone()))?;
-            false
+            let identity = OAuthIdentity::AuthorizedUser(user.clone());
+            let project = project_of(ep, &identity).ok();
+            (Http::signed_in(Bearer::new(identity, project)), None)
+        }
+        _ => return Ok(Some(model)),
+    };
+
+    if fetch_publisher_model_exists(&http, api_key, &host, publisher, api_id).await {
+        model.metadata_source = "live".to_owned();
+    }
+    Ok(Some(model))
+}
+
+async fn models_live(
+    credential: &GoogleCredential,
+    endpoint: Option<&Endpoint>,
+    live_catalog: &Catalog,
+) -> Result<Vec<Model>> {
+    let base_url = endpoint
+        .and_then(|ep| ep.base_url.as_ref())
+        .map(|url| url.as_str().trim_end_matches('/'));
+    let host = host_of(DEFAULT_LOCATION, base_url);
+
+    let (express, live_google, live_anthropic) = match credential {
+        GoogleCredential::ApiKey(key) => {
+            let live_google =
+                list_publisher_models(&Http::default(), Some(key.as_str()), &host, "google").await;
+            (true, live_google, Vec::new())
+        }
+        GoogleCredential::ServiceAccount(sa) => {
+            let identity = OAuthIdentity::ServiceAccount(sa.clone());
+            let project = project_of(endpoint, &identity)?;
+            let http = Http::signed_in(Bearer::new(identity, Some(project)));
+            let (g, a) = tokio::join!(
+                list_publisher_models(&http, None, &host, "google"),
+                list_publisher_models(&http, None, &host, "anthropic"),
+            );
+            (false, g, a)
+        }
+        GoogleCredential::AuthorizedUser(user) => {
+            let identity = OAuthIdentity::AuthorizedUser(user.clone());
+            let project = project_of(endpoint, &identity)?;
+            let http = Http::signed_in(Bearer::new(identity, Some(project)));
+            let (g, a) = tokio::join!(
+                list_publisher_models(&http, None, &host, "google"),
+                list_publisher_models(&http, None, &host, "anthropic"),
+            );
+            (false, g, a)
         }
     };
-    let mut listed: Vec<ModelSpec> = Catalog::builtin()
+
+    Ok(merge_vertex_models(
+        express,
+        live_google,
+        live_anthropic,
+        live_catalog,
+    ))
+}
+
+fn merge_vertex_models(
+    express: bool,
+    live_google: Vec<String>,
+    live_anthropic: Vec<String>,
+    live_catalog: &Catalog,
+) -> Vec<Model> {
+    let Some(vendor) = ProviderId::catalog(PROVIDER_NAME) else {
+        return Vec::new();
+    };
+    let mut by_id: HashMap<String, Model> = HashMap::new();
+
+    // 1. Live Vertex AI Publisher Models API results (highest freshness).
+    for id in live_google
+        .into_iter()
+        .filter(|id| is_vertex_gemini_text_id(id))
+    {
+        let mut model = catalog::lookup_spec(live_catalog, vendor, &id)
+            .map(|s| Model::from(&s))
+            .unwrap_or_else(|| {
+                let display = humanize_model_id(&id);
+                Model::from(&unlisted(vendor, &id).with_display_name(display))
+            });
+        model.metadata_source = "live".to_owned();
+        by_id.insert(id, model);
+    }
+
+    if !express {
+        for id in live_anthropic
+            .into_iter()
+            .filter(|id| is_vertex_claude_id(id))
+        {
+            let mut model = catalog::lookup_spec(live_catalog, vendor, &id)
+                .map(|s| Model::from(&s))
+                .unwrap_or_else(|| {
+                    let display = humanize_model_id(&id);
+                    Model::from(&unlisted(vendor, &id).with_display_name(display))
+                });
+            model.metadata_source = "live".to_owned();
+            by_id.insert(id, model);
+        }
+    }
+
+    // 2. Live `models.dev` + built-in `vertexai` catalog entries (covers MaaS
+    // models like DeepSeek, Qwen, Llama, GLM, Kimi, plus any publisher models
+    // when the live listing endpoint is unavailable).
+    for entry in live_catalog
         .iter()
         .filter(|spec| spec.provider.vendor() == PROVIDER_NAME)
         .filter(|spec| {
@@ -598,10 +803,213 @@ fn models_for(
             Some(RouteKind::Anthropic | RouteKind::OpenAiMaas) => !express,
             None => false,
         })
-        .cloned()
-        .collect();
-    listed.sort_by(|left, right| left.id.cmp(&right.id));
-    Ok(listed)
+    {
+        by_id
+            .entry(entry.id.clone())
+            .or_insert_with(|| Model::from(entry));
+    }
+
+    // 3. Eligible `gcp.gemini` text models from the live `models.dev` overlay
+    // (e.g. newly released `gemini-helium` before `google-vertex` mirrors it).
+    for entry in live_catalog
+        .iter()
+        .filter(|spec| spec.provider.vendor() == rig_gemini::PROVIDER_NAME)
+        .filter(|spec| {
+            !spec.details.output.is_some_and(|output| output.image)
+                && (spec.tools || spec.structured_output)
+                && is_vertex_gemini_text_id(&spec.id)
+        })
+    {
+        by_id.entry(entry.id.clone()).or_insert_with(|| {
+            let mut spec = entry.clone();
+            spec.provider = vendor;
+            Model::from(&spec)
+        });
+    }
+
+    let mut listed: Vec<(String, Model)> = by_id.into_iter().collect();
+    listed.sort_by(|(left, _), (right, _)| left.cmp(right));
+    listed.into_iter().map(|(_, model)| model).collect()
+}
+
+fn humanize_model_id(id: &str) -> String {
+    id.split('@')
+        .next()
+        .unwrap_or(id)
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses one page of Vertex AI `GET /v1beta1/publishers/{publisher}/models`.
+fn parse_publisher_models_page(
+    body: &[u8],
+    publisher: &str,
+) -> Result<(Vec<String>, Option<String>)> {
+    let page: Value = serde_json::from_slice(body)?;
+    let prefix = format!("publishers/{publisher}/models/");
+    let mut ids = Vec::new();
+    if let Some(entries) = page.get("publisherModels").and_then(Value::as_array) {
+        for entry in entries {
+            let Some(name) = entry.get("name").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            let id = name
+                .strip_prefix(&prefix)
+                .or_else(|| name.rsplit_once("/models/").map(|(_, id)| id))
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if let Some(id) = id {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    let next = page
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Ok((ids, next))
+}
+
+async fn list_publisher_models(
+    http: &Http,
+    api_key: Option<&str>,
+    host: &str,
+    publisher: &str,
+) -> Vec<String> {
+    let Ok(client) = reqwest() else {
+        return Vec::new();
+    };
+    let host = host.trim_end_matches('/');
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut page_token: Option<String> = None;
+
+    for _ in 0..MAX_PUBLISHER_PAGES {
+        let Ok(mut url) = url::Url::parse(&format!("{host}/v1beta1/publishers/{publisher}/models"))
+        else {
+            break;
+        };
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("pageSize", "200");
+            if let Some(token) = page_token.as_deref() {
+                query.append_pair("pageToken", token);
+            }
+        }
+        let mut builder = http::Request::get(url.as_str());
+        if let Some(key) = api_key {
+            builder = builder.header("x-goog-api-key", key);
+        }
+        let Ok((parts, ())) = builder.body(()).map(http::Request::into_parts) else {
+            break;
+        };
+        let Ok(parts) = http.authorized(parts).await else {
+            break;
+        };
+        let Ok(response) = client
+            .request(parts.method, parts.uri.to_string())
+            .headers(parts.headers)
+            .timeout(PUBLISHER_LIST_TIMEOUT)
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !response.status().is_success() {
+            tracing::debug!(
+                publisher,
+                status = %response.status(),
+                "Vertex AI publisher models list unavailable; using catalog fallback"
+            );
+            break;
+        }
+        let Ok(bytes) = response.bytes().await else {
+            break;
+        };
+        let Ok((ids, next)) = parse_publisher_models_page(&bytes, publisher) else {
+            break;
+        };
+        for id in ids {
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+        let Some(next) = next else { break };
+        if page_token.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        page_token = Some(next);
+    }
+    out
+}
+
+async fn fetch_publisher_model_exists(
+    http: &Http,
+    api_key: Option<&str>,
+    host: &str,
+    publisher: &str,
+    api_id: &str,
+) -> bool {
+    let Ok(client) = reqwest() else {
+        return false;
+    };
+    let uri = format!(
+        "{}/v1beta1/publishers/{publisher}/models/{api_id}",
+        host.trim_end_matches('/')
+    );
+    let mut builder = http::Request::get(uri);
+    if let Some(key) = api_key {
+        builder = builder.header("x-goog-api-key", key);
+    }
+    let Ok((parts, ())) = builder.body(()).map(http::Request::into_parts) else {
+        return false;
+    };
+    let Ok(parts) = http.authorized(parts).await else {
+        return false;
+    };
+    client
+        .request(parts.method, parts.uri.to_string())
+        .headers(parts.headers)
+        .timeout(PUBLISHER_LIST_TIMEOUT)
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
+#[cfg(test)]
+fn models_for(
+    credential: &GoogleCredential,
+    endpoint: Option<&Endpoint>,
+    live_catalog: &Catalog,
+) -> Result<Vec<Model>> {
+    let express = match credential {
+        GoogleCredential::ApiKey(_) => true,
+        GoogleCredential::ServiceAccount(sa) => {
+            project_of(endpoint, &OAuthIdentity::ServiceAccount(sa.clone()))?;
+            false
+        }
+        GoogleCredential::AuthorizedUser(user) => {
+            project_of(endpoint, &OAuthIdentity::AuthorizedUser(user.clone()))?;
+            false
+        }
+    };
+    Ok(merge_vertex_models(
+        express,
+        Vec::new(),
+        Vec::new(),
+        live_catalog,
+    ))
 }
 
 #[cfg(test)]
@@ -718,27 +1126,142 @@ mod tests {
 
     #[test]
     fn express_mode_lists_only_gemini_and_oauth_lists_claude_and_deepseek_too() {
-        let express = models_for(&GoogleCredential::ApiKey("k".to_owned()), None).unwrap();
-        assert!(express.iter().any(|m| m.id == "gemini-3.8-flash"));
-        assert!(!express.iter().any(|m| m.id.starts_with("claude-")));
-        assert!(!express.iter().any(|m| m.id.starts_with("deepseek-ai/")));
+        let builtin = Catalog::builtin();
+        let express = models_for(&GoogleCredential::ApiKey("k".to_owned()), None, builtin).unwrap();
+        assert!(
+            express
+                .iter()
+                .any(|m| m.reference == "vertexai/gemini-3.8-flash")
+        );
         assert!(
             !express
                 .iter()
-                .any(|m| m.details.output.is_some_and(|output| output.image))
+                .any(|m| m.reference.starts_with("vertexai/claude-"))
+        );
+        assert!(
+            !express
+                .iter()
+                .any(|m| m.reference.starts_with("vertexai/deepseek-ai/"))
         );
 
         let sa = parse_credential(&test_service_account_json(Some("demo-project"))).unwrap();
-        let standard = models_for(&sa, None).unwrap();
-        assert!(standard.iter().any(|m| m.id == "gemini-3.8-flash"));
-        assert!(standard.iter().any(|m| m.id == "claude-sonnet-4-6@default"));
-        assert!(standard.iter().any(|m| m.id.starts_with("deepseek-ai/")));
-        assert!(!standard.iter().any(|m| m.id.starts_with("mistral-")));
+        let standard = models_for(&sa, None, builtin).unwrap();
+        assert!(
+            standard
+                .iter()
+                .any(|m| m.reference == "vertexai/gemini-3.8-flash")
+        );
+        assert!(
+            standard
+                .iter()
+                .any(|m| m.reference == "vertexai/claude-sonnet-4-6@default")
+        );
+        assert!(
+            standard
+                .iter()
+                .any(|m| m.reference.starts_with("vertexai/deepseek-ai/"))
+        );
+        assert!(
+            !standard
+                .iter()
+                .any(|m| m.reference.starts_with("vertexai/mistral-"))
+        );
 
         let adc = parse_credential(&test_authorized_user_json(Some("adc-project"))).unwrap();
-        let from_adc = models_for(&adc, None).unwrap();
-        assert!(from_adc.iter().any(|m| m.id == "claude-sonnet-4-6@default"));
-        assert!(from_adc.iter().any(|m| m.id.starts_with("deepseek-ai/")));
+        let from_adc = models_for(&adc, None, builtin).unwrap();
+        assert!(
+            from_adc
+                .iter()
+                .any(|m| m.reference == "vertexai/claude-sonnet-4-6@default")
+        );
+        assert!(
+            from_adc
+                .iter()
+                .any(|m| m.reference.starts_with("vertexai/deepseek-ai/"))
+        );
+    }
+
+    #[test]
+    fn vertex_merges_live_publisher_models_and_google_overlay_like_gemini_helium() {
+        let raw = r#"{
+            "google": {
+                "models": {
+                    "gemini-helium": {
+                        "id": "gemini-helium",
+                        "name": "Gemini Helium",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["minimal", "low", "medium", "high", "xhigh"]}
+                        ],
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "limit": {"context": 1048576, "output": 65536},
+                        "cost": {"input": 1.5, "output": 7.5}
+                    },
+                    "gemini-flash-latest": {
+                        "id": "gemini-flash-latest",
+                        "name": "Gemini Flash Latest",
+                        "tool_call": true,
+                        "structured_output": true,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "limit": {"context": 1048576, "output": 65536}
+                    }
+                }
+            }
+        }"#;
+        let (fetched, _) = Catalog::from_models_dev(raw).unwrap();
+        let merged_catalog = Catalog::builtin().with_models_dev(&fetched);
+
+        let page = json!({
+            "publisherModels": [
+                {"name": "publishers/google/models/gemini-helium"},
+                {"name": "publishers/google/models/gemini-5-future"},
+                {"name": "publishers/google/models/imagen-4.0-generate-001"},
+                {"name": "publishers/google/models/gemini-embedding-001"}
+            ]
+        });
+        let (live_ids, next) =
+            parse_publisher_models_page(page.to_string().as_bytes(), "google").unwrap();
+        assert!(next.is_none());
+
+        let models = merge_vertex_models(true, live_ids, Vec::new(), &merged_catalog);
+        let helium = models
+            .iter()
+            .find(|m| m.reference == "vertexai/gemini-helium")
+            .expect("gemini-helium must appear in Vertex AI search");
+        assert_eq!(helium.name, "Gemini Helium");
+        assert_eq!(helium.context_window, Some(1_048_576));
+        assert_eq!(helium.max_output_tokens, Some(65_536));
+        assert_eq!(
+            helium.reasoning_levels,
+            vec!["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(helium.reasoning_default.as_deref(), Some("high"));
+        assert_eq!(helium.sampling.mode, "never");
+        assert_eq!(helium.metadata_source, "live");
+        assert!(!helium.safety_filters.is_empty());
+
+        // Even a brand-new publisher model not yet in models.dev is surfaced live.
+        assert!(
+            models
+                .iter()
+                .any(|m| m.reference == "vertexai/gemini-5-future")
+        );
+        // Non-text models & AI-Studio-only `-latest` aliases stay out.
+        assert!(!models.iter().any(|m| m.reference.contains("imagen")));
+        assert!(!models.iter().any(|m| m.reference.contains("embedding")));
+        assert!(!models.iter().any(|m| m.reference.ends_with("-latest")));
+
+        // Even WITHOUT live publisher API results (e.g. Express Mode key),
+        // `gemini-helium` from live models.dev `google` catalog still appears!
+        let express_only = merge_vertex_models(true, Vec::new(), Vec::new(), &merged_catalog);
+        assert!(
+            express_only
+                .iter()
+                .any(|m| m.reference == "vertexai/gemini-helium")
+        );
     }
 
     #[test]

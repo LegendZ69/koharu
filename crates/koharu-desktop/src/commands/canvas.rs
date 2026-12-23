@@ -13,7 +13,7 @@ use tauri_runtime_cef::CefRuntime;
 
 use crate::{
     app::App,
-    screen::{GlassAppearance, GlassRegion, GlassStyle},
+    screen::{GlassAppearance, GlassRegion, GlassStyle, SystemGlass, system_glass},
 };
 
 /// A canvas element's rectangle, in CSS pixels from the window's corner.
@@ -187,6 +187,13 @@ pub fn set_window_controls_visible(
         .set_window_controls_visible(visible);
 }
 
+/// Reads current OS Liquid Glass / Reduce Transparency preferences.
+#[tauri::command]
+#[specta::specta]
+pub fn get_system_glass() -> SystemGlass {
+    system_glass()
+}
+
 /// Configures native Liquid Glass backdrop, compositor canvas refraction, and
 /// OS window appearance.
 #[tauri::command]
@@ -195,11 +202,12 @@ pub fn set_window_glass(
     app: State<'_, Arc<App>>,
     window: Window<CefRuntime>,
     style: GlassStyle,
+    tint: f32,
     appearance: GlassAppearance,
     dark: bool,
 ) {
     app.screen(window.label())
-        .set_window_glass(style, appearance, dark);
+        .set_window_glass(style, tint, appearance, dark);
 }
 
 /// Sets the floating glass rectangles over the window, in CSS pixels, for GPU

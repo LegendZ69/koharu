@@ -15,6 +15,7 @@ use rig_core::{
 };
 
 use super::{Http, key, unlisted, untimed};
+use crate::Model;
 
 pub(crate) const PROVIDER_NAME: &str = "openai-compatible";
 
@@ -65,7 +66,7 @@ pub(super) async fn connect(
 pub(super) async fn models(
     base_url: Option<String>,
     context_window: Option<u32>,
-) -> Result<Vec<ModelSpec>> {
+) -> Result<Vec<Model>> {
     let Some(base_url) = base_url else {
         return Ok(Vec::new());
     };
@@ -77,7 +78,11 @@ pub(super) async fn models(
         .into_iter()
         .map(|model| {
             let name = model.name.clone().unwrap_or_else(|| model.id.clone());
-            spec(vendor, &model.id, context_window.or(model.context_length)).with_display_name(name)
+            let spec = spec(vendor, &model.id, context_window.or(model.context_length))
+                .with_display_name(name);
+            let mut out = Model::from(&spec);
+            out.metadata_source = "live".to_owned();
+            out
         })
         .collect())
 }

@@ -6,12 +6,15 @@ import {
   CircleAlert,
   Cpu,
   ExternalLink,
+  Flame,
+  Gauge,
   Gpu as GpuIcon,
   LoaderCircle,
   RefreshCw,
   Sparkles,
   ThermometerSnowflake,
   TriangleAlert,
+  Zap,
   type LucideIcon,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -37,6 +40,8 @@ const tiles: Record<Status['kind'], [LucideIcon, string]> = {
   failed: [CircleAlert, 'bg-destructive/10 text-destructive'],
   unusable: [TriangleAlert, 'bg-yellow-500/15 text-yellow-600 dark:text-yellow-400'],
 }
+
+export type HardwarePresetId = 'cool' | 'balanced' | 'performance' | 'max'
 
 export const DEFAULT_HARDWARE_CONFIG: HardwareConfig = {
   device: null,
@@ -68,8 +73,23 @@ function normalized(value?: HardwareConfig): Required<HardwareConfig> {
   }
 }
 
-/** Customisable hardware settings (GPU selection, CPU thread pools, pipeline
- * concurrency, and GPU memory caching) with upstream `koharu-rs/koharu` defaults. */
+function matchesPreset(current: Required<HardwareConfig>, preset: HardwareConfig): boolean {
+  return (
+    current.rayon_threads === (preset.rayon_threads ?? null) &&
+    current.tokio_worker_threads === (preset.tokio_worker_threads ?? null) &&
+    current.tokio_max_blocking_threads === (preset.tokio_max_blocking_threads ?? null) &&
+    current.torch_threads === (preset.torch_threads ?? null) &&
+    current.llm_threads === (preset.llm_threads ?? null) &&
+    current.max_in_flight_pages === (preset.max_in_flight_pages ?? null) &&
+    current.model_keep_alive_secs === (preset.model_keep_alive_secs ?? null) &&
+    current.flush_gpu_cache_after_stage === Boolean(preset.flush_gpu_cache_after_stage) &&
+    current.cudnn_benchmark === Boolean(preset.cudnn_benchmark)
+  )
+}
+
+/** Customisable hardware settings (GPU selection, Cool/Balanced/Performance/Max
+ * presets, CPU thread pools, pipeline concurrency, and GPU memory caching) with
+ * upstream `koharu-rs/koharu` defaults. */
 export function HardwarePreferences({
   value,
   defaults,
@@ -86,9 +106,9 @@ export function HardwarePreferences({
   const current = normalized(value)
   const baseline = normalized(defaults ?? DEFAULT_HARDWARE_CONFIG)
 
-  const logicalCores = caps?.logical_cores ?? 8
-  const physicalCores = caps?.physical_cores ?? logicalCores
-  const perfCores = caps?.performance_cores ?? physicalCores
+  const logicalCores = Math.max(1, caps?.logical_cores ?? 8)
+  const physicalCores = Math.max(1, caps?.physical_cores ?? logicalCores)
+  const perfCores = Math.max(1, caps?.performance_cores ?? physicalCores)
   const defaultLlmThreads = caps?.default_llm_threads ?? Math.min(physicalCores, 8)
   const defaultInFlight = caps?.default_max_in_flight_pages ?? 3
   const defaultKeepAlive = caps?.default_model_keep_alive_secs ?? 300
@@ -118,22 +138,100 @@ export function HardwarePreferences({
     false
   const hasCuda = gpus?.some((gpu) => gpu.device.backend.kind === 'cuda') ?? false
 
-  const coolerPreset: HardwareConfig = {
-    ...current,
-    rayon_threads: Math.max(2, Math.min(8, Math.max(1, perfCores - 1))),
-    tokio_worker_threads: Math.max(2, Math.min(6, perfCores)),
-    tokio_max_blocking_threads: 16,
-    torch_threads: Math.max(1, Math.min(8, perfCores)),
-    llm_threads: Math.max(1, Math.min(8, perfCores)),
-    max_in_flight_pages: defaultInFlight,
-  }
+  const clampCores = (n: number, min = 1, max = logicalCores) =>
+    Math.max(min, Math.min(max, Math.round(n)))
 
-  const isCoolerPresetActive =
-    current.rayon_threads === coolerPreset.rayon_threads &&
-    current.tokio_worker_threads === coolerPreset.tokio_worker_threads &&
-    current.tokio_max_blocking_threads === coolerPreset.tokio_max_blocking_threads &&
-    current.torch_threads === coolerPreset.torch_threads &&
-    current.llm_threads === coolerPreset.llm_threads
+  const coolThreads = clampCores(Math.floor(perfCores / 2), Math.min(2, logicalCores), 4)
+  const balancedRayon = clampCores(perfCores - 1, Math.min(2, logicalCores), 8)
+  const balancedTokio = clampCores(perfCores, Math.min(2, logicalCores), 6)
+  const balancedTorch = clampCores(perfCores, 1, 8)
+  const balancedLlm = clampCores(perfCores, Math.min(2, logicalCores), 8)
+  const perfRayon = clampCores(
+    Math.max(perfCores, Math.round(physicalCores * 0.75)),
+    Math.min(4, logicalCores),
+    logicalCores,
+  )
+  const perfTokio = clampCores(
+    Math.max(perfCores, Math.ceil(physicalCores / 2)),
+    Math.min(4, logicalCores),
+    Math.min(12, logicalCores),
+  )
+  const perfLlm = clampCores(
+    Math.max(perfCores, Math.min(physicalCores, 12)),
+    Math.min(4, logicalCores),
+    logicalCores,
+  )
+
+  const presets: ReadonlyArray<{
+    id: HardwarePresetId
+    icon: LucideIcon
+    config: HardwareConfig
+  }> = [
+    {
+      id: 'cool',
+      icon: ThermometerSnowflake,
+      config: {
+        ...current,
+        rayon_threads: coolThreads,
+        tokio_worker_threads: coolThreads,
+        tokio_max_blocking_threads: 8,
+        torch_threads: coolThreads,
+        llm_threads: coolThreads,
+        max_in_flight_pages: 1,
+        model_keep_alive_secs: 120,
+        flush_gpu_cache_after_stage: true,
+        cudnn_benchmark: false,
+      },
+    },
+    {
+      id: 'balanced',
+      icon: Gauge,
+      config: {
+        ...current,
+        rayon_threads: balancedRayon,
+        tokio_worker_threads: balancedTokio,
+        tokio_max_blocking_threads: 16,
+        torch_threads: balancedTorch,
+        llm_threads: balancedLlm,
+        max_in_flight_pages: defaultInFlight,
+        model_keep_alive_secs: defaultKeepAlive,
+        flush_gpu_cache_after_stage: false,
+        cudnn_benchmark: false,
+      },
+    },
+    {
+      id: 'performance',
+      icon: Zap,
+      config: {
+        ...current,
+        rayon_threads: perfRayon,
+        tokio_worker_threads: perfTokio,
+        tokio_max_blocking_threads: 64,
+        torch_threads: perfRayon,
+        llm_threads: perfLlm,
+        max_in_flight_pages: 6,
+        model_keep_alive_secs: 600,
+        flush_gpu_cache_after_stage: false,
+        cudnn_benchmark: hasCuda,
+      },
+    },
+    {
+      id: 'max',
+      icon: Flame,
+      config: {
+        ...current,
+        rayon_threads: logicalCores,
+        tokio_worker_threads: logicalCores,
+        tokio_max_blocking_threads: 512,
+        torch_threads: logicalCores,
+        llm_threads: logicalCores,
+        max_in_flight_pages: 16,
+        model_keep_alive_secs: 1800,
+        flush_gpu_cache_after_stage: false,
+        cudnn_benchmark: hasCuda,
+      },
+    },
+  ]
 
   const resetHardware = () => onChange({ ...baseline })
 
@@ -241,30 +339,58 @@ export function HardwarePreferences({
         title={t('settings.hardware.presets')}
         description={t('settings.hardware.presetsDescription')}
       >
-        <div className='flex flex-wrap items-center gap-2 py-3.5'>
-          <Button
-            type='button'
-            size='sm'
-            variant={!isModified ? 'secondary' : 'outline'}
-            className='h-8 gap-1.5 text-[11px]'
-            onClick={resetHardware}
-          >
-            <Sparkles className='size-3.5' />
-            {t('settings.hardware.upstreamPreset')}
-          </Button>
-          <Button
-            type='button'
-            size='sm'
-            variant={isCoolerPresetActive ? 'secondary' : 'outline'}
-            className='h-8 gap-1.5 text-[11px]'
-            onClick={() => onChange(coolerPreset)}
-          >
-            <ThermometerSnowflake className='size-3.5' />
-            {t('settings.hardware.coolerPreset')}
-          </Button>
-          <div className='ml-auto flex items-center gap-1.5 text-[10px] text-muted-foreground'>
-            <Cpu className='size-3.5' />
-            <span>{cpuSummary}</span>
+        <div className='space-y-3 py-3.5'>
+          <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
+            {presets.map(({ id, icon: Icon, config }) => {
+              const active = matchesPreset(current, config)
+              return (
+                <button
+                  key={id}
+                  type='button'
+                  aria-pressed={active}
+                  onClick={() => onChange(config)}
+                  className={cn(
+                    'flex flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50',
+                    active
+                      ? 'border-primary/60 bg-primary/12 text-foreground'
+                      : 'border-border/80 bg-background/40 text-muted-foreground hover:border-foreground/25 hover:text-foreground',
+                  )}
+                >
+                  <div className='flex w-full items-center gap-1.5'>
+                    <Icon
+                      className={cn(
+                        'size-3.5 shrink-0',
+                        active ? 'text-primary' : 'text-muted-foreground',
+                      )}
+                    />
+                    <span className='text-[12px] font-medium text-foreground'>
+                      {t(`settings.hardware.presetProfiles.${id}.label`)}
+                    </span>
+                    {active && <Check className='ml-auto size-3 shrink-0 text-primary' />}
+                  </div>
+                  <p className='text-[10px] leading-3.5 text-muted-foreground'>
+                    {t(`settings.hardware.presetProfiles.${id}.description`)}
+                  </p>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className='flex flex-wrap items-center justify-between gap-2 pt-0.5'>
+            <Button
+              type='button'
+              size='sm'
+              variant={!isModified ? 'secondary' : 'outline'}
+              className='h-8 gap-1.5 text-[11px]'
+              onClick={resetHardware}
+            >
+              <Sparkles className='size-3.5' />
+              {t('settings.hardware.upstreamPreset')}
+            </Button>
+            <div className='flex items-center gap-1.5 text-[10px] text-muted-foreground'>
+              <Cpu className='size-3.5' />
+              <span>{cpuSummary}</span>
+            </div>
           </div>
         </div>
       </PreferenceSection>

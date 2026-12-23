@@ -61,7 +61,7 @@ use self::{
     paint::Painted, shared::Importer,
 };
 pub use self::{
-    glass::{GlassAppearance, GlassRegion, GlassStyle},
+    glass::{GlassAppearance, GlassRegion, GlassStyle, SystemGlass, system_glass},
     input::Pointer,
     keys::{Place, places},
     shared::sharing,
@@ -457,17 +457,30 @@ impl Screen {
 
     /// Configures native Liquid Glass backdrop, wgpu canvas refraction, and
     /// OS window appearance for this window.
-    pub fn set_window_glass(&self, style: GlassStyle, appearance: GlassAppearance, dark: bool) {
+    pub fn set_window_glass(
+        &self,
+        style: GlassStyle,
+        tint: f32,
+        appearance: GlassAppearance,
+        dark: bool,
+    ) {
         let Some(handle) = self.handle.get().cloned() else {
             return;
         };
         let label = self.label.clone();
+        let tint = if tint.is_finite() {
+            tint.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         if let Err(error) = handle.clone().run_on_main_thread(move || {
             let appearance_change = with(&label, |main| {
                 main.glass_style = style;
+                main.glass_tint = tint;
                 main.glass_dark = dark;
+                let resolved = style.resolve(tint);
                 if let Some(window) = main.window() {
-                    main.backdrop.apply(window.as_ref(), style);
+                    main.backdrop.apply(window.as_ref(), resolved, dark);
                 }
                 let changed = main.glass_appearance != appearance;
                 main.glass_appearance = appearance;
@@ -582,6 +595,8 @@ struct Main {
     frame_rate: i32,
     /// Liquid Glass mode for window chrome and floating overlays.
     glass_style: GlassStyle,
+    /// Custom Liquid Glass frost/tint level (`0.0` = clearest .. `1.0` = heaviest tint).
+    glass_tint: f32,
     /// Last synced OS window appearance for traffic lights and native glass.
     glass_appearance: GlassAppearance,
     /// Whether the active UI theme is dark or OLED.
@@ -798,13 +813,9 @@ impl Main {
         }
         let number = self.lockstep.arrive();
         if let Some(view) = &self.view {
-            shared.pacer.arrive(
-                frame,
-                number,
-                info.extra.timestamp,
-                self.frame_rate,
-                view,
-            );
+            shared
+                .pacer
+                .arrive(frame, number, info.extra.timestamp, self.frame_rate, view);
         }
         Ok(())
     }
@@ -894,7 +905,9 @@ impl Main {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        self.backdrop.apply(window.as_ref(), self.glass_style);
+        let resolved_glass = self.glass_style.resolve(self.glass_tint);
+        self.backdrop
+            .apply(window.as_ref(), resolved_glass, self.glass_dark);
         // What the window made on a lost GPU goes with it, to be made again
         // on the process's new one: the surface below, and CEF's frames,
         // which CEF paints again after this call returns.
@@ -946,7 +959,7 @@ impl Main {
             &self.gpu,
             (size.width, size.height),
             scale,
-            self.glass_style,
+            resolved_glass,
             self.glass_dark,
             &self.glass_regions,
             &mut self.painted,
@@ -1162,7 +1175,8 @@ pub fn open(
                 shared: frames,
                 monitor: None,
                 frame_rate: refresh::FALLBACK,
-                glass_style: GlassStyle::Off,
+                glass_style: GlassStyle::System,
+                glass_tint: 0.5,
                 glass_appearance: GlassAppearance::System,
                 glass_dark: false,
                 glass_regions: Vec::new(),

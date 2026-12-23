@@ -132,6 +132,20 @@ export function AgentPanel() {
 
   const config = preferences.agent
   const model = config.model ?? null
+  const activeAgentModel = models.find((candidate) => candidate.reference === model) ?? null
+  const agentReasoningLevels =
+    (activeAgentModel?.reasoning_source === 'live' ||
+      activeAgentModel?.reasoning_source === 'listed') &&
+    activeAgentModel.reasoning_levels.length > 0
+      ? activeAgentModel.reasoning_levels
+      : [...REASONING]
+  const agentReasoningChoices = Object.fromEntries([
+    ['default', t('inference.providerDefault')],
+    ...agentReasoningLevels.map((level) => [
+      level,
+      t(`reasoning.${level}`, { defaultValue: level }),
+    ]),
+  ])
   const picker =
     'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
   const showQuickConnect = !model || showConnect
@@ -288,11 +302,12 @@ export function AgentPanel() {
             <Choice
               size='sm'
               side='top'
-              value={config.reasoning ?? 'default'}
-              choices={Object.fromEntries([
-                ['default', t('inference.providerDefault')],
-                ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
-              ])}
+              value={
+                config.reasoning && config.reasoning in agentReasoningChoices
+                  ? config.reasoning
+                  : 'default'
+              }
+              choices={agentReasoningChoices}
               label={t('agent.reasoning')}
               className={picker}
               onChange={(reasoning) =>

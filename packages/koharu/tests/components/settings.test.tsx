@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from 'next-themes'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,8 +14,13 @@ import {
   queryClient,
   vendorsKey,
 } from '@/lib/queries'
-import { DEFAULT_CANVAS_SETTINGS, DEFAULT_LIQUID_GLASS, useKoharuStore } from '@/lib/store'
-import { commands, type Preferences } from '@koharu/ipc/protocol'
+import {
+  DEFAULT_CANVAS_SETTINGS,
+  DEFAULT_LIQUID_GLASS,
+  DEFAULT_LIQUID_GLASS_TINT,
+  useKoharuStore,
+} from '@/lib/store'
+import { commands, type Model, type Preferences } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
 function makeDefaults(): Preferences {
@@ -55,6 +60,7 @@ function renderSettings(
   prefs: Preferences = makeDefaults(),
   defaults: Preferences = makeDefaults(),
   vendors: Array<{ name: string; connected: boolean }> = [],
+  models: Model[] = [],
 ) {
   vi.spyOn(commands, 'getPreferences').mockResolvedValue(prefs)
   vi.spyOn(commands, 'getDefaultPreferences').mockResolvedValue(defaults)
@@ -64,7 +70,9 @@ function renderSettings(
     inpaint: 'Remove text.',
     agent_system: 'Assist with manga translation.',
   })
-  vi.spyOn(commands, 'listModels').mockResolvedValue([])
+  vi.spyOn(commands, 'listModels').mockResolvedValue(models)
+  vi.spyOn(commands, 'refreshModels').mockResolvedValue(models)
+  vi.spyOn(commands, 'checkModelCapabilities').mockResolvedValue(null)
   vi.spyOn(commands, 'listVendors').mockResolvedValue(vendors)
   vi.spyOn(commands, 'getHardware').mockResolvedValue([
     {
@@ -94,11 +102,15 @@ function renderSettings(
     startup_tokio_worker_threads: null,
     startup_tokio_max_blocking_threads: null,
   })
+  vi.spyOn(commands, 'getSystemGlass').mockResolvedValue({
+    reduce_transparency: false,
+    tint_amount: 0.5,
+  })
   vi.spyOn(commands, 'setWindowGlass').mockResolvedValue(null)
   vi.spyOn(commands, 'setGlassRegions').mockResolvedValue(null)
   queryClient.setQueryData(preferencesKey, prefs)
   queryClient.setQueryData(defaultPreferencesKey, defaults)
-  queryClient.setQueryData(modelsKey, [])
+  queryClient.setQueryData(modelsKey, models)
   queryClient.setQueryData(vendorsKey, vendors)
 
   return render(
@@ -123,7 +135,12 @@ describe('SettingsPage themes, deduplication, and resets', () => {
   beforeEach(() => {
     document.documentElement.className = ''
     localStorage.clear()
-    useKoharuStore.setState({ settingsOpen: true, settingsTab: 'appearance' })
+    useKoharuStore.setState({
+      settingsOpen: true,
+      settingsTab: 'appearance',
+      liquidGlass: DEFAULT_LIQUID_GLASS,
+      liquidGlassTint: DEFAULT_LIQUID_GLASS_TINT,
+    })
   })
 
   it('supports pure OLED Black theme and per-setting reset back to System', async () => {
@@ -141,32 +158,51 @@ describe('SettingsPage themes, deduplication, and resets', () => {
     await waitFor(() => expect(document.documentElement.classList.contains('oled')).toBe(false))
   })
 
-  it('defaults Liquid Glass to Regular, switches to Clear/Off, syncs native window glass, and resets', async () => {
+  it('defaults Liquid Glass to System, supports Off/Regular/Clear/Custom slider, syncs native window glass, and resets', async () => {
     const user = userEvent.setup()
     renderSettings()
 
-    expect(useKoharuStore.getState().liquidGlass).toBe(DEFAULT_LIQUID_GLASS)
+    expect(useKoharuStore.getState().liquidGlass).toBe('system')
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('system'))
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('system', 0.5, 'system', false),
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Regular' }))
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('regular', 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('regular', 0.58, 'system', false),
     )
 
     await user.click(await screen.findByRole('button', { name: 'Clear' }))
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('clear'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('clear', 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('clear', 0.2, 'system', false),
+    )
+
+    await user.click(await screen.findByRole('button', { name: 'Custom' }))
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('custom'))
+    expect(await screen.findByText('Glass tint & frost')).toBeInTheDocument()
+    act(() => {
+      useKoharuStore.getState().setLiquidGlassTint(0.8)
+    })
+    await waitFor(() =>
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('custom', 0.8, 'system', false),
     )
 
     await user.click(await screen.findByRole('button', { name: 'Off' }))
     await waitFor(() => expect(document.documentElement.dataset.glass).toBe('off'))
     await waitFor(() =>
-      expect(commands.setWindowGlass).toHaveBeenCalledWith('off', 'system', false),
+      expect(commands.setWindowGlass).toHaveBeenCalledWith('off', 0.58, 'system', false),
     )
 
     const resetGlass = await screen.findByRole('button', { name: 'Reset Liquid Glass to default' })
     await user.click(resetGlass)
-    await waitFor(() => expect(useKoharuStore.getState().liquidGlass).toBe('regular'))
-    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('regular'))
+    await waitFor(() => expect(useKoharuStore.getState().liquidGlass).toBe('system'))
+    await waitFor(() =>
+      expect(useKoharuStore.getState().liquidGlassTint).toBe(DEFAULT_LIQUID_GLASS_TINT),
+    )
+    await waitFor(() => expect(document.documentElement.dataset.glass).toBe('system'))
   })
 
   it('keeps translator model, batching, and reasoning only under Translation and links from Pipeline', async () => {
@@ -367,7 +403,7 @@ describe('HardwarePreferences customization and upstream defaults', () => {
     useKoharuStore.setState({ settingsOpen: true, settingsTab: 'hardware' })
   })
 
-  it('defaults to upstream koharu-rs/koharu settings, allows applying Cooler preset, and resets cleanly', async () => {
+  it('defaults to upstream koharu-rs/koharu settings, supports Cool/Balanced/Performance/Max presets, and resets cleanly', async () => {
     const user = userEvent.setup()
     const saveSpy = vi.spyOn(commands, 'savePreferences').mockImplementation(async (prefs) => prefs)
     renderSettings()
@@ -376,10 +412,27 @@ describe('HardwarePreferences customization and upstream defaults', () => {
     expect(await screen.findByText('Apple M5 Pro')).toBeInTheDocument()
     expect(screen.getByText('Automatic (Best GPU)')).toBeInTheDocument()
 
-    // Apply Balanced / Cooler (P-cores) preset
-    await user.click(screen.getByRole('button', { name: 'Balanced / Cooler (P-cores)' }))
+    // Apply Cool preset
+    await user.click(screen.getByRole('button', { name: /^Cool\b/i }))
     await waitFor(() =>
       expect(saveSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: 4,
+            tokio_worker_threads: 4,
+            tokio_max_blocking_threads: 8,
+            max_in_flight_pages: 1,
+            model_keep_alive_secs: 120,
+            flush_gpu_cache_after_stage: true,
+          }),
+        }),
+      ),
+    )
+
+    // Apply Balanced preset
+    await user.click(screen.getByRole('button', { name: /^Balanced\b/i }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           hardware: expect.objectContaining({
             rayon_threads: 8,
@@ -387,6 +440,42 @@ describe('HardwarePreferences customization and upstream defaults', () => {
             tokio_max_blocking_threads: 16,
             torch_threads: 8,
             llm_threads: 8,
+            max_in_flight_pages: 3,
+            flush_gpu_cache_after_stage: false,
+          }),
+        }),
+      ),
+    )
+
+    // Apply Performance preset
+    await user.click(screen.getByRole('button', { name: /^Performance\b/i }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: 11,
+            tokio_worker_threads: 10,
+            tokio_max_blocking_threads: 64,
+            max_in_flight_pages: 6,
+            model_keep_alive_secs: 600,
+          }),
+        }),
+      ),
+    )
+
+    // Apply Max preset
+    await user.click(screen.getByRole('button', { name: /^Max\b/i }))
+    await waitFor(() =>
+      expect(saveSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          hardware: expect.objectContaining({
+            rayon_threads: 14,
+            tokio_worker_threads: 14,
+            tokio_max_blocking_threads: 512,
+            torch_threads: 14,
+            llm_threads: 14,
+            max_in_flight_pages: 16,
+            model_keep_alive_secs: 1800,
           }),
         }),
       ),
@@ -417,7 +506,7 @@ describe('HardwarePreferences customization and upstream defaults', () => {
   })
 })
 
-describe('Vertex AI Batch settings and GCS bucket configuration', () => {
+describe('Vertex AI Batch settings, live model capabilities, and GCS bucket configuration', () => {
   beforeEach(() => {
     localStorage.clear()
     useKoharuStore.setState({ settingsOpen: true, settingsTab: 'translation' })
@@ -453,5 +542,77 @@ describe('Vertex AI Batch settings and GCS bucket configuration', () => {
         }),
       ),
     )
+  })
+
+  it('adapts Translation controls from live model metadata for Vertex Gemini Helium', async () => {
+    const user = userEvent.setup()
+    const defaults = makeDefaults()
+    const heliumModel: Model = {
+      reference: 'vertexai/gemini-helium',
+      name: 'Gemini Helium',
+      vendor: 'vertexai',
+      images: true,
+      tools: true,
+      context_window: 1048576,
+      max_output_tokens: 65536,
+      reasoning: true,
+      reasoning_levels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+      reasoning_default: 'high',
+      reasoning_source: 'live',
+      sampling: {
+        mode: 'never',
+        supported: ['max_tokens'],
+        max_temperature: null,
+        default_temperature: null,
+        default_top_p: null,
+        default_top_k: null,
+        default_min_p: null,
+        default_repeat_penalty: null,
+        default_frequency_penalty: null,
+        default_presence_penalty: null,
+      },
+      safety_filters: [
+        'default',
+        'off',
+        'block_only_high',
+        'block_medium_and_above',
+        'block_low_and_above',
+      ],
+      metadata_source: 'live',
+      kind: null,
+      local: false,
+      input_price: 1.5,
+      output_price: 7.5,
+    }
+    const prefs: Preferences = {
+      ...defaults,
+      pipeline: {
+        ...defaults.pipeline,
+        translator: {
+          ...defaults.pipeline.translator,
+          model: 'vertexai/gemini-helium',
+        },
+      },
+    }
+    renderSettings(prefs, defaults, [{ name: 'vertexai', connected: true }], [heliumModel])
+
+    expect(await screen.findByText('Context: 1,048,576 tokens')).toBeInTheDocument()
+    expect(screen.getByText('Max output: 65,536 tokens')).toBeInTheDocument()
+    expect(screen.getByText('Live')).toBeInTheDocument()
+    expect(
+      screen.getByText('Live supported levels: minimal, low, medium, high, xhigh'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('This model ignores custom sampling overrides (temperature, top-p, top-k).'),
+    ).toBeInTheDocument()
+    // Temperature is hidden when sampling.mode is 'never', while Max tokens / page stays visible
+    expect(screen.queryByLabelText('Temperature')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Max tokens / page')).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Safety filter' })).toBeInTheDocument()
+
+    // Live refresh button invokes commands.refreshModels
+    const refreshSpy = vi.spyOn(commands, 'refreshModels').mockResolvedValue([heliumModel])
+    await user.click(screen.getByRole('button', { name: 'Refresh live models' }))
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalled())
   })
 })
