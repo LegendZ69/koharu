@@ -14,8 +14,9 @@ use http::header::CONTENT_TYPE;
 use rig_core::{
     catalog::{Catalog, ModelFacts, ModelSpec},
     completion::{
-        Accepts, CompletionRequest, LaterSystem, Media, Pairing, ReplayTarget,
-        options::{OptionFields, OptionMap},
+        Accepts, CacheRetention, CompletionRequest, Effort, LaterSystem, Media, Pairing, Reasoning,
+        ReplayTarget,
+        options::{Mapping, OptionFields, OptionMap, OptionPolicy},
     },
     driver::{DynModel, Model as RigModel},
     error::EncodeError,
@@ -34,7 +35,10 @@ use rig_core::{
                 GenerateContentChunk, GenerateContentDecoder, document::GenerateContentResponse,
             },
         },
-        openai::{OpenAIConfig, wire::Dialect as OpenAiDialect},
+        openai::{
+            OpenAIConfig,
+            wire::{Chat as OpenAiChat, Dialect as OpenAiDialect, Quirks as OpenAiQuirks},
+        },
         registry::ProviderId,
     },
     wire::{Descriptor, Encoded, Framing, Mode, Wire, WireFrame},
@@ -58,7 +62,145 @@ pub(crate) const PROVIDER_NAME: &str = "vertexai";
 pub(super) const GLOBAL_HOST: &str = "https://aiplatform.googleapis.com";
 pub(super) const DEFAULT_LOCATION: &str = "global";
 pub(super) const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
-const VERTEX_OPENAI: OpenAiDialect = OpenAiDialect::gateway(PROVIDER_NAME, GLOBAL_HOST, "");
+static VERTEX_OPENAI_OPTIONS: OptionPolicy<OpenAiChat> = OptionPolicy(vertex_openai_options);
+
+const fn vertex_openai_dialect() -> OpenAiDialect {
+    let mut quirks = OpenAiQuirks::openai();
+    quirks.option_policy = &VERTEX_OPENAI_OPTIONS;
+    OpenAiDialect::gateway(PROVIDER_NAME, GLOBAL_HOST, "").with_quirks(quirks)
+}
+
+const VERTEX_OPENAI: OpenAiDialect = vertex_openai_dialect();
+
+fn vertex_openai_options(
+    chat: &OpenAiChat,
+    request: &CompletionRequest,
+    fields: OptionFields<'_>,
+) -> OptionMap {
+    let model = request
+        .model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(&chat.model);
+    let spec = chat.facts.for_model(PROVIDER_NAME, model);
+    OptionMap {
+        reasoning: Mapping::of(fields.reasoning, |reasoning| {
+            vertex_openai_reasoning(spec, model, reasoning)
+        }),
+        cache: Mapping::of(fields.cache, |cache| match cache {
+            CacheRetention::Short => Mapping::Omit("Vertex AI MaaS prompt caching is automatic"),
+            CacheRetention::None | CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported(
+                    "Vertex AI MaaS prompt caching is automatic, with no retention setting",
+                )
+            }
+            _ => Mapping::unsupported(
+                "Vertex AI MaaS prompt caching is automatic, with no retention setting",
+            ),
+        }),
+        cache_mode: Mapping::no_cache_mode(fields.cache_mode),
+        service_tier: Mapping::of(fields.service_tier, |_| {
+            Mapping::unsupported("Vertex AI MaaS has no `service_tier` option")
+        }),
+        verbosity: Mapping::of(fields.verbosity, |_| {
+            Mapping::unsupported("Vertex AI MaaS has no `verbosity` option")
+        }),
+        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
+            Mapping::Send(serde_json::json!({ "parallel_tool_calls": parallel }))
+        }),
+        top_p: Mapping::of(fields.top_p, |top_p| {
+            Mapping::Send(serde_json::json!({ "top_p": top_p }))
+        }),
+        seed: Mapping::of(fields.seed, |seed| {
+            Mapping::Send(serde_json::json!({ "seed": seed }))
+        }),
+        stop: Mapping::of_stop(fields.stop, |stop| {
+            Mapping::Send(serde_json::json!({ "stop": stop }))
+        }),
+        cache_key: Mapping::unrouted(fields.cache_key),
+    }
+}
+
+pub(super) fn vertex_openai_reasoning(
+    spec: Option<&ModelSpec>,
+    model: &str,
+    reasoning: &Reasoning,
+) -> Mapping {
+    if spec.is_some_and(|spec| !spec.reasoning.supported()) {
+        return Mapping::does_not_reason(reasoning);
+    }
+    if matches!(reasoning, Reasoning::Budget { .. }) {
+        return Mapping::unsupported(
+            "Vertex AI OpenAI-compatible MaaS takes an effort level or toggle, not a token budget",
+        );
+    }
+    if let Some(reason) = spec.and_then(|spec| spec.reasoning.refusal(reasoning)) {
+        return Mapping::unsupported(reason);
+    }
+
+    let lower = model.to_ascii_lowercase();
+    // Per official Vertex AI MaaS docs (`/gemini/platform/models/maas/capabilities/thinking`):
+    // - GLM 5.2 disables thinking via `chat_template_kwargs: { enable_thinking: false }`.
+    // - Gemma 4 enables thinking via `chat_template_kwargs: { enable_thinking: true }`.
+    let uses_enable_thinking_toggle = lower.starts_with("google/gemma-4")
+        || lower.starts_with("zai-org/glm-")
+        || lower.starts_with("qwen/");
+
+    match reasoning {
+        Reasoning::Off => {
+            if uses_enable_thinking_toggle {
+                Mapping::Send(serde_json::json!({
+                    "chat_template_kwargs": { "enable_thinking": false }
+                }))
+            } else if lower.starts_with("deepseek-ai/deepseek-v3") {
+                Mapping::Send(serde_json::json!({
+                    "chat_template_kwargs": { "thinking": false }
+                }))
+            } else {
+                Mapping::Send(serde_json::json!({ "reasoning_effort": "none" }))
+            }
+        }
+        Reasoning::Effort(effort) => {
+            // DeepSeek V4.1 rejects `minimal` and `medium` even when catalog
+            // effort levels are unknown (for example, offline built-in catalog).
+            if lower.starts_with("deepseek-ai/deepseek-v4")
+                && matches!(effort, Effort::Minimal | Effort::Medium)
+            {
+                return Mapping::unsupported(format!(
+                    "DeepSeek V4.1 on Vertex AI takes `low`, `high`, `xhigh`, or `max`, not `{}`",
+                    effort.as_str()
+                ));
+            }
+            if lower.starts_with("google/gemma-4") {
+                Mapping::Send(serde_json::json!({
+                    "chat_template_kwargs": { "enable_thinking": true }
+                }))
+            } else if uses_enable_thinking_toggle {
+                let has_listed_levels = spec
+                    .and_then(|spec| spec.reasoning.levels())
+                    .is_some_and(|levels| !levels.is_empty());
+                if has_listed_levels {
+                    Mapping::Send(serde_json::json!({
+                        "chat_template_kwargs": { "enable_thinking": true },
+                        "reasoning_effort": effort.as_str(),
+                    }))
+                } else {
+                    Mapping::Send(serde_json::json!({
+                        "chat_template_kwargs": { "enable_thinking": true }
+                    }))
+                }
+            } else if lower.starts_with("deepseek-ai/deepseek-v3") {
+                Mapping::Send(serde_json::json!({
+                    "chat_template_kwargs": { "thinking": true }
+                }))
+            } else {
+                Mapping::Send(serde_json::json!({ "reasoning_effort": effort.as_str() }))
+            }
+        }
+        Reasoning::Budget { .. } => unreachable!("handled above"),
+        _ => Mapping::unsupported("unsupported reasoning control for Vertex AI MaaS"),
+    }
+}
 
 /// Which wire protocol serves `id` on Vertex AI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1373,5 +1515,154 @@ mod tests {
                 connect_with("deepseek-ai/deepseek-v3.2-maas", cred, Some(&endpoint)).unwrap();
             assert_eq!(deepseek.spec().unwrap().provider.vendor(), PROVIDER_NAME);
         }
+    }
+
+    #[test]
+    fn vertex_openai_maas_wire_maps_reasoning_and_options_for_deepseek_glm_gemma_gpt_oss_and_llama()
+    {
+        let raw = r#"{
+            "google-vertex": {
+                "models": {
+                    "deepseek-ai/deepseek-v4.1-flash-maas": {
+                        "id": "deepseek-ai/deepseek-v4.1-flash-maas",
+                        "name": "DeepSeek V4.1 Flash",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "toggle"},
+                            {"type": "effort", "values": ["low", "high", "max"]}
+                        ],
+                        "interleaved": {"field": "reasoning_content"},
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "limit": {"context": 1000000, "output": 384000}
+                    },
+                    "openai/gpt-oss-120b-maas": {
+                        "id": "openai/gpt-oss-120b-maas",
+                        "name": "gpt-oss 120B",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "medium", "high"]}
+                        ],
+                        "interleaved": {"field": "reasoning_content"},
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "limit": {"context": 131072, "output": 131072}
+                    },
+                    "zai-org/glm-5.2-maas": {
+                        "id": "zai-org/glm-5.2-maas",
+                        "name": "GLM-5.2",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "toggle"}],
+                        "interleaved": {"field": "reasoning_content"},
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text"], "output": ["text"]},
+                        "limit": {"context": 1000000, "output": 64000}
+                    },
+                    "google/gemma-4-26b-a4b-it-maas": {
+                        "id": "google/gemma-4-26b-a4b-it-maas",
+                        "name": "Gemma 4 26B A4B IT",
+                        "reasoning": true,
+                        "reasoning_options": [],
+                        "interleaved": {"field": "reasoning_content"},
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "limit": {"context": 262144, "output": 128000}
+                    },
+                    "meta/llama-4-maverick-17b-128e-instruct-maas": {
+                        "id": "meta/llama-4-maverick-17b-128e-instruct-maas",
+                        "name": "Llama 4 Maverick",
+                        "reasoning": false,
+                        "tool_call": true,
+                        "structured_output": true,
+                        "temperature": true,
+                        "modalities": {"input": ["text", "image"], "output": ["text"]},
+                        "limit": {"context": 524288, "output": 8192}
+                    }
+                }
+            }
+        }"#;
+        let (fetched, _) = Catalog::from_models_dev(raw).unwrap();
+        let merged = Catalog::builtin().with_models_dev(&fetched);
+        let vendor = ProviderId::catalog(PROVIDER_NAME).unwrap();
+
+        let make_wire = |id: &str| {
+            let model_spec =
+                catalog::lookup_spec(&merged, vendor, id).unwrap_or_else(|| spec(vendor, id));
+            let mut chat = OpenAIConfig::with_key(&VERTEX_OPENAI, String::new())
+                .with_base_url(
+                    "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+                )
+                .connect(DynHttpClient::new(Http::default()))
+                .chat(id);
+            chat.wire = chat
+                .wire
+                .with_facts(ModelFacts::new(model_spec).with_catalog(&merged));
+            chat.wire
+        };
+
+        // DeepSeek V4.1 Flash: max, low, high, off -> reasoning_effort; medium & budget refused.
+        let deepseek = make_wire("deepseek-ai/deepseek-v4.1-flash-maas");
+        for (reasoning, expected) in [
+            (Reasoning::Effort(Effort::Max), "max"),
+            (Reasoning::Effort(Effort::High), "high"),
+            (Reasoning::Effort(Effort::Low), "low"),
+            (Reasoning::Off, "none"),
+        ] {
+            let mut req = CompletionRequest::new("hello")
+                .options(GenerationOptions::default().reasoning(reasoning));
+            rig_core::completion::options::check(&deepseek, &mut req).unwrap();
+            let body = body_json(deepseek.encode(req, Mode::Streaming).unwrap());
+            assert_eq!(body["reasoning_effort"], expected);
+        }
+        let mut bad_medium = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Effort::Medium));
+        assert!(rig_core::completion::options::check(&deepseek, &mut bad_medium).is_err());
+
+        // GPT-OSS 120B: high -> reasoning_effort; off refused.
+        let gpt_oss = make_wire("openai/gpt-oss-120b-maas");
+        let mut req = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Effort::High));
+        rig_core::completion::options::check(&gpt_oss, &mut req).unwrap();
+        let body = body_json(gpt_oss.encode(req, Mode::Unary).unwrap());
+        assert_eq!(body["reasoning_effort"], "high");
+        let mut bad_off = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Reasoning::Off));
+        assert!(rig_core::completion::options::check(&gpt_oss, &mut bad_off).is_err());
+
+        // GLM 5.2: off -> chat_template_kwargs.enable_thinking = false.
+        let glm = make_wire("zai-org/glm-5.2-maas");
+        let mut req = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Reasoning::Off));
+        rig_core::completion::options::check(&glm, &mut req).unwrap();
+        let body = body_json(glm.encode(req, Mode::Unary).unwrap());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Gemma 4: off/effort -> chat_template_kwargs.enable_thinking.
+        let gemma = make_wire("google/gemma-4-26b-a4b-it-maas");
+        let mut req = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Effort::High));
+        rig_core::completion::options::check(&gemma, &mut req).unwrap();
+        let body = body_json(gemma.encode(req, Mode::Unary).unwrap());
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+
+        // Llama 4 Maverick (non-reasoning): off omitted, effort refused.
+        let llama = make_wire("meta/llama-4-maverick-17b-128e-instruct-maas");
+        let mut req = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Reasoning::Off));
+        rig_core::completion::options::check(&llama, &mut req).unwrap();
+        let body = body_json(llama.encode(req, Mode::Unary).unwrap());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("chat_template_kwargs").is_none());
+        let mut bad_effort = CompletionRequest::new("hello")
+            .options(GenerationOptions::default().reasoning(Effort::High));
+        assert!(rig_core::completion::options::check(&llama, &mut bad_effort).is_err());
     }
 }

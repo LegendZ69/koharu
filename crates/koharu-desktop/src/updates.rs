@@ -3207,6 +3207,16 @@ fn install_macos(format: AssetFormat, archive_path: &Path) -> Result<()> {
         "extracted macOS update does not contain an app bundle"
     );
 
+    // Re-sign the staged app bundle with the running app's stable local
+    // signing identity (or any available local Code Signing cert) so macOS
+    // Keychain keeps trusting "Always Allow" across updates instead of
+    // reverting to an ad-hoc CDHash signature.
+    resign_macos_bundle(
+        &app_bundle,
+        tmp_extract_dir.path(),
+        matches!(format, AssetFormat::MacAppDeltaTarGz),
+    );
+
     std::fs::set_permissions(
         tmp_extract_dir.path(),
         std::fs::Permissions::from_mode(0o755),
@@ -3307,22 +3317,137 @@ fn install_macos_delta_tar_gz(
 
     // Apply the delta overlay (Contents/MacOS/koharu, Contents/Info.plist, etc.),
     // replacing existing files cleanly so APFS CoW blocks of the running app are
-    // untouched.
+    // untouched. Codesigning happens uniformly in `install_macos` right after
+    // staging completes.
     extract_macos_tar_gz_from_path(archive_path, dest, true)?;
+    Ok(())
+}
 
-    // Refresh the outer bundle's ad-hoc signature without deep-signing CEF.
-    let binary = dest.join("Contents").join("MacOS").join("koharu");
-    if binary.is_file() {
+#[cfg(target_os = "macos")]
+fn resign_macos_bundle(running_app: &Path, staged_app: &Path, is_delta: bool) {
+    let running_authority = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(running_app)
+        .output()
+        .ok()
+        .and_then(|out| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_codesign_authority(&stderr)
+        });
+    let identities = std::process::Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()
+        .map(|out| parse_codesigning_identities(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default();
+
+    let selected = select_macos_signing_identity(running_authority.as_deref(), &identities);
+    if let Some((hash, label)) = selected {
+        let same_authority = is_delta && running_authority.as_deref() == Some(label.as_str());
+        if same_authority {
+            let binary = staged_app.join("Contents").join("MacOS").join("koharu");
+            let bin_ok = !binary.is_file()
+                || std::process::Command::new("codesign")
+                    .args(["--force", "--sign", &hash])
+                    .arg(&binary)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            let app_ok = bin_ok
+                && std::process::Command::new("codesign")
+                    .args(["--force", "--sign", &hash])
+                    .arg(staged_app)
+                    .status()
+                    .is_ok_and(|s| s.success());
+            if app_ok {
+                return;
+            }
+        }
+        let deep_ok = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", &hash])
+            .arg(staged_app)
+            .status()
+            .is_ok_and(|s| s.success());
+        if deep_ok {
+            return;
+        }
+        tracing::warn!(
+            identity = %label,
+            "failed to re-sign staged macOS update with local certificate; falling back"
+        );
+    }
+
+    if is_delta {
+        let binary = staged_app.join("Contents").join("MacOS").join("koharu");
+        if binary.is_file() {
+            let _ = std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&binary)
+                .status();
+        }
         let _ = std::process::Command::new("codesign")
             .args(["--force", "--sign", "-"])
-            .arg(&binary)
+            .arg(staged_app)
             .status();
     }
-    let _ = std::process::Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(dest)
-        .status();
-    Ok(())
+}
+
+fn parse_codesign_authority(codesign_stderr: &str) -> Option<String> {
+    codesign_stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Authority="))
+        .map(str::trim)
+        .filter(|authority| !authority.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_codesigning_identities(stdout: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some((_, rest)) = trimmed.split_once(')') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some((hash, tail)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let tail = tail.trim();
+        let Some(label) = tail.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            continue;
+        };
+        if !label.is_empty() {
+            out.push((hash.to_owned(), label.to_owned()));
+        }
+    }
+    out
+}
+
+fn select_macos_signing_identity(
+    running_authority: Option<&str>,
+    identities: &[(String, String)],
+) -> Option<(String, String)> {
+    if let Some(authority) = running_authority
+        && let Some(found) = identities.iter().find(|(_, label)| label == authority)
+    {
+        return Some(found.clone());
+    }
+    identities
+        .iter()
+        .min_by_key(|(_, label)| {
+            if label.contains("Better Koharu") {
+                0
+            } else if label.contains("Developer ID Application:") {
+                1
+            } else if label.contains("Apple Development:") {
+                2
+            } else {
+                3
+            }
+        })
+        .cloned()
 }
 
 #[cfg(target_os = "macos")]
@@ -4540,5 +4665,42 @@ github.com:
         assert!(nightly.is_update_candidate);
         let selected = select_latest_release(&[nightly, stable]).unwrap();
         assert_eq!(selected.tag_name, "nightly");
+    }
+
+    #[test]
+    fn macos_signing_identity_preserves_running_authority_or_picks_preferred_cert() {
+        let stdout = r#"
+  1) FADFFF7BDEBD03C916A1C89A3FDB2105E024629B "Apple Development: user@example.com (TEAM123)"
+  2) 0123456789ABCDEF0123456789ABCDEF01234567 "Developer ID Application: Example Corp (TEAM999)"
+     2 valid identities found
+"#;
+        let parsed = parse_codesigning_identities(stdout);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            (
+                "FADFFF7BDEBD03C916A1C89A3FDB2105E024629B".to_owned(),
+                "Apple Development: user@example.com (TEAM123)".to_owned()
+            )
+        );
+
+        let stderr = "Executable=/Applications/Better Koharu.app/Contents/MacOS/koharu\nAuthority=Apple Development: user@example.com (TEAM123)\nAuthority=Apple Worldwide Developer Relations Certification Authority\n";
+        let running = parse_codesign_authority(stderr);
+        assert_eq!(
+            running.as_deref(),
+            Some("Apple Development: user@example.com (TEAM123)")
+        );
+
+        // Matches running app's authority even when a Developer ID cert also exists.
+        assert_eq!(
+            select_macos_signing_identity(running.as_deref(), &parsed),
+            Some(parsed[0].clone())
+        );
+        // When running app was ad-hoc (no Authority), prefers Developer ID > Apple Development.
+        assert_eq!(
+            select_macos_signing_identity(None, &parsed),
+            Some(parsed[1].clone())
+        );
+        assert_eq!(select_macos_signing_identity(None, &[]), None);
     }
 }

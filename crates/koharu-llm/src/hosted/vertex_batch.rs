@@ -750,6 +750,16 @@ fn build_maas_batch_line(
     if let Some(top_p) = options.generation.top_p {
         body.insert("top_p".to_owned(), json!(top_p));
     }
+    if let Some(reasoning) = options.reasoning {
+        let live_catalog = super::catalog::current();
+        let spec = rig_core::providers::registry::ProviderId::catalog(vertex::PROVIDER_NAME)
+            .and_then(|vendor| super::catalog::lookup_spec(&live_catalog, vendor, model_id));
+        if let rig_core::completion::options::Mapping::Send(Value::Object(extra)) =
+            vertex::vertex_openai_reasoning(spec.as_ref(), model_id, &reasoning)
+        {
+            body.extend(extra);
+        }
+    }
     json!({
         "custom_id": item.id,
         "method": "POST",

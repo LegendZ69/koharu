@@ -15,14 +15,18 @@ overhead, incremental enabled), and performs an APFS copy-on-write binary-only
 update of the installed .app bundle when CEF & bundle metadata are unchanged.
 
 Options:
-  --no-sync             Skip fetching and merging upstream/main
-  --allow-dirty         Allow building with uncommitted tracked changes
-  --full                Force full frontend, IPC, and Tauri .app bundle rebuild
-  --profile <name>      Cargo profile (default: local-release; CI uses release)
-  --app-name <name>     Installed app name (default: Better Koharu)
-  --bundle-id <id>      CFBundleIdentifier (default: Koharu.Better)
-  --install-dir <dir>   Install directory (default: /Applications)
-  -h, --help            Show this help message
+  --no-sync                 Skip fetching and merging upstream/main
+  --allow-dirty             Allow building with uncommitted tracked changes
+  --full                    Force full frontend, IPC, and Tauri .app bundle rebuild
+  --profile <name>          Cargo profile (default: local-release; CI uses release)
+  --app-name <name>         Installed app name (default: Better Koharu)
+  --bundle-id <id>          CFBundleIdentifier (default: Koharu.Better)
+  --install-dir <dir>       Install directory (default: /Applications)
+  --sign-identity <id>      macOS codesign identity or "-" for ad-hoc
+                            (default: $KOHARU_CODESIGN_IDENTITY or auto-detected
+                            local Code Signing cert so macOS Keychain keeps trust
+                            across rebuilds)
+  -h, --help                Show this help message
 EOF
 }
 
@@ -33,6 +37,7 @@ CARGO_PROFILE="local-release"
 APP_NAME="Better Koharu"
 BUNDLE_ID="Koharu.Better"
 INSTALL_DIR="/Applications"
+SIGN_IDENTITY="${KOHARU_CODESIGN_IDENTITY:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +69,10 @@ while [[ $# -gt 0 ]]; do
       INSTALL_DIR="$2"
       shift 2
       ;;
+    --sign-identity)
+      SIGN_IDENTITY="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -88,6 +97,78 @@ fi
 is_dirty() {
   [[ -n "$(git status --porcelain --untracked-files=no)" ]]
 }
+
+# Resolve a stable macOS code-signing identity so the app's Designated
+# Requirement binds to the certificate + CFBundleIdentifier instead of a
+# per-build ad-hoc CDHash (which invalidates macOS Keychain "Always Allow"
+# ACLs after every rebuild).
+SIGN_IDENTITY_LABEL=""
+resolve_codesign_identity() {
+  local raw
+  raw="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+  if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    SIGN_IDENTITY_LABEL="ad-hoc"
+    return
+  fi
+
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    # If the user passed a SHA-1 hash or certificate name, look up its label
+    # when present in the keychain so authority comparisons stay exact.
+    local matched
+    matched="$(printf '%s\n' "$raw" | awk -v q="$SIGN_IDENTITY" '
+      /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ {
+        hash = $2
+        label = $0
+        sub(/^[^"]*"/, "", label)
+        sub(/"[^"]*$/, "", label)
+        if (tolower(hash) == tolower(q) || label == q) {
+          print hash "\t" label
+          exit
+        }
+      }
+    ')"
+    if [[ -n "$matched" ]]; then
+      SIGN_IDENTITY="${matched%%$'\t'*}"
+      SIGN_IDENTITY_LABEL="${matched#*$'\t'}"
+    else
+      SIGN_IDENTITY_LABEL="$SIGN_IDENTITY"
+    fi
+    return
+  fi
+
+  local picked
+  picked="$(printf '%s\n' "$raw" | awk '
+    /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ {
+      hash = $2
+      label = $0
+      sub(/^[^"]*"/, "", label)
+      sub(/"[^"]*$/, "", label)
+      prio = 4
+      if (index(label, "Better Koharu") > 0) prio = 1
+      else if (index(label, "Developer ID Application:") > 0) prio = 2
+      else if (index(label, "Apple Development:") > 0) prio = 3
+      if (best_prio == 0 || prio < best_prio) {
+        best_prio = prio
+        best_hash = hash
+        best_label = label
+      }
+    }
+    END {
+      if (best_prio > 0) print best_hash "\t" best_label
+    }
+  ')"
+
+  if [[ -n "$picked" ]]; then
+    SIGN_IDENTITY="${picked%%$'\t'*}"
+    SIGN_IDENTITY_LABEL="${picked#*$'\t'}"
+  else
+    SIGN_IDENTITY="-"
+    SIGN_IDENTITY_LABEL="ad-hoc"
+  fi
+}
+
+resolve_codesign_identity
 
 if [[ "$SYNC_UPSTREAM" -eq 1 ]]; then
   if git remote get-url upstream >/dev/null 2>&1; then
@@ -152,6 +233,10 @@ echo "==> Building ${APP_NAME} (profile=${CARGO_PROFILE})"
 echo "    Bundle ID:     ${BUNDLE_ID}"
 echo "    Version:       ${VERSION}"
 echo "    Commit:        ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"
+echo "    Codesign:      ${SIGN_IDENTITY_LABEL} (${SIGN_IDENTITY})"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "    Warning:       No local Code Signing certificate found; ad-hoc signing changes CDHash on every rebuild and can re-trigger macOS Keychain prompts."
+fi
 if [[ -n "$UPSTREAM_BASE" ]]; then
   echo "    Upstream base: ${UPSTREAM_BASE:0:7}"
 fi
@@ -331,13 +416,27 @@ fi
 mkdir -p "${STAGED_APP}/Contents/Resources"
 printf '%s\n' "$BUNDLE_FINGERPRINT" > "${STAGED_APP}/Contents/Resources/.bundle-fingerprint"
 
+INSTALLED_AUTHORITY=""
+if [[ -d "$DEST_APP" ]]; then
+  INSTALLED_AUTHORITY="$(codesign -dvv "$DEST_APP" 2>&1 | sed -n 's/^Authority=//p' | head -n 1 || true)"
+fi
+
+NEED_DEEP_SIGN=1
 if [[ "$CAN_FAST_BINARY_UPDATE" -eq 1 ]]; then
-  echo "==> Ad-hoc codesigning updated binary..."
-  codesign --force --sign - "${STAGED_APP}/Contents/MacOS/koharu"
-  codesign --force --sign - "$STAGED_APP"
+  if [[ "$SIGN_IDENTITY" == "-" && -z "$INSTALLED_AUTHORITY" ]]; then
+    NEED_DEEP_SIGN=0
+  elif [[ "$SIGN_IDENTITY" != "-" && "$INSTALLED_AUTHORITY" == "$SIGN_IDENTITY_LABEL" ]]; then
+    NEED_DEEP_SIGN=0
+  fi
+fi
+
+if [[ "$NEED_DEEP_SIGN" -eq 0 ]]; then
+  echo "==> Codesigning updated binary (${SIGN_IDENTITY_LABEL})..."
+  codesign --force --sign "$SIGN_IDENTITY" "${STAGED_APP}/Contents/MacOS/koharu"
+  codesign --force --sign "$SIGN_IDENTITY" "$STAGED_APP"
 else
-  echo "==> Ad-hoc codesigning ${APP_NAME}.app..."
-  codesign --force --deep --sign - "$STAGED_APP"
+  echo "==> Deep-codesigning ${APP_NAME}.app (${SIGN_IDENTITY_LABEL})..."
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGED_APP"
   codesign --verify --deep --strict "$STAGED_APP"
 fi
 
@@ -368,7 +467,8 @@ touch "$DEST_APP" 2>/dev/null || true
 
 INSTALLED_VERSION="$(defaults read "${DEST_APP}/Contents/Info" CFBundleShortVersionString)"
 INSTALLED_BUNDLE_ID="$(defaults read "${DEST_APP}/Contents/Info" CFBundleIdentifier)"
-echo "==> Installed ${DEST_APP} (fast_binary_update=${CAN_FAST_BINARY_UPDATE})"
+echo "==> Installed ${DEST_APP} (fast_binary_update=${CAN_FAST_BINARY_UPDATE}, deep_sign=${NEED_DEEP_SIGN})"
 echo "    CFBundleIdentifier:         ${INSTALLED_BUNDLE_ID}"
 echo "    CFBundleShortVersionString: ${INSTALLED_VERSION}"
+echo "    Codesign:                   ${SIGN_IDENTITY_LABEL}"
 echo "    Commit:                     ${SHORT_COMMIT} (${BRANCH}, dirty=${DIRTY_FLAG})"

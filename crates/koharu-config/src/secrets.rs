@@ -72,14 +72,36 @@ trait Keys {
     /// can't answer is an error, so a locked store never reads as a lost key.
     fn get(&self) -> Result<Option<Identity>>;
     fn set(&self, key: &Identity) -> Result<()>;
+    /// Drops any process-local cached key so the next [`Self::get`] reads from
+    /// the backing store directly.
+    fn invalidate(&self) {}
 }
+
+/// Process-local cache of the file's X25519 key so Koharu touches the OS
+/// credential store at most once per process instead of on every secret read.
+static CACHED_KEY: std::sync::Mutex<Option<Identity>> = std::sync::Mutex::new(None);
 
 struct CredentialStore;
 
 impl Keys for CredentialStore {
     fn get(&self) -> Result<Option<Identity>> {
+        if let Some(cached) = CACHED_KEY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Ok(Some(cached));
+        }
         match entry()?.get_password() {
-            Ok(key) => Ok(Identity::from_str(&key).ok()),
+            Ok(key) => {
+                let identity = Identity::from_str(&key).ok();
+                if let Some(parsed) = identity.clone() {
+                    *CACHED_KEY
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(parsed);
+                }
+                Ok(identity)
+            }
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(error) => Err(Error::CredentialStore(error.to_string())),
         }
@@ -88,7 +110,17 @@ impl Keys for CredentialStore {
     fn set(&self, key: &Identity) -> Result<()> {
         entry()?
             .set_password(key.to_string().expose_secret())
-            .map_err(|error| Error::CredentialStore(error.to_string()))
+            .map_err(|error| Error::CredentialStore(error.to_string()))?;
+        *CACHED_KEY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key.clone());
+        Ok(())
+    }
+
+    fn invalidate(&self) {
+        *CACHED_KEY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -165,15 +197,26 @@ fn open(path: &Path, keys: &impl Keys) -> Result<Option<(Identity, Secrets)>> {
     let Some(ciphertext) = read_file(path)? else {
         return Ok(None);
     };
-    let opened = match keys.get()? {
-        Some(key) => match age::decrypt(&key, &ciphertext) {
-            Ok(plaintext) => Some((key, plaintext)),
-            // The key in the store was made for another file.
-            Err(age::DecryptError::NoMatchingKeys) => None,
-            Err(error) => return Err(unreadable(path, error)),
-        },
-        None => None,
-    };
+    let mut opened = None;
+    for attempt in 0..2 {
+        match keys.get()? {
+            Some(key) => match age::decrypt(&key, &ciphertext) {
+                Ok(plaintext) => {
+                    opened = Some((key, plaintext));
+                    break;
+                }
+                // If the key was cached in memory and rotated externally,
+                // drop the cache and re-read from the backing store once before
+                // deciding the key is gone.
+                Err(age::DecryptError::NoMatchingKeys) if attempt == 0 => {
+                    keys.invalidate();
+                }
+                Err(age::DecryptError::NoMatchingKeys) => break,
+                Err(error) => return Err(unreadable(path, error)),
+            },
+            None => break,
+        }
+    }
     let Some((key, plaintext)) = opened else {
         tracing::warn!(
             "{}'s key is gone, so its secrets are forgotten",
@@ -347,5 +390,68 @@ mod tests {
         let (_directory, path) = file();
 
         assert_eq!(stored(&path, &Locked, "openai"), None);
+    }
+
+    #[test]
+    fn a_stale_cached_key_refreshes_once_instead_of_dropping_secrets() {
+        use std::cell::Cell;
+
+        struct CachedFake {
+            cached: RefCell<Option<Identity>>,
+            backing: RefCell<Option<Identity>>,
+            backing_reads: Cell<usize>,
+        }
+
+        impl Keys for CachedFake {
+            fn get(&self) -> Result<Option<Identity>> {
+                if let Some(key) = self.cached.borrow().clone() {
+                    return Ok(Some(key));
+                }
+                self.backing_reads.set(self.backing_reads.get() + 1);
+                let key = self.backing.borrow().clone();
+                *self.cached.borrow_mut() = key.clone();
+                Ok(key)
+            }
+
+            fn set(&self, key: &Identity) -> Result<()> {
+                *self.backing.borrow_mut() = Some(key.clone());
+                *self.cached.borrow_mut() = Some(key.clone());
+                Ok(())
+            }
+
+            fn invalidate(&self) {
+                *self.cached.borrow_mut() = None;
+            }
+        }
+
+        let (_directory, path) = file();
+        let keys = CachedFake {
+            cached: RefCell::new(None),
+            backing: RefCell::new(None),
+            backing_reads: Cell::new(0),
+        };
+        store(&path, &keys, "vertexai", &value("secret-1")).unwrap();
+        // Reading repeatedly uses the in-memory cache with zero extra store reads.
+        assert_eq!(
+            stored(&path, &keys, "vertexai").as_deref(),
+            Some("secret-1")
+        );
+        assert_eq!(
+            stored(&path, &keys, "vertexai").as_deref(),
+            Some("secret-1")
+        );
+        assert_eq!(keys.backing_reads.get(), 0);
+
+        // Simulate a stale cached identity while the backing store holds the real key.
+        #[expect(deprecated, reason = "the stored keys are X25519")]
+        let stale = Identity::generate();
+        *keys.cached.borrow_mut() = Some(stale);
+
+        assert_eq!(
+            stored(&path, &keys, "vertexai").as_deref(),
+            Some("secret-1")
+        );
+        assert_eq!(keys.backing_reads.get(), 1);
+        assert!(path.exists());
     }
 }
