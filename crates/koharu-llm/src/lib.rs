@@ -19,11 +19,12 @@ pub use batch_policy::{
 };
 pub use context::{Context, compaction};
 pub use hosted::{
-    Endpoint, Providers, RetryNotice, SignInPrompt, TokenCountRequest, VENDORS, VertexBatchItem,
-    VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress, VertexBatchRunResult,
-    batch_api_capability, batch_api_capability_static, batch_api_capability_sync,
-    batch_api_capability_with_location, notify_retry, parse_gcs_bucket, rate_limit_wait,
-    run_provider_batch, run_vertex_batch, sign_in, sign_out, validate_api_key, with_retry_observer,
+    BatchApiUnavailable, Endpoint, Providers, RetryNotice, SignInPrompt, TokenCountRequest,
+    VENDORS, VertexBatchItem, VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress,
+    VertexBatchRunResult, batch_api_capability, batch_api_capability_static,
+    batch_api_capability_sync, batch_api_capability_with_location, clear_provider_caches,
+    notify_retry, parse_gcs_bucket, rate_limit_wait, run_provider_batch, run_vertex_batch, sign_in,
+    sign_out, validate_api_key, with_retry_observer,
 };
 pub use local::{Local, Quantization, Sampling, Size, local};
 pub use model::{
@@ -475,7 +476,7 @@ async fn enrich_model_batch_metadata(model: &mut Model) {
         return;
     };
     let vendor = model.vendor.as_str();
-    let route = hosted::live_gemini_route_hint(vendor).await;
+    let route = hosted::live_gemini_route_hint_for_model(vendor, Some(id)).await;
     let vertex_express = route.map(|r| matches!(r, GeminiRouteHint::VertexExpress));
     let location = hosted::provider_location(vendor);
     let vertex_location = (vendor == "vertexai").then(|| location.as_deref().unwrap_or("global"));
@@ -491,7 +492,9 @@ async fn enrich_model_batch_metadata(model: &mut Model) {
             max_input_mb: Some(1_000),
             unavailable_reason: None,
         };
-    } else if vendor != rig_core::providers::openrouter::PROVIDER_NAME {
+    } else if vendor == rig_core::providers::openrouter::PROVIDER_NAME {
+        model.batch_api = hosted::batch_api_capability(&model.reference).await;
+    } else {
         model.batch_api = hosted::batch_api_capability_with_location(
             vendor,
             id,
@@ -570,6 +573,9 @@ pub async fn refresh_models() -> Vec<Model> {
 }
 
 async fn models_with_refresh(force_catalog: bool) -> Vec<Model> {
+    if force_catalog {
+        hosted::clear_provider_caches("").await;
+    }
     let live_catalog = hosted::catalog::refresh(force_catalog).await;
     let mut models: Vec<Model> = local::specs().iter().map(Model::from).collect();
     let listed = futures::future::join_all(VENDORS.iter().map(|&vendor| {

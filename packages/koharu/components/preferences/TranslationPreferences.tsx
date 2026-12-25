@@ -109,11 +109,25 @@ export function TranslationPreferences({
   const defaults = useDefaultPrompts().data
 
   const modelRef = value.model ?? ''
+  const listedModel = useMemo(
+    () => models.find((m) => m.reference === modelRef) ?? null,
+    [models, modelRef],
+  )
+  // Drop stale inspected snapshots when switching models or when the parent
+  // model list refreshes with a different object (e.g. after updating keys).
+  useEffect(() => {
+    setCheckedModel((current) => {
+      if (!current) return null
+      if (current.reference !== modelRef) return null
+      if (listedModel && listedModel !== current) return null
+      return current
+    })
+  }, [modelRef, listedModel])
+
   const selectedModel = useMemo(() => {
-    const fromList = models.find((m) => m.reference === modelRef) ?? null
     if (checkedModel?.reference === modelRef) return checkedModel
-    return fromList
-  }, [models, modelRef, checkedModel])
+    return listedModel
+  }, [listedModel, modelRef, checkedModel])
 
   // Auto-inspect selected model live when its metadata isn't already live/local
   // so limits, reasoning levels, sampling defaults, and safety filters stay current.

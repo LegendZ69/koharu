@@ -171,7 +171,30 @@ impl TranslatorConfig {
         if !self.use_batch_api {
             return false;
         }
+        // OpenRouter's Batch API rejects inline base64 / data-URI images, so
+        // vision translation must route through real-time chat completions.
+        if self.vision && self.model.starts_with("openrouter/") {
+            return false;
+        }
         koharu_llm::batch_api_capability_sync(&self.model).supported
+    }
+}
+
+fn initial_non_auto_chunks(batching: Batching, len: usize) -> VecDeque<Vec<usize>> {
+    if len == 0 {
+        return VecDeque::new();
+    }
+    match batching {
+        Batching::Single => (0..len).map(|i| vec![i]).collect(),
+        Batching::Custom { pages } => {
+            let step = pages.max(1) as usize;
+            (0..len)
+                .collect::<Vec<_>>()
+                .chunks(step)
+                .map(|c| c.to_vec())
+                .collect()
+        }
+        Batching::Auto | Batching::Halving | Batching::All => VecDeque::from([(0..len).collect()]),
     }
 }
 
@@ -259,10 +282,13 @@ pub(crate) async fn translate(
         return Ok(());
     }
     let single_sys = system(&translator)?;
-    if translator.use_batch_api {
+    let skip_batch_for_openrouter_vision = translator.vision
+        && translator.model.starts_with("openrouter/")
+        && loaded.iter().any(|(_, page)| page.image.is_some());
+    if translator.use_batch_api && !skip_batch_for_openrouter_vision {
         let capability = koharu_llm::batch_api_capability(&translator.model).await;
         if capability.supported {
-            return translate_provider_batch(
+            match translate_provider_batch(
                 task,
                 &loaded,
                 &translator,
@@ -272,8 +298,25 @@ pub(crate) async fn translate(
                     .as_deref()
                     .unwrap_or("Official Batch API"),
             )
-            .await;
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is::<koharu_llm::BatchApiUnavailable>() => {
+                    tracing::warn!(
+                        model = %translator.model,
+                        reason = %error,
+                        batching = ?translator.batching,
+                        "official Batch API unavailable for this model/account; falling back to real-time translation"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
+    } else if skip_batch_for_openrouter_vision && translator.use_batch_api {
+        tracing::info!(
+            model = %translator.model,
+            "skipping OpenRouter Batch API because vision mode sends inline base64 page images; using real-time translation"
+        );
     }
     let conversation = &mut *conversation;
     let model = match key(Stage::Translate, config) {
@@ -391,7 +434,7 @@ pub(crate) async fn translate(
                 () = cancel.cancelled() => return Err(Stopped.into()),
             }
         }
-        _ => VecDeque::from([(0..loaded.len()).collect()]),
+        other => initial_non_auto_chunks(other, loaded.len()),
     };
 
     while let Some(mut chunk) = queue.pop_front() {
@@ -808,10 +851,13 @@ async fn translate_provider_batch(
             Err(Stopped.into())
         }
         Err(error) => {
-            for (pos, (member, _)) in loaded.iter().enumerate() {
-                member
-                    .metrics
-                    .set_elapsed_ms(amortize(batch_elapsed_ms, loaded.len(), pos));
+            let is_fallback = error.is::<koharu_llm::BatchApiUnavailable>();
+            if !is_fallback {
+                for (pos, (member, _)) in loaded.iter().enumerate() {
+                    member
+                        .metrics
+                        .set_elapsed_ms(amortize(batch_elapsed_ms, loaded.len(), pos));
+                }
             }
             task.emit_batch_finished(
                 batch_id,
@@ -819,7 +865,7 @@ async fn translate_provider_batch(
                 batch_elapsed_ms,
                 queue_wait_ms,
                 None,
-                false,
+                is_fallback,
             );
             Err(error)
         }
@@ -1761,6 +1807,32 @@ mod tests {
         assert!(Batching::Halving.halves());
         assert!(!Batching::Single.halves());
         assert!(!Batching::Custom { pages: 4 }.halves());
+    }
+
+    #[test]
+    fn openrouter_vision_disables_batch_api_sync_and_fallback_chunks_respect_mode() {
+        let mut cfg = TranslatorConfig {
+            model: "openrouter/openai/gpt-5:batch".to_owned(),
+            vision: true,
+            use_batch_api: true,
+            ..TranslatorConfig::default()
+        };
+        assert!(!cfg.uses_official_batch_api_sync());
+        cfg.vision = false;
+        assert!(cfg.uses_official_batch_api_sync());
+
+        assert_eq!(
+            initial_non_auto_chunks(Batching::Single, 3),
+            VecDeque::from([vec![0], vec![1], vec![2]])
+        );
+        assert_eq!(
+            initial_non_auto_chunks(Batching::Custom { pages: 2 }, 5),
+            VecDeque::from([vec![0, 1], vec![2, 3], vec![4]])
+        );
+        assert_eq!(
+            initial_non_auto_chunks(Batching::Halving, 4),
+            VecDeque::from([vec![0, 1, 2, 3]])
+        );
     }
 
     #[test]

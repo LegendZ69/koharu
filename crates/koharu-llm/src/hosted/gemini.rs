@@ -38,9 +38,11 @@ pub(super) use rig_core::providers::gemini::PROVIDER_NAME;
 
 const VERTEX_EXPRESS_HOST: &str = "https://aiplatform.googleapis.com";
 const PROBE_MODELS: &[&str] = &[
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview",
     "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
 ];
 const PROBE_BODY: &[u8] = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
@@ -53,6 +55,19 @@ enum ApiKeyEndpoint {
     VertexExpress,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeOutcome {
+    /// Endpoint explicitly accepted the credential (2xx).
+    Accepted,
+    /// Endpoint explicitly rejected the credential or blocked this API for the
+    /// key (e.g. `401 ACCESS_TOKEN_TYPE_UNSUPPORTED`, `API_KEY_INVALID`, or
+    /// `403 API_KEY_SERVICE_BLOCKED` / `SERVICE_DISABLED`).
+    AuthRejected,
+    /// Transient error (429, 5xx, timeout, transport) or model-specific error
+    /// across all candidates. Never proves that a key belongs to Vertex Express.
+    Inconclusive,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum OAuthEndpoint {
     GenerativeLanguage,
@@ -61,6 +76,17 @@ enum OAuthEndpoint {
 
 static KEY_ENDPOINTS: Mutex<Option<HashMap<[u8; 32], ApiKeyEndpoint>>> = Mutex::const_new(None);
 static OAUTH_ENDPOINTS: Mutex<Option<HashMap<[u8; 32], OAuthEndpoint>>> = Mutex::const_new(None);
+
+/// Clears cached `gcp.gemini` endpoint resolution (both `AQ.` API keys and OAuth)
+/// so credential changes or explicit live capability refreshes re-probe cleanly.
+pub(super) async fn clear_endpoint_cache() {
+    if let Some(map) = KEY_ENDPOINTS.lock().await.as_mut() {
+        map.clear();
+    }
+    if let Some(map) = OAUTH_ENDPOINTS.lock().await.as_mut() {
+        map.clear();
+    }
+}
 
 fn key_fingerprint(key: &str) -> [u8; 32] {
     let hash = digest(&SHA256, key.as_bytes());
@@ -220,9 +246,12 @@ pub(super) enum ResolvedGeminiTarget {
 }
 
 /// Resolves the live endpoint and credentials for `gcp.gemini` (reusing the
-/// cached Vertex Express / Vertex OAuth auto-detection).
-pub(super) async fn resolve_target(
+/// cached Vertex Express / Vertex OAuth auto-detection), prioritizing
+/// `preferred_model` when probing an `AQ.` authorization key against the
+/// Gemini Developer API vs Vertex AI Express Mode.
+pub(super) async fn resolve_target_for_model(
     endpoint: Option<&Endpoint>,
+    preferred_model: Option<&str>,
 ) -> Result<Option<ResolvedGeminiTarget>> {
     let Some(credential) = load_credential(PROVIDER_NAME).await? else {
         return Ok(None);
@@ -231,7 +260,7 @@ pub(super) async fn resolve_target(
     if base_url.is_none()
         && let GoogleCredential::ApiKey(key) = &credential
         && key.starts_with("AQ.")
-        && resolve_aq_endpoint(key, BASE_URL, VERTEX_EXPRESS_HOST).await
+        && resolve_aq_endpoint(key, BASE_URL, VERTEX_EXPRESS_HOST, preferred_model).await
             == ApiKeyEndpoint::VertexExpress
     {
         return Ok(Some(ResolvedGeminiTarget::VertexExpress {
@@ -307,7 +336,8 @@ async fn connect_with_bases(
     if base_url.is_none()
         && let GoogleCredential::ApiKey(key) = &credential
         && key.starts_with("AQ.")
-        && resolve_aq_endpoint(key, gl_base, vertex_host).await == ApiKeyEndpoint::VertexExpress
+        && resolve_aq_endpoint(key, gl_base, vertex_host, Some(id)).await
+            == ApiKeyEndpoint::VertexExpress
     {
         return Ok(vertex::connect_express_gemini(
             id,
@@ -357,21 +387,47 @@ async fn connect_with_bases(
     ))
 }
 
-async fn resolve_aq_endpoint(key: &str, gl_base: &str, vertex_host: &str) -> ApiKeyEndpoint {
+async fn resolve_aq_endpoint(
+    key: &str,
+    gl_base: &str,
+    vertex_host: &str,
+    preferred_model: Option<&str>,
+) -> ApiKeyEndpoint {
     if let Some(found) = cached_endpoint(key).await {
         return found;
     }
     let http = Http::default();
-    if probe_count_tokens(&http, Some(key), &format!("{gl_base}/v1beta/models")).await {
+    // Google AI Studio issues `AQ.` Authorization keys by default (May 2026+),
+    // sharing the same prefix as Vertex AI Express Mode keys. Check the
+    // model-agnostic `/v1beta/models` endpoint first, then `:countTokens` on
+    // `generativelanguage.googleapis.com`. Only fall back to Vertex AI Express
+    // Mode when Generative Language *explicitly* rejects the key itself — never
+    // on transient 429/5xx/network errors or single-model unavailability.
+    let gl_list = probe_generative_language_list(&http, Some(key), gl_base).await;
+    if gl_list == ProbeOutcome::Accepted {
         cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
         return ApiKeyEndpoint::GenerativeLanguage;
     }
-    if probe_count_tokens(
+    let gl_count = probe_count_tokens_detailed(
         &http,
         Some(key),
-        &format!("{vertex_host}/v1/publishers/google/models"),
+        &format!("{gl_base}/v1beta/models"),
+        preferred_model,
     )
-    .await
+    .await;
+    if gl_count == ProbeOutcome::Accepted {
+        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+        return ApiKeyEndpoint::GenerativeLanguage;
+    }
+    if gl_count == ProbeOutcome::AuthRejected
+        && probe_count_tokens_detailed(
+            &http,
+            Some(key),
+            &format!("{vertex_host}/v1/publishers/google/models"),
+            preferred_model,
+        )
+        .await
+            == ProbeOutcome::Accepted
     {
         cache_endpoint(key, ApiKeyEndpoint::VertexExpress).await;
         return ApiKeyEndpoint::VertexExpress;
@@ -399,26 +455,35 @@ pub(super) async fn models(
 }
 
 /// Inspects a single Gemini model live via `GET /v1beta/models/{id}` (or
-/// delegates to Vertex AI when the credential routes through Vertex).
+/// delegates to Vertex AI using `gcp.gemini`'s own resolved credential when it
+/// genuinely routes through Vertex).
 pub(super) async fn inspect_model(
     id: &str,
     endpoint: Option<&Endpoint>,
     live_catalog: &Catalog,
 ) -> Result<Option<Model>> {
     let filed = catalog_id(PROVIDER_NAME)?;
-    let Some(target) = resolve_target(endpoint).await? else {
+    clear_endpoint_cache().await;
+    let Some(target) = resolve_target_for_model(endpoint, Some(id)).await? else {
         return Ok(catalog::lookup_spec(live_catalog, filed, id).map(|s| Model::from(&s)));
     };
     match target {
-        ResolvedGeminiTarget::VertexExpress { .. } | ResolvedGeminiTarget::VertexOAuth { .. } => {
-            let mut m = vertex::inspect_model(id, endpoint, live_catalog)
-                .await?
-                .unwrap_or_else(|| {
-                    Model::from(
-                        &catalog::lookup_spec(live_catalog, filed, id)
-                            .unwrap_or_else(|| unlisted(filed, id)),
-                    )
-                });
+        ResolvedGeminiTarget::VertexExpress { host, api_key } => {
+            let mut m = vertex::inspect_gemini_model_with(
+                &Http::default(),
+                Some(api_key.as_str()),
+                &host,
+                id,
+                live_catalog,
+            )
+            .await;
+            m.vendor = PROVIDER_NAME.to_owned();
+            m.reference = format!("{PROVIDER_NAME}/{id}");
+            Ok(Some(m))
+        }
+        ResolvedGeminiTarget::VertexOAuth { host, http, .. } => {
+            let mut m =
+                vertex::inspect_gemini_model_with(&http, None, &host, id, live_catalog).await;
             m.vendor = PROVIDER_NAME.to_owned();
             m.reference = format!("{PROVIDER_NAME}/{id}");
             Ok(Some(m))
@@ -542,48 +607,82 @@ async fn models_with(
             bail!("Gemini /v1beta/models returned no usable models")
         }
         Err(ListError::UnsupportedTokenType(error)) => {
-            if let Some(models) = try_vertex_express(
+            match probe_count_tokens_detailed(
                 &http,
                 api_key.as_deref(),
-                custom_base.as_deref(),
-                vertex_host,
-                filed,
-                live_catalog,
+                &format!("{root}/v1beta/models"),
+                None,
             )
             .await
             {
-                return Ok(models);
+                ProbeOutcome::Accepted => {
+                    tracing::warn!(
+                        "Gemini /v1beta/models rejected token type ({error:#}), but :countTokens succeeded on Generative Language; keeping Gemini Developer API"
+                    );
+                    if custom_base.is_none()
+                        && let Some(key) = api_key.as_deref()
+                    {
+                        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                    }
+                    return Ok(catalog_models(filed, live_catalog));
+                }
+                ProbeOutcome::AuthRejected => {
+                    if let Some(models) = try_vertex_express(
+                        &http,
+                        api_key.as_deref(),
+                        custom_base.as_deref(),
+                        vertex_host,
+                        filed,
+                        live_catalog,
+                    )
+                    .await
+                    {
+                        return Ok(models);
+                    }
+                }
+                ProbeOutcome::Inconclusive => {}
             }
             Err(error)
         }
         Err(ListError::InvalidApiKey(error)) => Err(error),
         Err(ListError::FallbackEligible(error)) => {
-            if probe_count_tokens(&http, api_key.as_deref(), &format!("{root}/v1beta/models")).await
+            match probe_count_tokens_detailed(
+                &http,
+                api_key.as_deref(),
+                &format!("{root}/v1beta/models"),
+                None,
+            )
+            .await
             {
-                tracing::warn!(
-                    "Gemini /v1beta/models failed ({error:#}); using live catalog after verifying credential"
-                );
-                if custom_base.is_none() {
-                    if let Some(key) = api_key.as_deref() {
-                        cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
-                    } else if let Some(identity) = identity.as_ref() {
-                        cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
+                ProbeOutcome::Accepted => {
+                    tracing::warn!(
+                        "Gemini /v1beta/models failed ({error:#}); using live catalog after verifying credential"
+                    );
+                    if custom_base.is_none() {
+                        if let Some(key) = api_key.as_deref() {
+                            cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                        } else if let Some(identity) = identity.as_ref() {
+                            cache_oauth_endpoint(identity, OAuthEndpoint::GenerativeLanguage).await;
+                        }
+                    }
+                    return Ok(catalog_models(filed, live_catalog));
+                }
+                ProbeOutcome::AuthRejected => {
+                    if api_key.as_deref().is_some_and(|key| key.starts_with("AQ."))
+                        && let Some(models) = try_vertex_express(
+                            &http,
+                            api_key.as_deref(),
+                            custom_base.as_deref(),
+                            vertex_host,
+                            filed,
+                            live_catalog,
+                        )
+                        .await
+                    {
+                        return Ok(models);
                     }
                 }
-                return Ok(catalog_models(filed, live_catalog));
-            }
-            if api_key.as_deref().is_some_and(|key| key.starts_with("AQ."))
-                && let Some(models) = try_vertex_express(
-                    &http,
-                    api_key.as_deref(),
-                    custom_base.as_deref(),
-                    vertex_host,
-                    filed,
-                    live_catalog,
-                )
-                .await
-            {
-                return Ok(models);
+                ProbeOutcome::Inconclusive => {}
             }
             if let Some(models) = try_vertex_oauth(
                 identity.as_ref(),
@@ -600,18 +699,39 @@ async fn models_with(
             Err(error)
         }
         Err(ListError::Fatal(error)) => {
-            if api_key.as_deref().is_some_and(|key| key.starts_with("AQ."))
-                && let Some(models) = try_vertex_express(
+            if api_key.as_deref().is_some_and(|key| key.starts_with("AQ.")) {
+                match probe_count_tokens_detailed(
                     &http,
                     api_key.as_deref(),
-                    custom_base.as_deref(),
-                    vertex_host,
-                    filed,
-                    live_catalog,
+                    &format!("{root}/v1beta/models"),
+                    None,
                 )
                 .await
-            {
-                return Ok(models);
+                {
+                    ProbeOutcome::Accepted => {
+                        if custom_base.is_none()
+                            && let Some(key) = api_key.as_deref()
+                        {
+                            cache_endpoint(key, ApiKeyEndpoint::GenerativeLanguage).await;
+                        }
+                        return Ok(catalog_models(filed, live_catalog));
+                    }
+                    ProbeOutcome::AuthRejected => {
+                        if let Some(models) = try_vertex_express(
+                            &http,
+                            api_key.as_deref(),
+                            custom_base.as_deref(),
+                            vertex_host,
+                            filed,
+                            live_catalog,
+                        )
+                        .await
+                        {
+                            return Ok(models);
+                        }
+                    }
+                    ProbeOutcome::Inconclusive => {}
+                }
             }
             if let Some(models) = try_vertex_oauth(
                 identity.as_ref(),
@@ -907,24 +1027,99 @@ fn catalog_models(vendor: ProviderId, live_catalog: &Catalog) -> Vec<Model> {
     listed.iter().map(Model::from).collect()
 }
 
+fn is_definitive_auth_rejection(status: StatusCode, body: &str) -> bool {
+    if status == StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if status == StatusCode::BAD_REQUEST {
+        return body.contains("API_KEY_INVALID");
+    }
+    if status == StatusCode::FORBIDDEN {
+        return body.contains("API_KEY_SERVICE_BLOCKED")
+            || body.contains("SERVICE_DISABLED")
+            || body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+    }
+    false
+}
+
+/// Lightweight model-agnostic probe against `GET {gl_base}/v1beta/models?pageSize=1`.
+async fn probe_generative_language_list(
+    http: &Http,
+    api_key: Option<&str>,
+    gl_base: &str,
+) -> ProbeOutcome {
+    let Ok(client) = reqwest() else {
+        return ProbeOutcome::Inconclusive;
+    };
+    let uri = format!("{}/v1beta/models?pageSize=1", gl_base.trim_end_matches('/'));
+    let mut builder = http::Request::get(uri);
+    if let Some(key) = api_key {
+        builder = builder.header("x-goog-api-key", key);
+    }
+    let Ok((parts, ())) = builder.body(()).map(http::Request::into_parts) else {
+        return ProbeOutcome::Inconclusive;
+    };
+    let Ok(parts) = http.authorized(parts).await else {
+        return ProbeOutcome::Inconclusive;
+    };
+    let Ok(response) = client
+        .request(parts.method, parts.uri.to_string())
+        .headers(parts.headers)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+    else {
+        return ProbeOutcome::Inconclusive;
+    };
+    let status = response.status();
+    if status.is_success() {
+        return ProbeOutcome::Accepted;
+    }
+    let body = response.text().await.unwrap_or_default();
+    if is_definitive_auth_rejection(status, &body) {
+        ProbeOutcome::AuthRejected
+    } else {
+        ProbeOutcome::Inconclusive
+    }
+}
+
 /// Verifies that the credential is accepted on `models_base` via a free
 /// `:countTokens` request, failing closed on any auth or transport error.
 async fn probe_count_tokens(http: &Http, api_key: Option<&str>, models_base: &str) -> bool {
+    probe_count_tokens_detailed(http, api_key, models_base, None).await == ProbeOutcome::Accepted
+}
+
+async fn probe_count_tokens_detailed(
+    http: &Http,
+    api_key: Option<&str>,
+    models_base: &str,
+    preferred_model: Option<&str>,
+) -> ProbeOutcome {
     let Ok(client) = reqwest() else {
-        return false;
+        return ProbeOutcome::Inconclusive;
     };
     let models_base = models_base.trim_end_matches('/');
-    for probe_model in PROBE_MODELS {
+    let mut candidates: Vec<&str> = Vec::with_capacity(PROBE_MODELS.len() + 1);
+    if let Some(model) = preferred_model.map(str::trim).filter(|m| !m.is_empty()) {
+        candidates.push(model);
+    }
+    for &probe_model in PROBE_MODELS {
+        if !candidates.contains(&probe_model) {
+            candidates.push(probe_model);
+        }
+    }
+
+    for probe_model in candidates {
         let uri = format!("{models_base}/{probe_model}:countTokens");
         let mut builder = http::Request::post(uri).header(CONTENT_TYPE, "application/json");
         if let Some(key) = api_key {
             builder = builder.header("x-goog-api-key", key);
         }
         let Ok((parts, ())) = builder.body(()).map(http::Request::into_parts) else {
-            return false;
+            return ProbeOutcome::Inconclusive;
         };
         let Ok(parts) = http.authorized(parts).await else {
-            return false;
+            return ProbeOutcome::Inconclusive;
         };
         let response = client
             .request(parts.method, parts.uri.to_string())
@@ -934,12 +1129,22 @@ async fn probe_count_tokens(http: &Http, api_key: Option<&str>, models_base: &st
             .send()
             .await;
         match response {
-            Ok(response) if response.status().is_success() => return true,
-            Ok(response) if response.status() == StatusCode::NOT_FOUND => continue,
-            _ => return false,
+            Ok(response) if response.status().is_success() => return ProbeOutcome::Accepted,
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                if is_definitive_auth_rejection(status, &body) {
+                    return ProbeOutcome::AuthRejected;
+                }
+                // Model-specific 404/400/403 or transient 429/5xx: try the next probe model.
+                continue;
+            }
+            Err(_) => {
+                break;
+            }
         }
     }
-    false
+    ProbeOutcome::Inconclusive
 }
 
 #[cfg(test)]
@@ -1188,10 +1393,11 @@ mod tests {
         );
         assert!(models.iter().all(|m| m.vendor == PROVIDER_NAME));
 
-        let connected = connect_with(
+        let connected = connect_with_bases(
             "gemini-3.8-flash",
             GoogleCredential::ApiKey(key),
             None,
+            &gl_base,
             &vertex_base,
         )
         .await
@@ -1362,5 +1568,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(connected.spec().unwrap().provider.vendor(), PROVIDER_NAME);
+    }
+
+    #[tokio::test]
+    async fn keeps_ai_studio_aq_auth_key_on_generative_language_even_if_vertex_also_accepts_it() {
+        // Google AI Studio Authorization keys (`AQ.` prefix since May 2026)
+        // must resolve to Generative Language (Gemini Developer API) whenever
+        // `generativelanguage.googleapis.com` accepts `/v1beta/models` or
+        // `:countTokens`, even if `aiplatform.googleapis.com` would also return 200.
+        let gl_base = spawn_server(|method, path| {
+            if method == "GET" && path.starts_with("/v1beta/models") {
+                (
+                    200,
+                    json!({
+                        "models": [{
+                            "name": "models/gemini-4-neon",
+                            "supportedGenerationMethods": ["generateContent"]
+                        }]
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        let vertex_base = spawn_server(|_, _| (200, json!({"totalTokens": 1}).to_string())).await;
+
+        let key = "AQ.ai-studio-auth-key-list-ok";
+        let resolved =
+            resolve_aq_endpoint(key, &gl_base, &vertex_base, Some("gemini-4-neon")).await;
+        assert_eq!(resolved, ApiKeyEndpoint::GenerativeLanguage);
+    }
+
+    #[tokio::test]
+    async fn keeps_ai_studio_aq_key_on_generative_language_when_first_probe_model_is_forbidden() {
+        let gl_base = spawn_server(|method, path| {
+            if method == "GET" && path.starts_with("/v1beta/models") {
+                (
+                    403,
+                    json!({"error": {"code": 403, "status": "PERMISSION_DENIED"}}).to_string(),
+                )
+            } else if method == "POST" && path == "/v1beta/models/gemini-4-neon:countTokens" {
+                (200, json!({"totalTokens": 1}).to_string())
+            } else {
+                (
+                    403,
+                    json!({"error": {"code": 403, "message": "model not enabled"}}).to_string(),
+                )
+            }
+        })
+        .await;
+        let vertex_base = spawn_server(|_, _| (200, json!({"totalTokens": 1}).to_string())).await;
+
+        let key = "AQ.ai-studio-auth-key-model-tier-403";
+        let resolved =
+            resolve_aq_endpoint(key, &gl_base, &vertex_base, Some("gemini-4-neon")).await;
+        assert_eq!(resolved, ApiKeyEndpoint::GenerativeLanguage);
+    }
+
+    #[tokio::test]
+    async fn does_not_misclassify_aq_key_as_vertex_express_on_transient_gl_errors() {
+        let gl_base = spawn_server(|_, _| {
+            (
+                503,
+                json!({"error": {"code": 503, "status": "UNAVAILABLE"}}).to_string(),
+            )
+        })
+        .await;
+        let vertex_base = spawn_server(|_, _| (200, json!({"totalTokens": 1}).to_string())).await;
+
+        let key = "AQ.ai-studio-auth-key-transient-503";
+        let resolved =
+            resolve_aq_endpoint(key, &gl_base, &vertex_base, Some("gemini-4-neon")).await;
+        assert_eq!(resolved, ApiKeyEndpoint::GenerativeLanguage);
+        // Transient inconclusive probes must NOT poison the endpoint cache.
+        assert_eq!(cached_endpoint(key).await, None);
+    }
+
+    #[tokio::test]
+    async fn clear_endpoint_cache_allows_reprobing_after_propagation_delay() {
+        let key = "AQ.ai-studio-propagation-reprobe";
+        cache_endpoint(key, ApiKeyEndpoint::VertexExpress).await;
+        assert_eq!(
+            cached_endpoint(key).await,
+            Some(ApiKeyEndpoint::VertexExpress)
+        );
+
+        clear_endpoint_cache().await;
+        assert_eq!(cached_endpoint(key).await, None);
+
+        let gl_base = spawn_server(|method, path| {
+            if method == "GET" && path.starts_with("/v1beta/models") {
+                (200, json!({"models": []}).to_string())
+            } else {
+                (404, "{}".to_owned())
+            }
+        })
+        .await;
+        let vertex_base = spawn_server(|_, _| (200, json!({"totalTokens": 1}).to_string())).await;
+
+        let resolved =
+            resolve_aq_endpoint(key, &gl_base, &vertex_base, Some("gemini-4-neon")).await;
+        assert_eq!(resolved, ApiKeyEndpoint::GenerativeLanguage);
     }
 }

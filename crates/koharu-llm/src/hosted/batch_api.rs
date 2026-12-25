@@ -82,6 +82,43 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_POLL: Duration = Duration::from_secs(5);
 const MAX_POLL: Duration = Duration::from_secs(30);
 
+/// Returned by [`run_provider_batch`] when a provider rejects batch submission
+/// *before* creating a batch job because the model, account provider
+/// restrictions, or inputs (such as inline base64 images on OpenRouter) are
+/// ineligible for asynchronous batching. Callers with `use_batch_api` enabled
+/// should fall back to real-time translation (`batching`).
+#[derive(Clone, Debug)]
+pub struct BatchApiUnavailable {
+    pub reason: String,
+}
+
+impl std::fmt::Display for BatchApiUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for BatchApiUnavailable {}
+
+pub(super) fn openrouter_batch_capability(support: openrouter_live::BatchSupport) -> ModelBatchApi {
+    match support {
+        openrouter_live::BatchSupport::Supported => ModelBatchApi {
+            supported: true,
+            api_name: Some("OpenRouter Batch API".to_owned()),
+            discount: Some("50% off".to_owned()),
+            requires_gcs_bucket: false,
+            max_requests: None,
+            max_input_mb: Some(200),
+            unavailable_reason: None,
+        },
+        openrouter_live::BatchSupport::Unsupported(reason) => ModelBatchApi {
+            supported: false,
+            unavailable_reason: Some(reason),
+            ..ModelBatchApi::default()
+        },
+    }
+}
+
 /// Static capability assessment for a `(vendor, model_id)` pair without async I/O.
 /// Async callers should prefer [`batch_api_capability`] so live credentials
 /// (Vertex Express vs OAuth/SA, Gemini route, OpenRouter `:batch` variants)
@@ -214,7 +251,7 @@ pub fn batch_api_capability_with_location(
                 return ModelBatchApi {
                     supported: false,
                     unavailable_reason: Some(
-                        "Vertex AI Express Mode API keys do not support Batch Prediction."
+                        "This API key was rejected by Gemini Developer API and routed to Vertex AI Express Mode, which does not support Batch Prediction. Use a Google AI Studio key enabled for the Generative Language API for Gemini Batch API."
                             .to_owned(),
                     ),
                     ..ModelBatchApi::default()
@@ -249,29 +286,27 @@ pub fn batch_api_capability_with_location(
             unavailable_reason: None,
         },
         openrouter::PROVIDER_NAME => {
-            let known_supported = openrouter_supports_batch
-                .or_else(|| openrouter_live::cached_batch_support(model_id))
-                .unwrap_or_else(|| openrouter_default_batch_supported(model_id));
-            if known_supported {
-                ModelBatchApi {
-                    supported: true,
-                    api_name: Some("OpenRouter Batch API".to_owned()),
-                    discount: Some("50% off".to_owned()),
-                    requires_gcs_bucket: false,
-                    max_requests: None,
-                    max_input_mb: Some(200),
-                    unavailable_reason: None,
-                }
-            } else {
-                ModelBatchApi {
-                    supported: false,
-                    unavailable_reason: Some(
-                        "This OpenRouter model does not advertise an official :batch variant."
-                            .to_owned(),
-                    ),
-                    ..ModelBatchApi::default()
-                }
+            if let Some(supported) = openrouter_supports_batch {
+                let support = if supported {
+                    openrouter_live::BatchSupport::Supported
+                } else {
+                    openrouter_live::BatchSupport::Unsupported(
+                        openrouter_live::REASON_NO_BATCH_ENDPOINT.to_owned(),
+                    )
+                };
+                return openrouter_batch_capability(support);
             }
+            if let Some(cached) = openrouter_live::cached_batch_support_detail(model_id) {
+                return openrouter_batch_capability(cached);
+            }
+            let support = if openrouter_default_batch_supported(model_id) {
+                openrouter_live::BatchSupport::Supported
+            } else {
+                openrouter_live::BatchSupport::Unsupported(
+                    openrouter_live::REASON_NO_BATCH_ENDPOINT.to_owned(),
+                )
+            };
+            openrouter_batch_capability(support)
         }
         groq::PROVIDER_NAME => ModelBatchApi {
             supported: true,
@@ -325,8 +360,9 @@ pub fn batch_api_capability_with_location(
     }
 }
 
-/// Conservative fallback before live OpenRouter `/models?variant=batch` loads:
-/// checks explicit `:batch` suffix or major batch-enabled OpenRouter upstreams.
+/// Conservative fallback before live OpenRouter `/models/user` and
+/// `/models?endpoints=/api/v1/batches` load: checks explicit `:batch` suffix
+/// or major batch-enabled OpenRouter upstreams.
 fn openrouter_default_batch_supported(model_id: &str) -> bool {
     let lower = model_id.to_ascii_lowercase();
     if lower.ends_with(":batch") {
@@ -357,13 +393,9 @@ pub fn batch_api_capability_sync(reference: &str) -> ModelBatchApi {
                 None,
             )
         }
-        openrouter::PROVIDER_NAME => batch_api_capability_with_location(
-            vendor,
-            model_id,
-            None,
-            None,
-            openrouter_live::cached_batch_support(model_id),
-        ),
+        openrouter::PROVIDER_NAME => {
+            batch_api_capability_with_location(vendor, model_id, None, None, None)
+        }
         _ => batch_api_capability_static(vendor, model_id, None, None),
     }
 }
@@ -371,8 +403,8 @@ pub fn batch_api_capability_sync(reference: &str) -> ModelBatchApi {
 /// Live asynchronous capability resolver for a `vendor/model` reference.
 /// Inspects active Vertex credentials (Express API key vs OAuth/SA) and
 /// configured Vertex AI location, live `gcp.gemini` routing (Generative
-/// Language vs Vertex Express vs Vertex OAuth), and cached OpenRouter `:batch`
-/// availability.
+/// Language vs Vertex Express vs Vertex OAuth), and live/cached OpenRouter
+/// `:batch` availability.
 pub async fn batch_api_capability(reference: &str) -> ModelBatchApi {
     let Some((vendor, model_id)) = reference.split_once('/') else {
         return ModelBatchApi::default();
@@ -395,7 +427,11 @@ pub async fn batch_api_capability(reference: &str) -> ModelBatchApi {
         }
         rig_gemini::PROVIDER_NAME => {
             let ep = endpoint(rig_gemini::PROVIDER_NAME).ok().flatten();
-            match gemini::resolve_target(ep.as_ref()).await.ok().flatten() {
+            match gemini::resolve_target_for_model(ep.as_ref(), Some(model_id))
+                .await
+                .ok()
+                .flatten()
+            {
                 Some(ResolvedGeminiTarget::VertexExpress { .. }) => {
                     batch_api_capability_static(vendor, model_id, Some(true), None)
                 }
@@ -411,12 +447,13 @@ pub async fn batch_api_capability(reference: &str) -> ModelBatchApi {
                 _ => batch_api_capability_static(vendor, model_id, Some(false), None),
             }
         }
-        openrouter::PROVIDER_NAME => batch_api_capability_static(
-            vendor,
-            model_id,
-            None,
-            openrouter_live::cached_batch_support(model_id),
-        ),
+        openrouter::PROVIDER_NAME => {
+            if let Some(live) = openrouter_live::batch_support(model_id).await {
+                openrouter_batch_capability(live)
+            } else {
+                batch_api_capability_static(vendor, model_id, None, None)
+            }
+        }
         _ => batch_api_capability_static(vendor, model_id, None, None),
     }
 }
@@ -592,7 +629,7 @@ where
     C: Future<Output = ()> + Send,
 {
     let ep = endpoint(rig_gemini::PROVIDER_NAME)?;
-    let target = gemini::resolve_target(ep.as_ref())
+    let target = gemini::resolve_target_for_model(ep.as_ref(), Some(model_id))
         .await?
         .context("Google Gemini has no API key or sign-in configured")?;
     match target {
@@ -1650,6 +1687,94 @@ where
 // 5. OpenRouter Batch API (`POST /api/v1/batches`)
 // ---------------------------------------------------------------------------
 
+/// Official OpenRouter Batch API payload with guaranteed field ordering:
+/// `endpoint`, `model`, and `completion_window` must precede `requests` so
+/// OpenRouter's streaming parser can validate routing before reading items.
+#[derive(serde::Serialize)]
+struct OpenRouterBatchPayload<'a> {
+    endpoint: &'a str,
+    model: &'a str,
+    completion_window: &'a str,
+    requests: Vec<OpenRouterBatchRequestItem<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct OpenRouterBatchRequestItem<'a> {
+    custom_id: &'a str,
+    body: Value,
+}
+
+fn extract_api_error_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().to_owned())
+}
+
+/// Classifies OpenRouter `POST /batches` pre-job rejections that indicate the
+/// selected model, account provider restrictions, or inputs are ineligible for
+/// asynchronous batching (as opposed to auth, balance, rate-limit, or server
+/// errors). Returns `Some((human_reason, cache_for_model))`.
+fn classify_openrouter_batch_submit_error(
+    status: StatusCode,
+    body: &str,
+) -> Option<(String, bool)> {
+    let message = extract_api_error_message(body);
+    let lower = message.to_ascii_lowercase();
+    match status {
+        StatusCode::NOT_FOUND => {
+            let reason = if message.is_empty() {
+                openrouter_live::REASON_ACCOUNT_PROVIDER_RESTRICTIONS.to_owned()
+            } else {
+                message
+            };
+            Some((reason, true))
+        }
+        StatusCode::BAD_REQUEST => {
+            let model_ineligible = lower.contains(":batch")
+                || lower.contains("batch endpoint")
+                || lower.contains("does not support batch")
+                || lower.contains("not support batch")
+                || lower.contains("not supported in batch")
+                || lower.contains("incompatible batch")
+                || lower.contains("unknown batch model")
+                || lower.contains("no batch")
+                || lower.contains("provider restriction")
+                || lower.contains("account provider")
+                || lower.contains("no eligible")
+                || lower.contains("byok");
+            if model_ineligible {
+                return Some((message, true));
+            }
+            let media_ineligible = lower.contains("data uri")
+                || lower.contains("data-uri")
+                || lower.contains("base64");
+            if media_ineligible {
+                return Some((message, false));
+            }
+            None
+        }
+        StatusCode::FORBIDDEN => {
+            let blocked = lower.contains("provider")
+                || lower.contains("model")
+                || lower.contains("not allowed")
+                || lower.contains("batch")
+                || lower.contains("guardrail")
+                || lower.contains("restriction")
+                || lower.contains("not enabled");
+            blocked.then_some((message, true))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_openrouter_batch_with_base<F, C>(
     base_url: &str,
@@ -1666,23 +1791,29 @@ where
     F: FnMut(VertexBatchProgress) + Send,
     C: Future<Output = ()> + Send,
 {
+    if items.iter().any(|item| item.image_base64.is_some()) {
+        return Err(BatchApiUnavailable {
+            reason: "OpenRouter Batch API does not accept inline base64 page images (vision mode)."
+                .to_owned(),
+        }
+        .into());
+    }
+
     let root = base_url.trim_end_matches('/');
     let base_model = model_id.strip_suffix(":batch").unwrap_or(model_id);
-    let requests: Vec<Value> = items
+    let requests: Vec<OpenRouterBatchRequestItem<'_>> = items
         .iter()
-        .map(|item| {
-            json!({
-                "custom_id": item.id,
-                "body": build_openai_chat_body(base_model, false, options, item),
-            })
+        .map(|item| OpenRouterBatchRequestItem {
+            custom_id: item.id.as_str(),
+            body: build_openai_chat_body(base_model, false, options, item),
         })
         .collect();
-    let payload = json!({
-        "endpoint": "/v1/chat/completions",
-        "model": base_model,
-        "completion_window": "24h",
-        "requests": requests,
-    });
+    let payload = OpenRouterBatchPayload {
+        endpoint: "/v1/chat/completions",
+        model: base_model,
+        completion_window: "24h",
+        requests,
+    };
     let payload_bytes = serde_json::to_vec(&payload)?;
     if payload_bytes.len() > OPENROUTER_MAX_BYTES {
         bail!(
@@ -1694,7 +1825,21 @@ where
     let auth = format!("Bearer {api_key}");
     let headers = [("authorization", auth.as_str())];
     let create_url = format!("{root}/batches");
-    let created = send_raw_json(Method::POST, &create_url, &headers, Some(payload_bytes)).await?;
+    let (status, text) =
+        send_raw_json_response(Method::POST, &create_url, &headers, Some(payload_bytes)).await?;
+    if !status.is_success() {
+        if let Some((reason, cache_for_model)) =
+            classify_openrouter_batch_submit_error(status, &text)
+        {
+            if cache_for_model {
+                openrouter_live::record_batch_rejected(base_model, reason.clone());
+            }
+            return Err(BatchApiUnavailable { reason }.into());
+        }
+        bail!("Batch API answered {status}: {text}");
+    }
+    let created: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON from {create_url}: {text}"))?;
     let batch_id = created
         .get("id")
         .and_then(Value::as_str)
@@ -2073,12 +2218,12 @@ async fn upload_batch_file_multipart(
         .context("batch file upload response missing `id`")
 }
 
-async fn send_raw_json(
+async fn send_raw_json_response(
     method: Method,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<Vec<u8>>,
-) -> Result<Value> {
+) -> Result<(StatusCode, String)> {
     let client = reqwest()?;
     let mut req = client.request(method, url).timeout(REQUEST_TIMEOUT);
     for &(name, value) in headers {
@@ -2093,6 +2238,16 @@ async fn send_raw_json(
     let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
+async fn send_raw_json(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<Vec<u8>>,
+) -> Result<Value> {
+    let (status, text) = send_raw_json_response(method, url, headers, body).await?;
     if !status.is_success() {
         bail!("Batch API answered {status}: {text}");
     }
@@ -2564,6 +2719,152 @@ mod tests {
             }
             _ => panic!("expected completed"),
         }
+    }
+
+    #[tokio::test]
+    async fn openrouter_batch_submit_rejections_return_unavailable_and_cache() {
+        let captured_body = Arc::new(Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_body);
+        let base = mock_server(move |method, path, body| match (method, path) {
+            ("POST", "/batches") => {
+                *captured_clone.lock().unwrap() = body.to_owned();
+                let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+                let model = parsed.get("model").and_then(Value::as_str).unwrap_or("");
+                match model {
+                    "deepseek/test-v4.1-flash-restricted" => (
+                        404,
+                        "application/json",
+                        json!({
+                            "error": {
+                                "message": "Model 'deepseek/test-v4.1-flash-restricted' does not have an eligible :batch endpoint matching the account provider restrictions.",
+                                "code": 404
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "~deepseek/test-flash-latest-no-batch" => (
+                        400,
+                        "application/json",
+                        json!({
+                            "error": {
+                                "message": "Model '~deepseek/test-flash-latest-no-batch' does not have a :batch endpoint.",
+                                "code": 400
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "openai/test-billing-error" => (
+                        402,
+                        "application/json",
+                        json!({
+                            "error": {
+                                "message": "Insufficient credits.",
+                                "code": 402
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    _ => (500, "text/plain", "unexpected".to_owned()),
+                }
+            }
+            _ => (404, "text/plain", format!("unexpected {method} {path}")),
+        })
+        .await;
+
+        // 1. 404 account provider restrictions -> BatchApiUnavailable + cached unsupported
+        let err_404 = run_openrouter_batch_with_base(
+            &base,
+            "sk-or-test",
+            "deepseek/test-v4.1-flash-restricted",
+            &sample_options("openrouter/deepseek/test-v4.1-flash-restricted"),
+            &sample_items(),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_404.is::<BatchApiUnavailable>());
+        assert!(
+            err_404
+                .to_string()
+                .contains("account provider restrictions")
+        );
+        // Verify OpenRouter streaming field order: `endpoint`, `model`, `completion_window` precede `requests`.
+        let raw = captured_body.lock().unwrap().clone();
+        let req_pos = raw.find("\"requests\"").expect("requests key");
+        assert!(raw.find("\"endpoint\"").unwrap() < req_pos);
+        assert!(raw.find("\"model\"").unwrap() < req_pos);
+        assert!(raw.find("\"completion_window\"").unwrap() < req_pos);
+        let cap_404 = batch_api_capability_sync("openrouter/deepseek/test-v4.1-flash-restricted");
+        assert!(!cap_404.supported);
+        assert!(
+            cap_404
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("account provider restrictions")
+        );
+
+        // 2. 400 no :batch endpoint -> BatchApiUnavailable + cached unsupported
+        let err_400 = run_openrouter_batch_with_base(
+            &base,
+            "sk-or-test",
+            "~deepseek/test-flash-latest-no-batch",
+            &sample_options("openrouter/~deepseek/test-flash-latest-no-batch"),
+            &sample_items(),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_400.is::<BatchApiUnavailable>());
+        assert!(
+            err_400
+                .to_string()
+                .contains("does not have a :batch endpoint")
+        );
+        let cap_400 = batch_api_capability_sync("openrouter/~deepseek/test-flash-latest-no-batch");
+        assert!(!cap_400.supported);
+
+        // 3. 402 Insufficient credits -> hard error (NOT BatchApiUnavailable)
+        let err_402 = run_openrouter_batch_with_base(
+            &base,
+            "sk-or-test",
+            "openai/test-billing-error",
+            &sample_options("openrouter/openai/test-billing-error"),
+            &sample_items(),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err_402.is::<BatchApiUnavailable>());
+        assert!(err_402.to_string().contains("402"));
+
+        // 4. Inline base64 vision images on OpenRouter -> immediate BatchApiUnavailable
+        let mut vision_items = sample_items();
+        vision_items[0].image_base64 = Some("AAAA".to_owned());
+        let err_vision = run_openrouter_batch_with_base(
+            &base,
+            "sk-or-test",
+            "openai/gpt-5",
+            &sample_options("openrouter/openai/gpt-5"),
+            &vision_items,
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_vision.is::<BatchApiUnavailable>());
+        assert!(err_vision.to_string().contains("base64"));
     }
 
     #[tokio::test]

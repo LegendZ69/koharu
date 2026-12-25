@@ -179,7 +179,7 @@ async fn count_gemini_tokens(
     endpoint: Option<&Endpoint>,
     request: &TokenCountRequest<'_>,
 ) -> Result<Option<u64>> {
-    let Some(target) = gemini::resolve_target(endpoint).await? else {
+    let Some(target) = gemini::resolve_target_for_model(endpoint, Some(id)).await? else {
         return Ok(None);
     };
     match target {

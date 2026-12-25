@@ -1,10 +1,11 @@
-//! OpenRouter live model listing: reads `/api/v1/models` directly so newly
-//! released models immediately report live context/output limits, reasoning
-//! effort levels, supported sampling parameters, default sampling values,
-//! modalities, and pricing.
+//! OpenRouter live model listing: reads `/api/v1/models/user` (falling back
+//! to `/api/v1/models`) so newly released models immediately report live
+//! context/output limits, reasoning effort levels, supported sampling
+//! parameters, default sampling values, modalities, pricing, and account-aware
+//! `:batch` endpoint availability.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{OnceLock, RwLock},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use rig_core::{
 };
 use serde_json::Value;
 
-use super::{batch_api, catalog, key, reqwest, unlisted};
+use super::{base_url as configured_base_url, batch_api, catalog, key, reqwest, unlisted};
 use crate::{Model, ModelSampling, canonical_reasoning_levels};
 
 pub(super) use openrouter::PROVIDER_NAME;
@@ -25,26 +26,219 @@ const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 const LIST_TIMEOUT: Duration = Duration::from_secs(12);
 const BATCH_LIST_TIMEOUT: Duration = Duration::from_secs(6);
 
-static BATCH_MODELS: OnceLock<RwLock<Option<HashSet<String>>>> = OnceLock::new();
+pub(super) const REASON_NO_BATCH_ENDPOINT: &str =
+    "This OpenRouter model does not have an official :batch endpoint.";
+pub(super) const REASON_ACCOUNT_PROVIDER_RESTRICTIONS: &str = "This OpenRouter model has no eligible :batch endpoint matching your OpenRouter account provider restrictions.";
 
-fn batch_cache() -> &'static RwLock<Option<HashSet<String>>> {
-    BATCH_MODELS.get_or_init(|| RwLock::new(None))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BatchSupport {
+    Supported,
+    Unsupported(String),
 }
 
-/// Returns whether OpenRouter's live `/models?variant=batch` listing confirmed
-/// official Batch API support for `model_id`, or `None` if not yet fetched.
-pub(super) fn cached_batch_support(model_id: &str) -> Option<bool> {
-    let guard = batch_cache().read().ok()?;
-    let set = guard.as_ref()?;
-    let base = model_id
+#[derive(Clone, Debug, Default)]
+struct BatchCache {
+    loaded: bool,
+    eligible: HashSet<String>,
+    catalog: HashSet<String>,
+    runtime_rejected: HashMap<String, String>,
+}
+
+impl BatchCache {
+    fn lookup(&self, model_id: &str) -> Option<BatchSupport> {
+        let base = normalize_base_id(model_id);
+        if let Some(reason) = self.runtime_rejected.get(&base) {
+            return Some(BatchSupport::Unsupported(reason.clone()));
+        }
+        if !self.loaded {
+            return None;
+        }
+        if self.eligible.contains(&base) {
+            Some(BatchSupport::Supported)
+        } else if self.catalog.contains(&base) {
+            Some(BatchSupport::Unsupported(
+                REASON_ACCOUNT_PROVIDER_RESTRICTIONS.to_owned(),
+            ))
+        } else {
+            Some(BatchSupport::Unsupported(
+                REASON_NO_BATCH_ENDPOINT.to_owned(),
+            ))
+        }
+    }
+
+    fn update_from_catalog(
+        &mut self,
+        from_user_endpoint: bool,
+        user_batch_ids: HashSet<String>,
+        catalog_batch_ids: Option<HashSet<String>>,
+    ) {
+        let catalog = match catalog_batch_ids {
+            Some(mut cat) => {
+                cat.extend(user_batch_ids.iter().cloned());
+                cat
+            }
+            None => user_batch_ids.clone(),
+        };
+        // If `/models/user` returned eligible `:batch` entries, trust it as the
+        // exact account-filtered set. If `/models/user` returned no `:batch`
+        // entries (either because all batch providers are restricted or because
+        // the endpoint omitted `:batch` rows), fall back to the verified catalog
+        // `:batch` set (`catalog`) — never non-batch models — and let runtime
+        // submission handle any account-wide batch restriction cleanly.
+        let eligible = if from_user_endpoint && !user_batch_ids.is_empty() {
+            user_batch_ids
+        } else {
+            catalog.clone()
+        };
+        self.eligible = eligible;
+        self.catalog = catalog;
+        self.loaded = true;
+    }
+}
+
+static BATCH_CACHE: OnceLock<RwLock<BatchCache>> = OnceLock::new();
+
+fn batch_cache() -> &'static RwLock<BatchCache> {
+    BATCH_CACHE.get_or_init(|| RwLock::new(BatchCache::default()))
+}
+
+pub(super) fn normalize_base_id(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    trimmed
         .strip_suffix(":batch")
-        .unwrap_or(model_id)
-        .to_ascii_lowercase();
-    Some(set.contains(&base))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
 }
 
-async fn fetch_batch_model_ids(root: &str, api_key: &str) -> Option<HashSet<String>> {
-    let url = format!("{root}/models?variant=batch");
+/// Returns whether OpenRouter's live catalog (or a runtime submission
+/// rejection) has determined Batch API support for `model_id`, or `None` if
+/// not yet fetched.
+pub(super) fn cached_batch_support_detail(model_id: &str) -> Option<BatchSupport> {
+    let guard = batch_cache().read().ok()?;
+    guard.lookup(model_id)
+}
+
+/// Records that `POST /api/v1/batches` rejected `model_id` as ineligible for
+/// OpenRouter's Batch API (e.g. no `:batch` endpoint or account provider
+/// restrictions), so subsequent capability checks and UI immediately reflect
+/// the exact OpenRouter reason.
+pub(super) fn record_batch_rejected(model_id: &str, reason: impl Into<String>) {
+    if let Ok(mut guard) = batch_cache().write() {
+        let base = normalize_base_id(model_id);
+        guard.eligible.remove(&base);
+        guard.runtime_rejected.insert(base, reason.into());
+    }
+}
+
+/// Clears cached OpenRouter `:batch` eligibility and runtime rejection
+/// overrides (e.g. when updating the OpenRouter API key or explicitly
+/// refreshing models after changing OpenRouter provider settings).
+pub(super) fn clear_batch_cache() {
+    if let Ok(mut guard) = batch_cache().write() {
+        *guard = BatchCache::default();
+    }
+}
+
+/// Live asynchronous OpenRouter Batch API support lookup for `model_id`.
+/// Fast-paths when the live cache is already populated (or the model was
+/// rejected at runtime); otherwise fetches OpenRouter's `/models/user` and
+/// `/models?endpoints=/api/v1/batches` endpoints once to populate the cache.
+pub(super) async fn batch_support(model_id: &str) -> Option<BatchSupport> {
+    if let Some(cached) = cached_batch_support_detail(model_id) {
+        return Some(cached);
+    }
+    let api_key = key(PROVIDER_NAME).await.ok()??;
+    let base = configured_base_url(PROVIDER_NAME).ok().flatten();
+    let root = base
+        .as_deref()
+        .unwrap_or(DEFAULT_BASE_URL)
+        .trim_end_matches('/');
+    refresh_batch_cache_with_base(root, &api_key).await;
+    cached_batch_support_detail(model_id)
+}
+
+fn is_batch_row(row: &Value) -> bool {
+    let id_is_batch = row
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|id| id.ends_with(":batch"));
+    let endpoint_is_batch = row
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .is_some_and(|eps| {
+            eps.iter()
+                .filter_map(Value::as_str)
+                .any(|ep| ep == "/api/v1/batches" || ep.ends_with("/batches"))
+        });
+    id_is_batch || endpoint_is_batch
+}
+
+/// `:batch` catalog rows only serve `/api/v1/batches` (never
+/// `/api/v1/chat/completions`), so they inform batch capability on their base
+/// model instead of appearing as duplicate chat models that fail in real-time
+/// mode.
+fn is_batch_only_row(row: &Value) -> bool {
+    if let Some(eps) = row.get("endpoints").and_then(Value::as_array)
+        && !eps.is_empty()
+    {
+        let has_chat = eps
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|ep| ep == "/api/v1/chat/completions" || ep.ends_with("/chat/completions"));
+        let has_batch = eps
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|ep| ep == "/api/v1/batches" || ep.ends_with("/batches"));
+        return has_batch && !has_chat;
+    }
+    row.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|id| id.ends_with(":batch"))
+}
+
+fn extract_batch_model_ids(body: &Value) -> Option<HashSet<String>> {
+    let rows = body.get("data").and_then(Value::as_array)?;
+    let mut set = HashSet::new();
+    for row in rows {
+        if !is_batch_row(row) {
+            continue;
+        }
+        if let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim)
+            && !id.is_empty()
+        {
+            set.insert(normalize_base_id(id));
+        }
+    }
+    Some(set)
+}
+
+async fn fetch_user_models_json(root: &str, api_key: &str, timeout: Duration) -> Option<Value> {
+    let url = format!("{root}/models/user");
+    let response = reqwest()
+        .ok()?
+        .get(&url)
+        .bearer_auth(api_key)
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    body.get("data")
+        .and_then(Value::as_array)
+        .filter(|rows| !rows.is_empty())?;
+    Some(body)
+}
+
+async fn fetch_catalog_batch_model_ids(root: &str, api_key: &str) -> Option<HashSet<String>> {
+    // Official OpenRouter REST API filter: `endpoints=/api/v1/batches`.
+    // Also filter rows locally via `is_batch_row` so gateways that ignore
+    // the query parameter can never mark non-batch models as batch-capable.
+    let url = format!("{root}/models?endpoints=%2Fapi%2Fv1%2Fbatches");
     let response = reqwest()
         .ok()?
         .get(&url)
@@ -57,17 +251,84 @@ async fn fetch_batch_model_ids(root: &str, api_key: &str) -> Option<HashSet<Stri
         return None;
     }
     let body: Value = response.json().await.ok()?;
-    let rows = body.get("data").and_then(Value::as_array)?;
-    let mut set = HashSet::with_capacity(rows.len());
-    for row in rows {
-        if let Some(id) = row.get("id").and_then(Value::as_str).map(str::trim)
-            && !id.is_empty()
-        {
-            let base = id.strip_suffix(":batch").unwrap_or(id).to_ascii_lowercase();
-            set.insert(base);
+    extract_batch_model_ids(&body)
+}
+
+async fn refresh_batch_cache_with_base(root: &str, api_key: &str) {
+    let (user_body, catalog_batch_ids) = tokio::join!(
+        fetch_user_models_json(root, api_key, BATCH_LIST_TIMEOUT),
+        fetch_catalog_batch_model_ids(root, api_key),
+    );
+    let from_user = user_body.is_some();
+    let user_batch_ids = user_body
+        .as_ref()
+        .and_then(extract_batch_model_ids)
+        .unwrap_or_default();
+    if !from_user && catalog_batch_ids.is_none() {
+        return;
+    }
+    if let Ok(mut guard) = batch_cache().write() {
+        guard.update_from_catalog(from_user, user_batch_ids, catalog_batch_ids);
+    }
+}
+
+async fn fetch_models_payload(root: &str, api_key: &str) -> Result<(Value, bool)> {
+    // Prefer `/models/user` so the catalog reflects the caller's OpenRouter
+    // account provider preferences, privacy settings, and guardrails.
+    if let Some(body) = fetch_user_models_json(root, api_key, LIST_TIMEOUT).await {
+        return Ok((body, true));
+    }
+    let url = format!("{root}/models");
+    let response = reqwest()?
+        .get(&url)
+        .bearer_auth(api_key)
+        .timeout(LIST_TIMEOUT)
+        .send()
+        .await
+        .context("couldn't reach OpenRouter's /models endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        bail!("OpenRouter /models answered {status}: {body}");
+    }
+    let body: Value = response
+        .json()
+        .await
+        .context("OpenRouter /models response was not valid JSON")?;
+    Ok((body, false))
+}
+
+async fn models_with_base(
+    root: &str,
+    api_key: &str,
+    live_catalog: &Catalog,
+    target_cache: &RwLock<BatchCache>,
+) -> Result<(Vec<Model>, BatchCache)> {
+    let (payload_res, live_catalog_batch_ids) = tokio::join!(
+        fetch_models_payload(root, api_key),
+        fetch_catalog_batch_model_ids(root, api_key),
+    );
+    let (body, from_user_endpoint) = payload_res?;
+    let mut listed = parse_models(&body, live_catalog)?;
+    let user_batch_ids = extract_batch_model_ids(&body).unwrap_or_default();
+    let cache = if let Ok(mut guard) = target_cache.write() {
+        guard.update_from_catalog(from_user_endpoint, user_batch_ids, live_catalog_batch_ids);
+        guard.clone()
+    } else {
+        let mut fallback = BatchCache::default();
+        fallback.update_from_catalog(from_user_endpoint, user_batch_ids, live_catalog_batch_ids);
+        fallback
+    };
+    for model in &mut listed {
+        let id = model
+            .reference
+            .strip_prefix(&format!("{PROVIDER_NAME}/"))
+            .unwrap_or(&model.reference);
+        if let Some(support) = cache.lookup(id) {
+            model.batch_api = batch_api::openrouter_batch_capability(support);
         }
     }
-    Some(set)
+    Ok((listed, cache))
 }
 
 pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> Result<Vec<Model>> {
@@ -78,48 +339,7 @@ pub(super) async fn models(base_url: Option<String>, live_catalog: &Catalog) -> 
         .as_deref()
         .unwrap_or(DEFAULT_BASE_URL)
         .trim_end_matches('/');
-    let url = format!("{root}/models");
-    let (response_res, live_batch_ids) = tokio::join!(
-        async {
-            reqwest()?
-                .get(&url)
-                .bearer_auth(&api_key)
-                .timeout(LIST_TIMEOUT)
-                .send()
-                .await
-                .context("couldn't reach OpenRouter's /models endpoint")
-        },
-        fetch_batch_model_ids(root, &api_key),
-    );
-    let response = response_res?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("OpenRouter /models answered {status}: {body}");
-    }
-    let body: Value = response
-        .json()
-        .await
-        .context("OpenRouter /models response was not valid JSON")?;
-    let mut listed = parse_models(&body, live_catalog)?;
-    if let Some(batch_ids) = live_batch_ids {
-        if let Ok(mut guard) = batch_cache().write() {
-            *guard = Some(batch_ids.clone());
-        }
-        for model in &mut listed {
-            let id = model
-                .reference
-                .strip_prefix(&format!("{PROVIDER_NAME}/"))
-                .unwrap_or(&model.reference);
-            let base = id.strip_suffix(":batch").unwrap_or(id).to_ascii_lowercase();
-            model.batch_api = batch_api::batch_api_capability_static(
-                PROVIDER_NAME,
-                id,
-                None,
-                Some(batch_ids.contains(&base)),
-            );
-        }
-    }
+    let (listed, _) = models_with_base(root, &api_key, live_catalog, batch_cache()).await?;
     Ok(listed)
 }
 
@@ -129,9 +349,18 @@ pub(super) async fn inspect_model(
     live_catalog: &Catalog,
 ) -> Result<Option<Model>> {
     let listed = models(base_url, live_catalog).await?;
-    Ok(listed
-        .into_iter()
-        .find(|model| model.reference == format!("{PROVIDER_NAME}/{id}")))
+    let exact = format!("{PROVIDER_NAME}/{id}");
+    if let Some(model) = listed.iter().find(|model| model.reference == exact) {
+        return Ok(Some(model.clone()));
+    }
+    if let Some(base) = id.strip_suffix(":batch") {
+        let base_ref = format!("{PROVIDER_NAME}/{base}");
+        if let Some(mut model) = listed.into_iter().find(|model| model.reference == base_ref) {
+            model.reference = exact;
+            return Ok(Some(model));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_models(body: &Value, live_catalog: &Catalog) -> Result<Vec<Model>> {
@@ -152,7 +381,7 @@ fn parse_models(body: &Value, live_catalog: &Catalog) -> Result<Vec<Model>> {
 
 fn parse_row(row: &Value, vendor: ProviderId, live_catalog: &Catalog) -> Option<Model> {
     let id = row.get("id")?.as_str()?.trim();
-    if id.is_empty() {
+    if id.is_empty() || is_batch_only_row(row) {
         return None;
     }
 
@@ -425,5 +654,230 @@ mod tests {
         assert!(!m.sampling.supported.contains(&"min_p".to_owned()));
         assert_eq!(m.input_price, Some(1.5));
         assert_eq!(m.output_price, Some(7.5));
+    }
+
+    #[test]
+    fn extracts_only_true_batch_variants_and_skips_batch_only_rows() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "deepseek/deepseek-v4.1-flash",
+                    "endpoints": ["/api/v1/chat/completions", "/api/v1/responses"],
+                    "supported_parameters": ["tools", "structured_outputs"]
+                },
+                {
+                    "id": "deepseek/deepseek-v4.1-flash:batch",
+                    "endpoints": ["/api/v1/batches"],
+                    "supported_parameters": ["tools", "structured_outputs"]
+                },
+                {
+                    "id": "~deepseek/deepseek-flash-latest",
+                    "endpoints": ["/api/v1/chat/completions"],
+                    "supported_parameters": ["tools", "structured_outputs"]
+                },
+                {
+                    "id": "openai/gpt-5",
+                    "endpoints": ["/api/v1/chat/completions"],
+                    "supported_parameters": ["tools", "structured_outputs"]
+                },
+                {
+                    "id": "openai/gpt-5:batch",
+                    "endpoints": ["/api/v1/batches"],
+                    "supported_parameters": ["tools", "structured_outputs"]
+                }
+            ]
+        });
+
+        let batch_ids = extract_batch_model_ids(&payload).unwrap();
+        assert!(batch_ids.contains("deepseek/deepseek-v4.1-flash"));
+        assert!(batch_ids.contains("openai/gpt-5"));
+        assert!(!batch_ids.contains("~deepseek/deepseek-flash-latest"));
+
+        let listed = parse_models(&payload, Catalog::builtin()).unwrap();
+        let refs: Vec<&str> = listed.iter().map(|m| m.reference.as_str()).collect();
+        assert!(refs.contains(&"openrouter/deepseek/deepseek-v4.1-flash"));
+        assert!(refs.contains(&"openrouter/~deepseek/deepseek-flash-latest"));
+        assert!(refs.contains(&"openrouter/openai/gpt-5"));
+        assert!(!refs.contains(&"openrouter/deepseek/deepseek-v4.1-flash:batch"));
+        assert!(!refs.contains(&"openrouter/openai/gpt-5:batch"));
+    }
+
+    #[test]
+    fn batch_cache_distinguishes_no_endpoint_vs_provider_restrictions_vs_runtime_reject() {
+        let mut cache = BatchCache::default();
+        let user_batch = HashSet::from(["openai/gpt-5".to_owned()]);
+        let catalog_batch = HashSet::from([
+            "openai/gpt-5".to_owned(),
+            "deepseek/deepseek-v4.1-flash".to_owned(),
+            "deepseek/deepseek-v4.1-flash-1017".to_owned(),
+        ]);
+        cache.update_from_catalog(true, user_batch, Some(catalog_batch));
+
+        assert_eq!(cache.lookup("openai/gpt-5"), Some(BatchSupport::Supported));
+        assert_eq!(
+            cache.lookup("deepseek/deepseek-v4.1-flash"),
+            Some(BatchSupport::Unsupported(
+                REASON_ACCOUNT_PROVIDER_RESTRICTIONS.to_owned()
+            ))
+        );
+        assert_eq!(
+            cache.lookup("deepseek/deepseek-v4.1-flash-1017"),
+            Some(BatchSupport::Unsupported(
+                REASON_ACCOUNT_PROVIDER_RESTRICTIONS.to_owned()
+            ))
+        );
+        assert_eq!(
+            cache.lookup("~deepseek/deepseek-flash-latest"),
+            Some(BatchSupport::Unsupported(
+                REASON_NO_BATCH_ENDPOINT.to_owned()
+            ))
+        );
+
+        // Runtime rejection overrides catalog eligibility with OpenRouter's exact message.
+        cache.eligible.remove("openai/gpt-5");
+        cache.runtime_rejected.insert(
+            "openai/gpt-5".to_owned(),
+            "Model 'openai/gpt-5' does not have an eligible :batch endpoint matching the account provider restrictions.".to_owned(),
+        );
+        assert_eq!(
+            cache.lookup("openai/gpt-5"),
+            Some(BatchSupport::Unsupported(
+                "Model 'openai/gpt-5' does not have an eligible :batch endpoint matching the account provider restrictions.".to_owned()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn models_with_base_uses_user_models_and_endpoints_filter() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let body = match path {
+                        "/models/user" => json!({
+                            "data": [
+                                {
+                                    "id": "openai/gpt-5",
+                                    "endpoints": ["/api/v1/chat/completions"],
+                                    "supported_parameters": ["tools", "structured_outputs"]
+                                },
+                                {
+                                    "id": "openai/gpt-5:batch",
+                                    "endpoints": ["/api/v1/batches"],
+                                    "supported_parameters": ["tools", "structured_outputs"]
+                                },
+                                {
+                                    "id": "deepseek/deepseek-v4.1-flash",
+                                    "endpoints": ["/api/v1/chat/completions"],
+                                    "supported_parameters": ["tools", "structured_outputs"]
+                                },
+                                {
+                                    "id": "deepseek/deepseek-v4.1-flash-1017",
+                                    "endpoints": ["/api/v1/chat/completions"],
+                                    "supported_parameters": ["tools", "structured_outputs"]
+                                },
+                                {
+                                    "id": "~deepseek/deepseek-flash-latest",
+                                    "endpoints": ["/api/v1/chat/completions"],
+                                    "supported_parameters": ["tools", "structured_outputs"]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        "/models?endpoints=%2Fapi%2Fv1%2Fbatches" => json!({
+                            "data": [
+                                {
+                                    "id": "openai/gpt-5:batch",
+                                    "endpoints": ["/api/v1/batches"]
+                                },
+                                {
+                                    "id": "deepseek/deepseek-v4.1-flash:batch",
+                                    "endpoints": ["/api/v1/batches"]
+                                },
+                                {
+                                    "id": "deepseek/deepseek-v4.1-flash-1017:batch",
+                                    "endpoints": ["/api/v1/batches"]
+                                }
+                            ]
+                        })
+                        .to_string(),
+                        _ => json!({ "data": [] }).to_string(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let local_cache = RwLock::new(BatchCache::default());
+        let (listed, _) = models_with_base(
+            &format!("http://{addr}"),
+            "sk-or-test",
+            Catalog::builtin(),
+            &local_cache,
+        )
+        .await
+        .unwrap();
+
+        let by_ref = |r: &str| {
+            listed
+                .iter()
+                .find(|m| m.reference == r)
+                .unwrap_or_else(|| panic!("missing {r}"))
+        };
+        assert_eq!(listed.len(), 4);
+        assert!(by_ref("openrouter/openai/gpt-5").batch_api.supported);
+
+        let flash = by_ref("openrouter/deepseek/deepseek-v4.1-flash");
+        assert!(!flash.batch_api.supported);
+        assert!(
+            flash
+                .batch_api
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("account provider restrictions")
+        );
+
+        let flash_1017 = by_ref("openrouter/deepseek/deepseek-v4.1-flash-1017");
+        assert!(!flash_1017.batch_api.supported);
+        assert!(
+            flash_1017
+                .batch_api
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("account provider restrictions")
+        );
+
+        let latest = by_ref("openrouter/~deepseek/deepseek-flash-latest");
+        assert!(!latest.batch_api.supported);
+        assert!(
+            latest
+                .batch_api
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not have an official :batch endpoint")
+        );
     }
 }

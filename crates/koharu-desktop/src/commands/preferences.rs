@@ -180,6 +180,7 @@ pub async fn set_api_key(vendor: String, key: Option<String>) -> Result<()> {
         }
         None => koharu_config::secrets::delete(&vendor).await?,
     }
+    koharu_llm::clear_provider_caches(&vendor).await;
     Ok(())
 }
 

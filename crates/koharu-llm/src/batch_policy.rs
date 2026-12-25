@@ -938,7 +938,8 @@ pub async fn auto_batch_policy_async(
 ) -> AutoBatchPolicy {
     let vendor = spec.provider.vendor();
     let location = crate::hosted::provider_location(vendor);
-    let gemini_route = crate::hosted::live_gemini_route_hint(vendor).await;
+    let gemini_route =
+        crate::hosted::live_gemini_route_hint_for_model(vendor, Some(spec.id.as_str())).await;
     AutoBatchPolicy::for_spec_with_route(
         spec,
         location.as_deref(),
@@ -968,9 +969,10 @@ pub async fn auto_batch_policy_for_reference_async(
     reasoning: Option<Reasoning>,
     generation: &GenerationSettings,
 ) -> Option<AutoBatchPolicy> {
-    let vendor = reference.split_once('/').map(|(v, _)| v)?;
+    let (vendor, model_id) = reference.split_once('/')?;
     let location = crate::hosted::provider_location(vendor);
-    let gemini_route = crate::hosted::live_gemini_route_hint(vendor).await;
+    let gemini_route =
+        crate::hosted::live_gemini_route_hint_for_model(vendor, Some(model_id)).await;
     AutoBatchPolicy::for_reference_with_route(
         reference,
         location.as_deref(),

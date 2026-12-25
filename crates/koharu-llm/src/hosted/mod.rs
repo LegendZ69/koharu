@@ -46,8 +46,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::Model as KoharuModel;
 pub use batch_api::{
-    batch_api_capability, batch_api_capability_static, batch_api_capability_sync,
-    batch_api_capability_with_location, run_provider_batch,
+    BatchApiUnavailable, batch_api_capability, batch_api_capability_static,
+    batch_api_capability_sync, batch_api_capability_with_location, run_provider_batch,
 };
 pub(crate) use http::{Http, SignIn, reqwest};
 pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
@@ -117,12 +117,24 @@ pub async fn sign_in(
 /// Signs out of `vendor`, one [`sign_in`] signs in to: the vendor revokes
 /// the sign-in where it can be asked to, and Koharu deletes it.
 pub async fn sign_out(vendor: &str) -> Result<()> {
+    clear_provider_caches(vendor).await;
     match vendor {
         chatgpt::PROVIDER_NAME => chatgpt::sign_out().await,
         copilot::PROVIDER_NAME => copilot::sign_out().await,
         grok::PROVIDER_NAME => grok::sign_out().await,
         gemini::PROVIDER_NAME | vertex::PROVIDER_NAME => google_auth::sign_out(vendor).await,
         _ => bail!("{vendor} takes an API key, not a sign-in"),
+    }
+}
+
+/// Clears in-memory endpoint/routing caches for `vendor` (e.g. after updating
+/// an API key or forcing a live refresh).
+pub async fn clear_provider_caches(vendor: &str) {
+    if vendor == gemini::PROVIDER_NAME || vendor.is_empty() {
+        gemini::clear_endpoint_cache().await;
+    }
+    if vendor == openrouter::PROVIDER_NAME || vendor.is_empty() {
+        openrouter_live::clear_batch_cache();
     }
 }
 
@@ -232,10 +244,23 @@ pub(crate) fn provider_location(vendor: &str) -> Option<String> {
 /// whether `gcp.gemini` routes through Vertex Express / Vertex OAuth vs
 /// Generative Language API, and whether `vertexai` uses Express Mode API keys.
 pub(crate) async fn live_gemini_route_hint(vendor: &str) -> Option<crate::GeminiRouteHint> {
+    live_gemini_route_hint_for_model(vendor, None).await
+}
+
+/// Like [`live_gemini_route_hint`], prioritizing `model_id` when probing an
+/// `AQ.` authorization key on `gcp.gemini`.
+pub(crate) async fn live_gemini_route_hint_for_model(
+    vendor: &str,
+    model_id: Option<&str>,
+) -> Option<crate::GeminiRouteHint> {
     match vendor {
         gemini::PROVIDER_NAME => {
             let ep = endpoint(vendor).ok().flatten();
-            match gemini::resolve_target(ep.as_ref()).await.ok().flatten()? {
+            match gemini::resolve_target_for_model(ep.as_ref(), model_id)
+                .await
+                .ok()
+                .flatten()?
+            {
                 gemini::ResolvedGeminiTarget::VertexExpress { .. } => {
                     Some(crate::GeminiRouteHint::VertexExpress)
                 }
@@ -354,7 +379,15 @@ pub(crate) async fn connect(vendor: &str, id: &str) -> Result<DynModel<Completio
     // The model's catalog row names the family its vendor reaches it by,
     // which is the vendor's primary unless the row says otherwise: OpenCode's
     // gateways serve a model on Chat Completions, Responses or Messages.
-    let spec = spec(filed, id);
+    // OpenRouter `:batch` variants only serve `/api/v1/batches`, never
+    // synchronous `/api/v1/chat/completions`, so strip `:batch` when opening a
+    // real-time connection.
+    let effective_id = if vendor == openrouter::PROVIDER_NAME {
+        id.strip_suffix(":batch").unwrap_or(id)
+    } else {
+        id
+    };
+    let spec = spec(filed, effective_id);
     Ok(model(
         config(spec.provider, key, base_url)?,
         spec,

@@ -649,6 +649,26 @@ pub(super) async fn models(
     models_live(&credential, resolved.as_ref(), live_catalog).await
 }
 
+/// Inspects a Vertex AI Gemini model live using an already-resolved HTTP
+/// transport and optional API key (used by `gcp.gemini` when an `AQ.` or OAuth
+/// credential routes through Vertex AI, without reading `vertexai`'s own secret).
+pub(super) async fn inspect_gemini_model_with(
+    http: &Http,
+    api_key: Option<&str>,
+    host: &str,
+    id: &str,
+    live_catalog: &Catalog,
+) -> Model {
+    let vendor = ProviderId::catalog(PROVIDER_NAME).expect("rig knows Vertex AI vendor");
+    let mut model = catalog::lookup_spec(live_catalog, vendor, id)
+        .map(|s| Model::from(&s))
+        .unwrap_or_else(|| Model::from(&unlisted(vendor, id)));
+    if fetch_publisher_model_exists(http, api_key, host, "google", id).await {
+        model.metadata_source = "live".to_owned();
+    }
+    model
+}
+
 /// Inspects a single Vertex AI model live against the Publisher Models API
 /// (falling back to the refreshed live `models.dev` catalog overlay).
 pub(super) async fn inspect_model(
