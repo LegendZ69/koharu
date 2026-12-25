@@ -61,6 +61,9 @@ const TURN = 6000
 /** How near the bottom edge, in pixels, the pointer reveals Activity in Read mode,
  * matching Reader's bottom indicator reach so ReaderBar and Activity show together. */
 const READER_ACTIVITY_REACH = 80
+/** How many failed page chips show inline before collapsing behind a `+N more` toggle
+ * so project-wide failures never stretch Activity over the top command bar. */
+const FAILED_PAGES_PREVIEW = 12
 
 type TelemetryTab = 'stages' | 'batches' | 'pages'
 
@@ -295,7 +298,6 @@ export function ActivityCenter() {
   const failing =
     failedDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'failed' || jobHasHaltedStage(job))
-  const anyExpanded = visibleJobs.some((job) => !collapsedJobs[job.id] && jobHasDetails(job))
   const activityVisible = !reading || bottomRevealed || hovered || focused
 
   return (
@@ -335,11 +337,11 @@ export function ActivityCenter() {
         }
       }}
       className={cn(
-        'liquid-glass-surface absolute right-3 z-30 flex max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/50 bg-popover shadow-md transition-[width,opacity] duration-150',
+        'liquid-glass-surface absolute right-3 z-30 flex max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-2xl border border-border/60 bg-popover shadow-lg transition-[width,opacity] duration-150',
         reading && open
-          ? 'bottom-15 max-h-[calc(100%-4.5rem)]'
-          : 'bottom-9 max-h-[calc(100%-3rem)]',
-        open && (anyExpanded ? 'w-[26rem]' : 'w-80'),
+          ? 'bottom-15 max-h-[min(32rem,calc(100%-7.5rem))]'
+          : 'bottom-9 max-h-[min(32rem,calc(100%-5.5rem))]',
+        open && 'w-80',
         activityVisible ? 'opacity-100' : 'pointer-events-none opacity-0',
       )}
     >
@@ -762,21 +764,8 @@ function JobItem({
         <Failure
           message={job.error || t('activity.processingFailed')}
           detail={
-            <div className='space-y-1'>
-              {failedPages.length > 0 && (
-                <div className='mt-1 flex flex-wrap gap-1'>
-                  {failedPages.map(({ id, number }) => (
-                    <button
-                      key={id}
-                      type='button'
-                      className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
-                      onClick={() => jumpTo(id)}
-                    >
-                      {t('navigator.pageNumber', { number })}
-                    </button>
-                  ))}
-                </div>
-              )}
+            <div className='space-y-1.5'>
+              <FailedPagesList pages={failedPages} onJumpToPage={jumpTo} />
               {summaryFooter}
             </div>
           }
@@ -790,14 +779,14 @@ function JobItem({
 
   if (job.state === 'done' || job.state === 'stopped') {
     return (
-      <div className='grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5 border-b p-3 last:border-b-0'>
-        {job.state === 'done' ? (
-          <CircleCheck className='mt-0.5 size-3.5 justify-self-center text-emerald-500' />
-        ) : (
-          <Square className='mt-1 size-3 justify-self-center text-muted-foreground' />
-        )}
-        <div className='min-w-0'>
-          <div className='flex items-center justify-between gap-2'>
+      <div className='border-b p-3 last:border-b-0'>
+        <div className='grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-2.5'>
+          {job.state === 'done' ? (
+            <CircleCheck className='mt-0.5 size-3.5 justify-self-center text-emerald-500' />
+          ) : (
+            <Square className='mt-1 size-3 justify-self-center text-muted-foreground' />
+          )}
+          <div className='flex min-w-0 items-center justify-between gap-2'>
             <span className='truncate text-[11px] font-medium'>
               {job.state === 'done'
                 ? job.total === 0
@@ -806,34 +795,34 @@ function JobItem({
                 : t('activity.stopped')}
             </span>
             {job.total > 0 && (
-              <span className='text-[10px] text-muted-foreground tabular-nums'>
+              <span className='shrink-0 text-[10px] text-muted-foreground tabular-nums'>
                 {job.completed} / {job.total}
               </span>
             )}
           </div>
-          {summaryFooter}
-        </div>
-        <div className='-mt-1 flex items-center gap-1'>
-          {canResume && (
+          <div className='-mt-1 flex items-center gap-1'>
+            {canResume && (
+              <Button
+                size='xs'
+                variant='outline'
+                className='h-5 gap-1 px-1.5 text-[10px]'
+                onClick={resumeStopped}
+              >
+                <Play className='size-2.5 fill-current' aria-hidden='true' />
+                {t('activity.resume')}
+              </Button>
+            )}
             <Button
-              size='xs'
-              variant='outline'
-              className='h-5 gap-1 px-1.5 text-[10px]'
-              onClick={resumeStopped}
+              size='icon-xs'
+              variant='ghost'
+              aria-label={t('activity.dismiss')}
+              onClick={() => dismiss(String(job.id))}
             >
-              <Play className='size-2.5 fill-current' aria-hidden='true' />
-              {t('activity.resume')}
+              <X />
             </Button>
-          )}
-          <Button
-            size='icon-xs'
-            variant='ghost'
-            aria-label={t('activity.dismiss')}
-            onClick={() => dismiss(String(job.id))}
-          >
-            <X />
-          </Button>
+          </div>
         </div>
+        {summaryFooter}
       </div>
     )
   }
@@ -870,7 +859,55 @@ function JobItem({
   )
 }
 
-const TELEMETRY_MAX_H = 'max-h-[min(19rem,max(6rem,calc(100vh-18rem)))]'
+const TELEMETRY_MAX_H = 'max-h-[min(14rem,max(6rem,calc(100vh-22rem)))]'
+
+function FailedPagesList({
+  pages,
+  onJumpToPage,
+}: {
+  pages: { id: string; number: number }[]
+  onJumpToPage: (id: string) => void
+}) {
+  const { t } = useTranslation()
+  const [showAll, setShowAll] = useState(false)
+  if (pages.length === 0) return null
+  const hiddenCount = pages.length - FAILED_PAGES_PREVIEW
+  const visible = showAll || hiddenCount <= 0 ? pages : pages.slice(0, FAILED_PAGES_PREVIEW)
+  return (
+    <div
+      data-testid='failed-pages-list'
+      className={cn(
+        'flex flex-wrap items-center gap-1',
+        showAll && 'max-h-24 overflow-y-auto overscroll-contain pr-1',
+      )}
+    >
+      {visible.map(({ id, number }) => (
+        <button
+          key={id}
+          type='button'
+          className='rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9px] text-muted-foreground hover:bg-primary/15 hover:text-foreground'
+          onClick={() => onJumpToPage(id)}
+        >
+          {t('navigator.pageNumber', { number })}
+        </button>
+      ))}
+      {hiddenCount > 0 && (
+        <button
+          type='button'
+          className='rounded bg-primary/10 px-1.5 py-0.5 text-[9px] font-medium text-primary hover:bg-primary/20'
+          onClick={() => setShowAll((current) => !current)}
+        >
+          {showAll
+            ? t('activity.showLessPages', { defaultValue: 'Show less' })
+            : t('activity.moreFailedPages', {
+                count: hiddenCount,
+                defaultValue: `+${hiddenCount} more`,
+              })}
+        </button>
+      )}
+    </div>
+  )
+}
 
 function JobTelemetryPanel({
   job,
@@ -1341,28 +1378,30 @@ function ProgressRow({
 }) {
   const { i18n } = useTranslation()
   return (
-    <div className='grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-2.5 border-b p-3 last:border-b-0'>
-      {icon}
-      <div className='min-w-0'>
-        <Progress
-          value={completed !== null && total > 0 ? Math.min(completed, total) : null}
-          max={total || 100}
-          locale={i18n.language}
-          className='min-w-0 gap-x-2 gap-y-1.5'
-        >
-          <ProgressLabel className='min-w-0 flex-1 truncate text-[11px] font-medium'>
-            {label}
-          </ProgressLabel>
-          <ProgressValue className='text-[10px] text-foreground' />
-          {detail && (
-            <p className='w-full text-[10px] leading-snug break-words text-muted-foreground'>
-              {detail}
-            </p>
-          )}
-        </Progress>
-        {footer}
+    <div className='border-b p-3 last:border-b-0'>
+      <div className='grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-2.5'>
+        {icon}
+        <div className='min-w-0'>
+          <Progress
+            value={completed !== null && total > 0 ? Math.min(completed, total) : null}
+            max={total || 100}
+            locale={i18n.language}
+            className='min-w-0 gap-x-2 gap-y-1.5'
+          >
+            <ProgressLabel className='min-w-0 flex-1 truncate text-[11px] font-medium'>
+              {label}
+            </ProgressLabel>
+            <ProgressValue className='text-[10px] text-foreground' />
+            {detail && (
+              <p className='w-full text-[10px] leading-snug break-words text-muted-foreground'>
+                {detail}
+              </p>
+            )}
+          </Progress>
+        </div>
+        {action ?? <span aria-hidden='true' />}
       </div>
-      {action ?? <span aria-hidden='true' />}
+      {footer && <div className='min-w-0'>{footer}</div>}
     </div>
   )
 }
@@ -1385,44 +1424,44 @@ function Failure({
   const { t } = useTranslation()
   const [copied, setCopied] = useState(false)
   return (
-    <div
-      className={cn(
-        'grid grid-cols-[1rem_minmax(0,1fr)_auto_1.5rem] items-start gap-x-2.5 p-3 text-[11px]',
-        !noBorder && 'border-b last:border-b-0',
-      )}
-    >
-      <CircleAlert className='mt-0.5 size-3.5 justify-self-center text-destructive' />
-      <div className='min-w-0'>
-        <p className='max-h-60 overflow-y-auto wrap-anywhere text-destructive'>{message}</p>
-        {typeof detail === 'string' ? (
-          <p className='mt-0.5 truncate text-[10px] text-muted-foreground'>{detail}</p>
-        ) : (
-          detail
-        )}
-      </div>
-      <div className='-mt-1 flex items-center gap-1'>
-        {onRetry && (
-          <Button size='xs' variant='outline' onClick={onRetry}>
-            {t('activity.retry')}
-          </Button>
-        )}
+    <div className={cn('p-3 text-[11px]', !noBorder && 'border-b last:border-b-0')}>
+      <div className='grid grid-cols-[1rem_minmax(0,1fr)_1.5rem] items-start gap-x-2.5'>
+        <CircleAlert className='mt-0.5 size-3.5 justify-self-center text-destructive' />
+        <div className='min-w-0'>
+          <p className='max-h-28 overflow-y-auto leading-snug wrap-anywhere text-destructive'>
+            {message}
+          </p>
+          {typeof detail === 'string' && (
+            <p className='mt-0.5 truncate text-[10px] text-muted-foreground'>{detail}</p>
+          )}
+          <div className='mt-2 flex flex-wrap items-center gap-1.5'>
+            {onRetry && (
+              <Button size='xs' variant='outline' onClick={onRetry}>
+                {t('activity.retry')}
+              </Button>
+            )}
+            <Button
+              size='xs'
+              variant='outline'
+              onClick={() =>
+                void navigator.clipboard.writeText(message).then(() => setCopied(true))
+              }
+            >
+              {t(copied ? 'common.copied' : 'common.copy')}
+            </Button>
+          </div>
+        </div>
         <Button
-          size='xs'
-          variant='outline'
-          onClick={() => void navigator.clipboard.writeText(message).then(() => setCopied(true))}
+          size='icon-xs'
+          variant='ghost'
+          className='-mt-1'
+          aria-label={t('activity.dismiss')}
+          onClick={onDismiss}
         >
-          {t(copied ? 'common.copied' : 'common.copy')}
+          <X />
         </Button>
       </div>
-      <Button
-        size='icon-xs'
-        variant='ghost'
-        className='-mt-1'
-        aria-label={t('activity.dismiss')}
-        onClick={onDismiss}
-      >
-        <X />
-      </Button>
+      {typeof detail !== 'string' && detail && <div className='mt-2 min-w-0'>{detail}</div>}
     </div>
   )
 }

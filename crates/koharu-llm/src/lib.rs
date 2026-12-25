@@ -21,9 +21,9 @@ pub use context::{Context, compaction};
 pub use hosted::{
     Endpoint, Providers, RetryNotice, SignInPrompt, TokenCountRequest, VENDORS, VertexBatchItem,
     VertexBatchItemOutcome, VertexBatchOptions, VertexBatchProgress, VertexBatchRunResult,
-    batch_api_capability, batch_api_capability_static, notify_retry, parse_gcs_bucket,
-    rate_limit_wait, run_provider_batch, run_vertex_batch, sign_in, sign_out, validate_api_key,
-    with_retry_observer,
+    batch_api_capability, batch_api_capability_static, batch_api_capability_sync,
+    batch_api_capability_with_location, notify_retry, parse_gcs_bucket, rate_limit_wait,
+    run_provider_batch, run_vertex_batch, sign_in, sign_out, validate_api_key, with_retry_observer,
 };
 pub use local::{Local, Quantization, Sampling, Size, local};
 pub use model::{
@@ -433,7 +433,15 @@ impl From<&ModelSpec> for Model {
         let metadata_source = if vendor == KOHARU { "local" } else { "catalog" }.to_owned();
         let sampling = default_sampling_for(spec);
         let safety_filters = safety_filters_for(&vendor, &spec.id);
-        let batch_api = hosted::batch_api_capability_static(&vendor, &spec.id, None, None);
+        let vertex_location = (vendor == "vertexai")
+            .then(|| hosted::provider_location(&vendor).unwrap_or_else(|| "global".to_owned()));
+        let batch_api = hosted::batch_api_capability_with_location(
+            &vendor,
+            &spec.id,
+            None,
+            vertex_location.as_deref(),
+            None,
+        );
         let auto_batch = auto_batch_policy(spec, None, &GenerationSettings::default()).summary();
         Self {
             reference: spec.reference(),
@@ -469,6 +477,8 @@ async fn enrich_model_batch_metadata(model: &mut Model) {
     let vendor = model.vendor.as_str();
     let route = hosted::live_gemini_route_hint(vendor).await;
     let vertex_express = route.map(|r| matches!(r, GeminiRouteHint::VertexExpress));
+    let location = hosted::provider_location(vendor);
+    let vertex_location = (vendor == "vertexai").then(|| location.as_deref().unwrap_or("global"));
     if vendor == rig_core::providers::gemini::PROVIDER_NAME
         && matches!(route, Some(GeminiRouteHint::VertexOAuth))
     {
@@ -482,9 +492,14 @@ async fn enrich_model_batch_metadata(model: &mut Model) {
             unavailable_reason: None,
         };
     } else if vendor != rig_core::providers::openrouter::PROVIDER_NAME {
-        model.batch_api = hosted::batch_api_capability_static(vendor, id, vertex_express, None);
+        model.batch_api = hosted::batch_api_capability_with_location(
+            vendor,
+            id,
+            vertex_express,
+            vertex_location,
+            None,
+        );
     }
-    let location = hosted::provider_location(vendor);
     if let Some(policy) = AutoBatchPolicy::for_reference_with_route(
         &model.reference,
         location.as_deref(),
@@ -569,6 +584,8 @@ async fn models_with_refresh(force_catalog: bool) -> Vec<Model> {
                     let route = hosted::live_gemini_route_hint(vendor).await;
                     let vertex_express = route.map(|r| matches!(r, GeminiRouteHint::VertexExpress));
                     let location = hosted::provider_location(vendor);
+                    let vertex_location =
+                        (vendor == "vertexai").then(|| location.as_deref().unwrap_or("global"));
                     for m in &mut listed {
                         if let Some((_, id)) = m.reference.split_once('/') {
                             if vendor == "gcp.gemini"
@@ -586,10 +603,11 @@ async fn models_with_refresh(force_catalog: bool) -> Vec<Model> {
                                     unavailable_reason: None,
                                 };
                             } else {
-                                m.batch_api = hosted::batch_api_capability_static(
+                                m.batch_api = hosted::batch_api_capability_with_location(
                                     vendor,
                                     id,
                                     vertex_express,
+                                    vertex_location,
                                     None,
                                 );
                             }

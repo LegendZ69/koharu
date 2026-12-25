@@ -93,6 +93,26 @@ pub fn batch_api_capability_static(
     vertex_express: Option<bool>,
     openrouter_supports_batch: Option<bool>,
 ) -> ModelBatchApi {
+    batch_api_capability_with_location(
+        vendor,
+        model_id,
+        vertex_express,
+        None,
+        openrouter_supports_batch,
+    )
+}
+
+/// Like [`batch_api_capability_static`], additionally validating the configured
+/// Vertex AI `location` against official single-region requirements for Claude
+/// and open-model MaaS Batch Prediction.
+#[must_use]
+pub fn batch_api_capability_with_location(
+    vendor: &str,
+    model_id: &str,
+    vertex_express: Option<bool>,
+    vertex_location: Option<&str>,
+    openrouter_supports_batch: Option<bool>,
+) -> ModelBatchApi {
     match vendor {
         vertex::PROVIDER_NAME => {
             if vertex_express == Some(true) {
@@ -115,24 +135,70 @@ pub fn batch_api_capability_static(
                     max_input_mb: Some(1_000),
                     unavailable_reason: None,
                 },
-                Some(RouteKind::Anthropic) => ModelBatchApi {
-                    supported: true,
-                    api_name: Some("Vertex AI Batch Prediction (Claude)".to_owned()),
-                    discount: Some("50% off".to_owned()),
-                    requires_gcs_bucket: true,
-                    max_requests: Some(vertex_batch::MAX_BATCH_REQUESTS as u32),
-                    max_input_mb: Some(1_000),
-                    unavailable_reason: None,
-                },
-                Some(RouteKind::OpenAiMaas) => ModelBatchApi {
-                    supported: true,
-                    api_name: Some("Vertex AI Batch Prediction (MaaS)".to_owned()),
-                    discount: Some("50% off".to_owned()),
-                    requires_gcs_bucket: true,
-                    max_requests: Some(vertex_batch::MAX_BATCH_REQUESTS as u32),
-                    max_input_mb: Some(1_000),
-                    unavailable_reason: None,
-                },
+                Some(RouteKind::Anthropic) => {
+                    if let Some(loc) = vertex_location
+                        && vertex_batch::is_global_or_multi_region(loc)
+                    {
+                        let effective = if loc.trim().is_empty() {
+                            vertex::DEFAULT_LOCATION
+                        } else {
+                            loc.trim()
+                        };
+                        return ModelBatchApi {
+                            supported: false,
+                            unavailable_reason: Some(format!(
+                                "Vertex AI Claude Batch Prediction requires a single-region location (such as us-east5, us-central1, europe-west1, or asia-southeast1) in Settings → Providers → Google Vertex AI; `{effective}` only supports real-time requests."
+                            )),
+                            ..ModelBatchApi::default()
+                        };
+                    }
+                    ModelBatchApi {
+                        supported: true,
+                        api_name: Some("Vertex AI Batch Prediction (Claude)".to_owned()),
+                        discount: Some("50% off".to_owned()),
+                        requires_gcs_bucket: true,
+                        max_requests: Some(vertex_batch::MAX_BATCH_REQUESTS as u32),
+                        max_input_mb: Some(1_000),
+                        unavailable_reason: None,
+                    }
+                }
+                Some(RouteKind::OpenAiMaas) => {
+                    if !vertex_batch::supports_maas_batch(model_id) {
+                        return ModelBatchApi {
+                            supported: false,
+                            unavailable_reason: Some(
+                                "This Vertex AI open/partner model does not support asynchronous Batch Prediction per official Vertex AI docs (uses real-time Pay-Go)."
+                                    .to_owned(),
+                            ),
+                            ..ModelBatchApi::default()
+                        };
+                    }
+                    if let Some(loc) = vertex_location
+                        && vertex_batch::is_global_or_multi_region(loc)
+                    {
+                        let effective = if loc.trim().is_empty() {
+                            vertex::DEFAULT_LOCATION
+                        } else {
+                            loc.trim()
+                        };
+                        return ModelBatchApi {
+                            supported: false,
+                            unavailable_reason: Some(format!(
+                                "Vertex AI open-model Batch Prediction requires a single-region location (such as us-central1 for gpt-oss 120B or us-east5 for Llama 4) in Settings → Providers → Google Vertex AI; `{effective}` only supports real-time requests."
+                            )),
+                            ..ModelBatchApi::default()
+                        };
+                    }
+                    ModelBatchApi {
+                        supported: true,
+                        api_name: Some("Vertex AI Batch Prediction (MaaS)".to_owned()),
+                        discount: Some("50% off".to_owned()),
+                        requires_gcs_bucket: true,
+                        max_requests: Some(vertex_batch::MAX_BATCH_REQUESTS as u32),
+                        max_input_mb: Some(1_000),
+                        unavailable_reason: None,
+                    }
+                }
                 None => ModelBatchApi {
                     supported: false,
                     unavailable_reason: Some(
@@ -272,10 +338,41 @@ fn openrouter_default_batch_supported(model_id: &str) -> bool {
     )
 }
 
+/// Synchronous capability resolver for a `vendor/model` reference that reads
+/// locally configured provider settings (such as Vertex AI location) without
+/// async network or keychain I/O.
+#[must_use]
+pub fn batch_api_capability_sync(reference: &str) -> ModelBatchApi {
+    let Some((vendor, model_id)) = reference.split_once('/') else {
+        return ModelBatchApi::default();
+    };
+    match vendor {
+        vertex::PROVIDER_NAME => {
+            let location = super::provider_location(vertex::PROVIDER_NAME);
+            batch_api_capability_with_location(
+                vendor,
+                model_id,
+                None,
+                Some(location.as_deref().unwrap_or(vertex::DEFAULT_LOCATION)),
+                None,
+            )
+        }
+        openrouter::PROVIDER_NAME => batch_api_capability_with_location(
+            vendor,
+            model_id,
+            None,
+            None,
+            openrouter_live::cached_batch_support(model_id),
+        ),
+        _ => batch_api_capability_static(vendor, model_id, None, None),
+    }
+}
+
 /// Live asynchronous capability resolver for a `vendor/model` reference.
-/// Inspects active Vertex credentials (Express API key vs OAuth/SA), live
-/// `gcp.gemini` routing (Generative Language vs Vertex Express vs Vertex OAuth),
-/// and cached OpenRouter `:batch` availability.
+/// Inspects active Vertex credentials (Express API key vs OAuth/SA) and
+/// configured Vertex AI location, live `gcp.gemini` routing (Generative
+/// Language vs Vertex Express vs Vertex OAuth), and cached OpenRouter `:batch`
+/// availability.
 pub async fn batch_api_capability(reference: &str) -> ModelBatchApi {
     let Some((vendor, model_id)) = reference.split_once('/') else {
         return ModelBatchApi::default();
@@ -287,7 +384,14 @@ pub async fn batch_api_capability(reference: &str) -> ModelBatchApi {
                 .ok()
                 .flatten()
                 .map(|cred| matches!(cred, GoogleCredential::ApiKey(_)));
-            batch_api_capability_static(vendor, model_id, is_express, None)
+            let location = super::provider_location(vertex::PROVIDER_NAME);
+            batch_api_capability_with_location(
+                vendor,
+                model_id,
+                is_express,
+                Some(location.as_deref().unwrap_or(vertex::DEFAULT_LOCATION)),
+                None,
+            )
         }
         rig_gemini::PROVIDER_NAME => {
             let ep = endpoint(rig_gemini::PROVIDER_NAME).ok().flatten();
@@ -2216,6 +2320,87 @@ mod tests {
         );
         assert!(
             !batch_api_capability_static("vertexai", "gemini-4-neon", Some(true), None).supported
+        );
+        // Official Vertex AI MaaS batch support: only gpt-oss 120B and Meta Llama,
+        // and only on single-region locations (never `global` / `us` / `eu`).
+        assert!(
+            !batch_api_capability_static(
+                "vertexai",
+                "deepseek-ai/deepseek-v4.1-flash-maas",
+                Some(false),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            !batch_api_capability_with_location(
+                "vertexai",
+                "deepseek-ai/deepseek-v4.1-flash-maas",
+                Some(false),
+                Some("us-central1"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            !batch_api_capability_with_location(
+                "vertexai",
+                "openai/gpt-oss-120b-maas",
+                Some(false),
+                Some("global"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            batch_api_capability_with_location(
+                "vertexai",
+                "openai/gpt-oss-120b-maas",
+                Some(false),
+                Some("us-central1"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            batch_api_capability_with_location(
+                "vertexai",
+                "meta/llama-4-maverick-17b-128e-instruct-maas",
+                Some(false),
+                Some("us-east5"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            !batch_api_capability_with_location(
+                "vertexai",
+                "claude-sonnet-4-6@default",
+                Some(false),
+                Some("global"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            batch_api_capability_with_location(
+                "vertexai",
+                "claude-sonnet-4-6@default",
+                Some(false),
+                Some("us-east5"),
+                None,
+            )
+            .supported
+        );
+        assert!(
+            batch_api_capability_with_location(
+                "vertexai",
+                "gemini-3.8-flash",
+                Some(false),
+                Some("global"),
+                None,
+            )
+            .supported
         );
         assert!(
             batch_api_capability_static("gcp.gemini", "gemini-3.8-flash", Some(false), None)

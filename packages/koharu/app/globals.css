@@ -155,6 +155,8 @@ html[data-native-glass='true'] {
   --input: rgb(17 17 17 / 15%);
   --glass-overlay-veil: rgb(252 252 254 / 74%);
   --glass-overlay-border: transparent;
+  --glass-surface-veil: rgb(252 252 254 / 92%);
+  --glass-surface-border: rgb(17 17 17 / 12%);
   --shadow-titlebar: none;
   --shadow-content: none;
 }
@@ -175,6 +177,8 @@ html.dark[data-native-glass='true'] {
   --input: rgb(255 255 255 / 16%);
   --glass-overlay-veil: rgb(30 30 34 / 76%);
   --glass-overlay-border: transparent;
+  --glass-surface-veil: rgb(26 26 30 / 93%);
+  --glass-surface-border: rgb(255 255 255 / 14%);
   --shadow-titlebar: none;
   --shadow-content: none;
 }
@@ -195,6 +199,8 @@ html.oled[data-native-glass='true'] {
   --input: rgb(255 255 255 / 17%);
   --glass-overlay-veil: rgb(14 14 16 / 82%);
   --glass-overlay-border: transparent;
+  --glass-surface-veil: rgb(12 12 14 / 95%);
+  --glass-surface-border: rgb(255 255 255 / 15%);
   --shadow-titlebar: none;
   --shadow-content: none;
 }
@@ -202,16 +208,22 @@ html.oled[data-native-glass='true'] {
 html[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(255 255 255 / 96%);
   --glass-overlay-border: rgb(17 17 17 / 22%);
+  --glass-surface-veil: rgb(255 255 255 / 98%);
+  --glass-surface-border: rgb(17 17 17 / 22%);
 }
 
 html.dark[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(28 28 32 / 96%);
   --glass-overlay-border: rgb(255 255 255 / 24%);
+  --glass-surface-veil: rgb(24 24 28 / 98%);
+  --glass-surface-border: rgb(255 255 255 / 24%);
 }
 
 html.oled[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(8 8 10 / 98%);
   --glass-overlay-border: rgb(255 255 255 / 26%);
+  --glass-surface-veil: rgb(8 8 10 / 99%);
+  --glass-surface-border: rgb(255 255 255 / 26%);
 }
 
 /* Lightweight CSS fallback for non-macOS platforms (Linux / Windows) when Liquid Glass is enabled. */
@@ -412,15 +424,26 @@ html[data-native-glass='true'] [data-liquid-glass='chrome'] {
   overflow: hidden;
 }
 
-/* Workspace chrome, floating interactive controls, and passive HUDs delegate 100% of
+/* Workspace chrome and floating interactive controls delegate 100% of
    background, rim specular highlights, and elevation shadow to AppKit `NSGlassEffectView`. */
 html[data-native-glass='true'] [data-liquid-glass='chrome'],
-html[data-native-glass='true'] [data-liquid-glass='control'],
-html[data-native-glass='true'] [data-liquid-glass='surface'] {
+html[data-native-glass='true'] [data-liquid-glass='control'] {
   background-color: transparent !important;
   background-image: none !important;
   border-color: transparent !important;
   box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Floating elevated surfaces (`ActivityCenter`, `HistoryWindow`, borderless `TitleBar`)
+   sit in Layer 1B (`overlay`) above workspace chrome and can overlap other Layer 2 DOM
+   (such as `LayersPanel` or `ToolBar`). Keep a high-opacity glass veil and crisp rim so
+   underlying DOM text never bleeds through while AppKit provides native glass behind them. */
+html[data-native-glass='true'] [data-liquid-glass='surface'] {
+  background-color: var(--glass-surface-veil) !important;
+  background-image: none !important;
+  border-color: var(--glass-surface-border) !important;
+  box-shadow: var(--shadow-floating) !important;
   backdrop-filter: none !important;
 }
 

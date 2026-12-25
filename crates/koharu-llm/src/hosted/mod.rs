@@ -45,7 +45,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::Model as KoharuModel;
-pub use batch_api::{batch_api_capability, batch_api_capability_static, run_provider_batch};
+pub use batch_api::{
+    batch_api_capability, batch_api_capability_static, batch_api_capability_sync,
+    batch_api_capability_with_location, run_provider_batch,
+};
 pub(crate) use http::{Http, SignIn, reqwest};
 pub use http::{RetryNotice, notify_retry, rate_limit_wait, with_retry_observer};
 pub use tokens::TokenCountRequest;

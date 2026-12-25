@@ -163,6 +163,11 @@ where
             "Vertex AI model `{model_id}` is not a supported Gemini, Claude, or MaaS batch model"
         )
     })?;
+    if kind == RouteKind::OpenAiMaas && !supports_maas_batch(model_id) {
+        bail!(
+            "Vertex AI model `{model_id}` does not support asynchronous Batch Prediction per official Vertex AI docs (uses real-time Pay-Go)"
+        );
+    }
     let credential = load_credential(vertex::PROVIDER_NAME)
         .await?
         .context("Vertex AI has no service account or Google sign-in configured")?;
@@ -260,10 +265,29 @@ where
     .await
 }
 
+/// Whether an OpenAI-compatible Vertex AI Model Garden MaaS model supports
+/// asynchronous Batch Prediction per official Vertex AI documentation
+/// (`/gemini/platform/models/maas/capabilities/batch-prediction` and official
+/// model cards): currently OpenAI `gpt-oss 120B` (`openai/gpt-oss-120b-maas`)
+/// and Meta Llama (`meta/llama-*`). Other MaaS models (such as DeepSeek V4.1
+/// Flash, Gemma 4, GLM 5.2, and Grok) only support real-time Pay-Go endpoints.
+pub(super) fn supports_maas_batch(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.starts_with("meta/llama-") || lower.starts_with("openai/gpt-oss-120b")
+}
+
+/// Whether `location` is empty, `global`, or a multi-region (`us`, `eu`), which
+/// Vertex AI disallows for Claude and open-model MaaS Batch Prediction.
+pub(super) fn is_global_or_multi_region(location: &str) -> bool {
+    let loc = location.trim();
+    loc.is_empty()
+        || loc.eq_ignore_ascii_case(DEFAULT_LOCATION)
+        || loc.eq_ignore_ascii_case("us")
+        || loc.eq_ignore_ascii_case("eu")
+}
+
 fn validate_batch_location(kind: RouteKind, location: &str) -> Result<()> {
-    let is_global_or_multi = location.eq_ignore_ascii_case(DEFAULT_LOCATION)
-        || location.eq_ignore_ascii_case("us")
-        || location.eq_ignore_ascii_case("eu");
+    let is_global_or_multi = is_global_or_multi_region(location);
     match kind {
         RouteKind::Gemini => Ok(()),
         RouteKind::Anthropic if is_global_or_multi => {
@@ -273,7 +297,7 @@ fn validate_batch_location(kind: RouteKind, location: &str) -> Result<()> {
         }
         RouteKind::OpenAiMaas if is_global_or_multi => {
             bail!(
-                "Vertex AI open-model Batch Inference requires a single-region location; `{location}` is not supported per official Vertex AI docs"
+                "Vertex AI open-model Batch Inference requires a single-region location (such as `us-central1` for gpt-oss 120B or `us-east5` for Llama 4); `{location}` is not supported per official Vertex AI docs"
             )
         }
         RouteKind::Anthropic | RouteKind::OpenAiMaas => Ok(()),
@@ -1220,6 +1244,24 @@ mod tests {
         assert!(validate_batch_location(RouteKind::Anthropic, "us-east5").is_ok());
         assert!(validate_batch_location(RouteKind::OpenAiMaas, "global").is_err());
         assert!(validate_batch_location(RouteKind::OpenAiMaas, "us-central1").is_ok());
+    }
+
+    #[test]
+    fn maas_batch_support_matches_official_vertex_docs() {
+        assert!(supports_maas_batch("openai/gpt-oss-120b-maas"));
+        assert!(supports_maas_batch(
+            "meta/llama-4-maverick-17b-128e-instruct-maas"
+        ));
+        assert!(supports_maas_batch(
+            "meta/llama-4-scout-17b-16e-instruct-maas"
+        ));
+        assert!(!supports_maas_batch("deepseek-ai/deepseek-v4.1-flash-maas"));
+        assert!(!supports_maas_batch(
+            "deepseek-ai/deepseek-v4.1-flash-1017-maas"
+        ));
+        assert!(!supports_maas_batch("google/gemma-4-26b-a4b-it-maas"));
+        assert!(!supports_maas_batch("zai-org/glm-5.2-maas"));
+        assert!(!supports_maas_batch("xai/grok-4.7"));
     }
 
     #[tokio::test]

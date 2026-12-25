@@ -472,6 +472,76 @@ describe('pipeline job actions', () => {
     await waitFor(() => expect(retry).toHaveBeenCalledWith(51))
     await waitFor(() => expect(useKoharuStore.getState().jobs['51']).toBeUndefined())
   })
+
+  it('caps large failed page lists with a toggle and keeps Activity bounded inside the right column', () => {
+    const pages = Array.from({ length: 181 }, (_, idx) => ({
+      id: `p${idx + 1}`,
+      size: { width: 100, height: 100 },
+      background: null,
+      texts: 2,
+      translated: 0,
+    }))
+    queryClient.setQueryData(projectKey, {
+      name: 'Book',
+      page: 'p1',
+      pages,
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    const pageIds = pages.map((p) => p.id)
+    receivePipeline({
+      kind: 'queued',
+      run: 91,
+      pages: pageIds,
+      stages: ['translate'],
+      stage_steps: { translate: 181 },
+      page_stages: Object.fromEntries(pageIds.map((id) => [id, ['translate'] as const])),
+      steps: 181,
+      started_at_ms: 0,
+    })
+    for (const id of pageIds) {
+      receivePipeline({
+        kind: 'failed',
+        run: 91,
+        page: id,
+        stage: 'translate',
+        batch_id: null,
+        elapsed_ms: 5,
+        reason: 'translate failed',
+      })
+    }
+    receivePipeline({
+      kind: 'ended',
+      run: 91,
+      outcome: { kind: 'failed', page: 'p1', stage: 'translate', reason: 'translate failed' },
+      elapsed_ms: 20,
+      peak_ram_bytes: null,
+      peak_vram_bytes: null,
+      avg_cpu_percent: null,
+      tokens: { input: 0, output: 0, cached: 0 },
+    })
+
+    show()
+
+    const aside = screen.getByRole('complementary', { name: translations.activity.title })
+    expect(aside.className).toContain('w-80')
+    expect(aside.className).toContain('max-h-[min(32rem,calc(100%-5.5rem))]')
+
+    expect(screen.getByRole('button', { name: 'Page 1' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Page 12' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Page 13' })).not.toBeInTheDocument()
+
+    const moreBtn = screen.getByRole('button', { name: '+169 more' })
+    fireEvent.click(moreBtn)
+    expect(screen.getByRole('button', { name: 'Page 181' })).toBeInTheDocument()
+    const failedList = screen.getByTestId('failed-pages-list')
+    expect(failedList.className).toContain('max-h-24')
+    expect(failedList.className).toContain('overflow-y-auto')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show less' }))
+    expect(screen.queryByRole('button', { name: 'Page 181' })).not.toBeInTheDocument()
+  })
 })
 
 describe('read mode auto-hide/show', () => {

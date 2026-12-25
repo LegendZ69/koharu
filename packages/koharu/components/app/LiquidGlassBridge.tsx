@@ -102,6 +102,11 @@ function regionRole(element: Element): {
     // Floating interactive controls opt into macOS 27.0+ `effectIsInteractive`.
     return { layer: 'chrome', interactive: true, force_regular: false }
   }
+  if (kind === 'surface') {
+    // Floating panels (`ActivityCenter`, `HistoryWindow`, borderless `TitleBar`)
+    // sit in Layer 1B (`overlay`) above workspace chrome.
+    return { layer: 'overlay', interactive: false, force_regular: false }
+  }
   return { layer: 'chrome', interactive: false, force_regular: false }
 }
 

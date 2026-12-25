@@ -171,10 +171,7 @@ impl TranslatorConfig {
         if !self.use_batch_api {
             return false;
         }
-        let Some((vendor, id)) = self.model.split_once('/') else {
-            return false;
-        };
-        koharu_llm::batch_api_capability_static(vendor, id, None, None).supported
+        koharu_llm::batch_api_capability_sync(&self.model).supported
     }
 }
 

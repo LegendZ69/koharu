@@ -252,6 +252,7 @@ describe('SettingsPage themes, deduplication, and resets', () => {
           <LiquidGlassBridge />
           <aside data-liquid-glass='chrome' style={{ borderRadius: '10px' }} />
           <div data-liquid-glass='control' style={{ borderRadius: '16px' }} />
+          <section data-liquid-glass='surface' style={{ borderRadius: '14px' }} />
           <div data-slot='popover-content' style={{ borderRadius: '12px' }} />
         </QueryClientProvider>
       </ThemeProvider>,
@@ -300,6 +301,16 @@ describe('SettingsPage themes, deduplication, and resets', () => {
         },
         {
           x: 200,
+          y: 20,
+          width: 80,
+          height: 40,
+          radius: 14,
+          layer: 'overlay',
+          interactive: false,
+          force_regular: false,
+        },
+        {
+          x: 300,
           y: 20,
           width: 80,
           height: 40,

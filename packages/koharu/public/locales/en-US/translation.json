@@ -29,6 +29,8 @@
     "waitingForConnection": "Waiting for the connection…",
     "retry": "Retry",
     "resume": "Resume",
+    "moreFailedPages": "+{{count}} more",
+    "showLessPages": "Show less",
     "retryingRateLimit": "Rate limited (429) — retrying in {{time}} (attempt {{attempt}})",
     "retryingRateLimitNow": "Rate limited (429) — retrying… (attempt {{attempt}})",
     "retryingRateLimitCooldown": "Rate limited (429) — waiting {{time}}",
