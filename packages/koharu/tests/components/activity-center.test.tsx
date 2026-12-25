@@ -550,7 +550,7 @@ describe('read mode auto-hide/show', () => {
     useKoharuStore.setState({ reading: false, jobs: {}, downloads: {} })
   })
 
-  it('auto-hides in Read mode and shows on bottom proximity, hover, or keyboard focus', () => {
+  it('auto-hides in Read mode and reveals only when hovering near bottom-right, over the panel, or via keyboard focus', () => {
     receivePipeline({
       kind: 'queued',
       run: 77,
@@ -571,16 +571,34 @@ describe('read mode auto-hide/show', () => {
     expect(aside.className).toContain('opacity-0')
     expect(aside.className).toContain('pointer-events-none')
 
-    // Moving the pointer near the bottom edge reveals Activity alongside ReaderBar.
-    fireEvent.pointerMove(window, { clientY: window.innerHeight - 24 })
+    // Moving the pointer near the bottom-center (over ReaderBar) or bottom-left keeps Activity hidden.
+    fireEvent.pointerMove(window, {
+      clientX: window.innerWidth / 2,
+      clientY: window.innerHeight - 24,
+    })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+    expect(aside).not.toHaveAttribute('data-liquid-glass')
+
+    fireEvent.pointerMove(window, { clientX: 24, clientY: window.innerHeight - 24 })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+
+    // Moving near the right edge above the bottom-right corner also keeps Activity hidden.
+    fireEvent.pointerMove(window, { clientX: window.innerWidth - 24, clientY: 200 })
+    expect(aside).toHaveAttribute('data-visible', 'false')
+
+    // Moving the pointer near the bottom-right corner reveals Activity.
+    fireEvent.pointerMove(window, {
+      clientX: window.innerWidth - 24,
+      clientY: window.innerHeight - 24,
+    })
     expect(aside).toHaveAttribute('data-visible', 'true')
     expect(aside).toHaveAttribute('data-liquid-glass', 'surface')
     expect(aside.className).toContain('opacity-100')
     expect(aside.className).not.toContain('pointer-events-none')
 
-    // Moving onto the expanded Activity panel keeps it visible even above the bottom edge.
+    // Moving onto the expanded Activity panel keeps it visible even above the bottom-right corner.
     fireEvent.pointerEnter(aside)
-    fireEvent.pointerMove(aside, { clientY: 160 })
+    fireEvent.pointerMove(aside, { clientX: window.innerWidth - 40, clientY: 160 })
     expect(aside).toHaveAttribute('data-visible', 'true')
 
     // Clicking the trigger to collapse with the mouse must not pin Activity visible after leaving.
@@ -591,7 +609,7 @@ describe('read mode auto-hide/show', () => {
     fireEvent.pointerUp(trigger)
     fireEvent.click(trigger)
     fireEvent.pointerLeave(aside)
-    fireEvent.pointerMove(window, { clientY: 160 })
+    fireEvent.pointerMove(window, { clientX: window.innerWidth / 2, clientY: 160 })
     expect(aside).toHaveAttribute('data-visible', 'false')
     expect(aside).not.toHaveAttribute('data-liquid-glass')
 

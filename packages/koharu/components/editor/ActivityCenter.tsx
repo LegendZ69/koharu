@@ -58,9 +58,9 @@ const MEASURED = 32e6
 const STALLED = 3000
 /** How long the amount done and the time left each stay before the other takes its place. */
 const TURN = 6000
-/** How near the bottom edge, in pixels, the pointer reveals Activity in Read mode,
- * matching Reader's bottom indicator reach so ReaderBar and Activity show together. */
-const READER_ACTIVITY_REACH = 80
+/** How near the bottom-right corner, in pixels, the pointer reveals Activity in Read mode. */
+const READER_ACTIVITY_BOTTOM_REACH = 96
+const READER_ACTIVITY_RIGHT_REACH = 180
 /** How many failed page chips show inline before collapsing behind a `+N more` toggle
  * so project-wide failures never stretch Activity over the top command bar. */
 const FAILED_PAGES_PREVIEW = 12
@@ -253,20 +253,29 @@ export function ActivityCenter() {
   const [collapsedJobs, setCollapsedJobs] = useState<Record<number, boolean>>({})
   const asideRef = useRef<HTMLElement>(null)
   const pointerFocusRef = useRef(false)
-  const [bottomRevealed, setBottomRevealed] = useState(false)
+  const [cornerRevealed, setCornerRevealed] = useState(false)
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
 
   useEffect(() => {
-    setBottomRevealed(false)
+    setCornerRevealed(false)
     setHovered(false)
     setFocused(false)
     if (!reading || !hasItems) return
 
     const handlePointerMove = (event: PointerEvent) => {
       const parentRect = asideRef.current?.offsetParent?.getBoundingClientRect()
-      const bottom = parentRect && parentRect.height > 0 ? parentRect.bottom : window.innerHeight
-      setBottomRevealed(bottom - event.clientY < READER_ACTIVITY_REACH)
+      const hasParentRect = Boolean(parentRect && parentRect.width > 0 && parentRect.height > 0)
+      const width = hasParentRect ? parentRect!.width : window.innerWidth
+      const right = hasParentRect ? parentRect!.right : window.innerWidth
+      const bottom = hasParentRect ? parentRect!.bottom : window.innerHeight
+      const rightReach = Math.min(
+        READER_ACTIVITY_RIGHT_REACH,
+        Math.max(96, Math.round(width * 0.25)),
+      )
+      const dx = right - event.clientX
+      const dy = bottom - event.clientY
+      setCornerRevealed(dx >= 0 && dx < rightReach && dy >= 0 && dy < READER_ACTIVITY_BOTTOM_REACH)
       if (
         asideRef.current &&
         event.target instanceof Node &&
@@ -276,7 +285,7 @@ export function ActivityCenter() {
       }
     }
     const handleLeave = () => {
-      setBottomRevealed(false)
+      setCornerRevealed(false)
       setHovered(false)
     }
     window.addEventListener('pointermove', handlePointerMove)
@@ -298,7 +307,7 @@ export function ActivityCenter() {
   const failing =
     failedDownloads.length > 0 ||
     visibleJobs.some((job) => job.state === 'failed' || jobHasHaltedStage(job))
-  const activityVisible = !reading || bottomRevealed || hovered || focused
+  const activityVisible = !reading || cornerRevealed || hovered || focused
 
   return (
     <Collapsible
