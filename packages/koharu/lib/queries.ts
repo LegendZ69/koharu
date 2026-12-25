@@ -175,24 +175,86 @@ export function resumePipelineRun(
   })
 }
 
+/** Per-page revisions from `events.change` buffered while a background pipeline
+ * is running, so coalesced refreshes never drop a changed page's revision. */
+let pendingPageRevisions: Record<PageId, string> = {}
+let pendingHistory: History | null = null
+
+export function recordPendingPageRevisions(
+  pages: readonly PageId[],
+  removed: readonly PageId[],
+  revision: string,
+  history: History,
+): void {
+  for (const page of removed) {
+    delete pendingPageRevisions[page]
+  }
+  for (const page of pages) {
+    pendingPageRevisions[page] = revision
+  }
+  pendingHistory = history
+}
+
+export function clearPendingPageRevisions(): void {
+  pendingPageRevisions = {}
+  pendingHistory = null
+}
+
+/** Applies any buffered background page revisions and history to the cached
+ * `projectKey` entry immediately. */
+export function flushPendingPageRevisions(): boolean {
+  const history = pendingHistory
+  const hasRevisions = Object.keys(pendingPageRevisions).length > 0
+  if (!hasRevisions && history === null) return false
+  const cached = queryClient.getQueryData<ProjectView | null>(projectKey)
+  if (!cached) return false
+  const revisions = pendingPageRevisions
+  pendingPageRevisions = {}
+  pendingHistory = null
+  queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
+    project
+      ? {
+          ...project,
+          history: history ?? project.history,
+          revisions: hasRevisions ? { ...project.revisions, ...revisions } : project.revisions,
+        }
+      : project,
+  )
+  return true
+}
+
 const projectQuery = queryOptions({
   queryKey: projectKey,
   queryFn: async (): Promise<ProjectView | null> => {
     const name = await commands.getOpenProject()
-    if (name === null) return null
+    if (name === null) {
+      clearPendingPageRevisions()
+      return null
+    }
     const [page, project, history] = await Promise.all([
       commands.getShownPage(),
       commands.query({ query: 'get_project' }),
       commands.query({ query: 'get_history' }),
     ])
     const known = queryClient.getQueryData<ProjectView | null>(projectKey)
+    const sameProject = !known || known.name === name
+    let revisions = known?.name === name ? known.revisions : {}
+    if (sameProject) {
+      if (Object.keys(pendingPageRevisions).length > 0) {
+        revisions = { ...revisions, ...pendingPageRevisions }
+        pendingPageRevisions = {}
+      }
+      pendingHistory = null
+    } else {
+      clearPendingPageRevisions()
+    }
     return {
       name,
       page,
       pages: (project as ProjectAnswer).pages,
       history: history as History,
       meta: (project as ProjectAnswer).meta,
-      revisions: known?.name === name ? known.revisions : {},
+      revisions,
     }
   },
 })

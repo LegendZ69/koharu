@@ -122,6 +122,29 @@ export function jobHasHaltedStage(job: Job): boolean {
   return Object.values(job.stageStats).some((stat) => Boolean(stat?.halted))
 }
 
+/** Whether `page` has no translations yet while an active pipeline run is still
+ * scheduled to translate it, so Read mode keeps showing the original scan
+ * instead of blank inpainted bubbles until translation lands. */
+export function isPageAwaitingTranslation(
+  page: Pick<PageSummary, 'id' | 'translated'>,
+  jobs: Readonly<Record<string, Job>>,
+): boolean {
+  if (page.translated > 0) return false
+  for (const job of Object.values(jobs)) {
+    if (job.state !== 'running') continue
+    if (job.stageStats.translate?.halted) continue
+    const planned = job.pageStages[page.id]
+    const hasTranslate =
+      planned && planned.length > 0
+        ? planned.includes('translate')
+        : job.stages.includes('translate') && job.pages.includes(page.id)
+    if (!hasTranslate) continue
+    const step = job.pageStats[page.id]?.stages.translate
+    if (!step || step.state === 'running') return true
+  }
+  return false
+}
+
 /** Summarizes retryable jobs, pages, and stages across failed runs and live
  * runs with a halted stage: uses each page's planned stages so pre-skipped
  * stages are never miscounted as incomplete. */

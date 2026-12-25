@@ -27,9 +27,15 @@ import { useTranslation } from 'react-i18next'
 
 import { useCanvasViewport } from '@/components/editor/CanvasWorkspace'
 import { useGallery } from '@/lib/gallery'
-import { readerImageKey, send, useProject } from '@/lib/queries'
+import { flushPendingPageRevisions, readerImageKey, send, useProject } from '@/lib/queries'
 import { pressesSpace, useShortcut } from '@/lib/shortcuts'
-import { useKoharuStore, type CanvasColor, type ReaderFit, type ReaderLayout } from '@/lib/store'
+import {
+  isPageAwaitingTranslation,
+  useKoharuStore,
+  type CanvasColor,
+  type ReaderFit,
+  type ReaderLayout,
+} from '@/lib/store'
 import {
   commands,
   type FacingPage,
@@ -377,8 +383,10 @@ function ContinuousReader({
     }, 200)
   }, [])
 
-  // Flush the page the reader scrolled to when leaving continuous mode or returning to Edit.
+  // Flush any background pipeline revisions buffered before Read mode mounted,
+  // and sync the page the reader scrolled to when leaving continuous mode.
   useEffect(() => {
+    flushPendingPageRevisions()
     return () => {
       if (syncTimerRef.current !== null) clearTimeout(syncTimerRef.current)
       const latest = pagesRef.current[activeIndexRef.current]
@@ -543,9 +551,21 @@ function ReaderPageImage({
   const [source, setSource] = useState<string | null>(null)
   const sourceRef = useRef<string | null>(null)
 
+  const awaitingTranslation = useKoharuStore((state) => isPageAwaitingTranslation(page, state.jobs))
+  const effectiveOriginal = original || awaitingTranslation
+  const backgroundKey = page.background
+    ? `orig:${page.background.file}:${page.background.visible ? '1' : '0'}:${
+        page.background.region
+          ? `${page.background.region.x},${page.background.region.y},${page.background.region.width},${page.background.region.height}`
+          : ''
+      }`
+    : null
+  const imageVersion = effectiveOriginal ? (backgroundKey ?? revision ?? '') : (revision ?? '')
+
   const imageBytes = useQuery({
-    queryKey: [...readerImageKey, page.id, revision ?? '', original, maxWidth],
-    queryFn: async () => new Uint8Array(await commands.getPageImage(page.id, original, maxWidth)),
+    queryKey: [...readerImageKey, page.id, imageVersion, effectiveOriginal, maxWidth],
+    queryFn: async () =>
+      new Uint8Array(await commands.getPageImage(page.id, effectiveOriginal, maxWidth)),
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 60_000,
     notifyOnChangeProps: ['data'],
@@ -626,18 +646,27 @@ function PagedReader({
   const surface = useRef<HTMLDivElement>(null)
   useCanvasViewport(surface)
 
-  useEffect(() => {
-    send(commands.setOriginal, original)
-    return () => send(commands.setOriginal, false)
-  }, [original])
-
-  // What a click on the left half and on the right half turns by.
-  const [left, right] = direction === 'rtl' ? [1, -1] : [-1, 1]
-
   const spreadsShown = spreading
     ? spreads(pages.length, firstAlone)
     : pages.map((_, page) => [page])
   const at = spreadsShown.findIndex((spread) => spread.includes(index))
+  const spread = spreadsShown[at]
+  const awaitingTranslation = useKoharuStore((state) => {
+    if (!spread || spread.length === 0) return false
+    return spread.every((pageIndex) => {
+      const candidate = pages[pageIndex]
+      return candidate ? isPageAwaitingTranslation(candidate, state.jobs) : false
+    })
+  })
+  const effectiveOriginal = original || awaitingTranslation
+
+  useEffect(() => {
+    send(commands.setOriginal, effectiveOriginal)
+    return () => send(commands.setOriginal, false)
+  }, [effectiveOriginal])
+
+  // What a click on the left half and on the right half turns by.
+  const [left, right] = direction === 'rtl' ? [1, -1] : [-1, 1]
 
   const facing = (spread: Spread): FacingPage | null => {
     const page = spread[1] === undefined ? undefined : pages[spread[1]]
@@ -652,7 +681,6 @@ function PagedReader({
     send(commands.show, page.id, beside)
   }
   const turn = (by: number) => show(spreadsShown[at + by])
-  const spread = spreadsShown[at]
   const wanted = spread && facing(spread)
   const wantedKey = wanted ? `${wanted.page}:${wanted.side}` : null
   const first = spread && pages[spread[0]]?.id

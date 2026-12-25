@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -109,6 +109,115 @@ describe('Reader', () => {
 
     await user.keyboard('{Escape}')
     expect(useKoharuStore.getState().readerBorderless).toBe(false)
+  })
+
+  it('shows original in single-page mode while awaiting translation and switches to translated on completion', async () => {
+    const project: ProjectView = {
+      name: 'Uramichi Fudousan',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 800, height: 1200 }, background: null, texts: 3, translated: 0 },
+      ],
+      history: { current: 1, steps: ['inpaint'] },
+      meta: { styles: {} },
+      revisions: { p1: 'r1' },
+    }
+    queryClient.setQueryData(projectKey, project)
+    useKoharuStore.setState({
+      readerLayout: 'single',
+      jobs: {
+        '7': {
+          id: 7,
+          state: 'running',
+          completed: 1,
+          total: 2,
+          haltedSteps: 0,
+          stage: 'translate',
+          page: 'p1',
+          error: null,
+          failed: [],
+          failedStages: [],
+          startedAt: Date.now(),
+          endedAt: null,
+          elapsedMs: null,
+          pages: ['p1'],
+          stages: ['inpaint', 'translate'],
+          pageStages: { p1: ['inpaint', 'translate'] },
+          active: {},
+          stageStats: {},
+          batches: [],
+          pageStats: {
+            p1: {
+              page: 'p1',
+              elapsedMs: 0,
+              peakRamBytes: null,
+              peakVramBytes: null,
+              tokens: { input: 0, output: 0, cached: 0 },
+              stages: {
+                translate: {
+                  state: 'running',
+                  startedAt: Date.now(),
+                  endedAt: null,
+                  elapsedMs: 0,
+                  queueWaitMs: 0,
+                  inferenceMs: 0,
+                  batchId: null,
+                  tokens: null,
+                  resources: null,
+                  error: null,
+                },
+              },
+            },
+          },
+          peakRamBytes: null,
+          peakVramBytes: null,
+          avgCpuPercent: null,
+          tokens: { input: 0, output: 0, cached: 0 },
+        },
+      },
+    })
+    vi.spyOn(commands, 'setViewport').mockResolvedValue(null)
+    const setOriginalSpy = vi.spyOn(commands, 'setOriginal').mockResolvedValue(null)
+    vi.spyOn(commands, 'fitWidth').mockResolvedValue(null)
+    vi.spyOn(commands, 'fit').mockResolvedValue(null)
+    vi.spyOn(commands, 'show').mockResolvedValue(null)
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <Reader />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => expect(setOriginalSpy).toHaveBeenCalledWith(true))
+    setOriginalSpy.mockClear()
+
+    act(() => {
+      useKoharuStore.setState((state) => ({
+        jobs: {
+          ...state.jobs,
+          '7': {
+            ...state.jobs['7'],
+            pageStats: {
+              ...state.jobs['7'].pageStats,
+              p1: {
+                ...state.jobs['7'].pageStats.p1,
+                stages: {
+                  ...state.jobs['7'].pageStats.p1.stages,
+                  translate: {
+                    ...state.jobs['7'].pageStats.p1.stages.translate!,
+                    state: 'done',
+                  },
+                },
+              },
+            },
+          },
+        },
+      }))
+    })
+
+    await waitFor(() => expect(setOriginalSpy).toHaveBeenCalledWith(false))
+    view.unmount()
+    useKoharuStore.setState({ readerLayout: 'continuous', jobs: {} })
   })
 })
 

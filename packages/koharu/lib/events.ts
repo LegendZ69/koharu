@@ -16,14 +16,17 @@ import { toHex } from './color'
 import { useGallery } from './gallery'
 import i18n from './i18n'
 import {
+  clearPendingPageRevisions,
   deletedProjectsKey,
   displayHdrKey,
+  flushPendingPageRevisions,
   pageKey,
   pagesKey,
   projectKey,
   projectsKey,
   queryClient,
   readerImageKey,
+  recordPendingPageRevisions,
   refresh,
   send,
   showError,
@@ -49,6 +52,17 @@ const PIPELINE_COALESCE_MS = 150
 let pendingPipelineEvents: PipelineEvent[] = []
 let pendingPipelineTimer: ReturnType<typeof setTimeout> | null = null
 
+function hasActiveReaderPage(pages: readonly PageId[]): boolean {
+  if (pages.length === 0) return false
+  return (
+    queryClient.getQueryCache().findAll({
+      queryKey: readerImageKey,
+      type: 'active',
+      predicate: ({ queryKey }) => pages.includes(queryKey[1] as PageId),
+    }).length > 0
+  )
+}
+
 function flushPipelineEvents(): void {
   if (pendingPipelineTimer !== null) {
     clearTimeout(pendingPipelineTimer)
@@ -57,7 +71,31 @@ function flushPipelineEvents(): void {
   if (pendingPipelineEvents.length === 0) return
   const batch = pendingPipelineEvents
   pendingPipelineEvents = []
+  const translatedPages: PageId[] = []
+  let ended = false
+  for (const event of batch) {
+    if (event.kind === 'finished' && event.stage === 'translate') {
+      translatedPages.push(event.page)
+    } else if (event.kind === 'ended') {
+      ended = true
+    }
+  }
+  // Drop stale inactive pre-translation renders before `awaitingTranslation`
+  // flips off, so a reader page switching from original -> translated never
+  // hits a pre-translation cache entry if `events.change` arrives moments later.
+  if (translatedPages.length > 0) {
+    queryClient.removeQueries({
+      queryKey: readerImageKey,
+      type: 'inactive',
+      predicate: ({ queryKey }) =>
+        queryKey[3] === false && translatedPages.includes(queryKey[1] as PageId),
+    })
+  }
   receivePipelineBatch(batch)
+  if (ended) {
+    flushPendingPageRevisions()
+    refreshProjectNow()
+  }
 }
 
 function clearPendingPipelineEvents(): void {
@@ -177,6 +215,28 @@ function clearPendingProjectRefresh(): void {
   projectRefreshQueued = false
 }
 
+function refreshProjectNow(): void {
+  if (pendingProjectRefresh !== null) {
+    clearTimeout(pendingProjectRefresh)
+    pendingProjectRefresh = null
+  }
+  if (projectRefreshInFlight) {
+    projectRefreshQueued = true
+    return
+  }
+  projectRefreshQueued = false
+  projectRefreshInFlight = true
+  void refresh(projectKey)
+    .catch(() => undefined)
+    .finally(() => {
+      projectRefreshInFlight = false
+      if (projectRefreshQueued) {
+        projectRefreshQueued = false
+        scheduleProjectRefresh()
+      }
+    })
+}
+
 function scheduleProjectRefresh(): void {
   if (pendingProjectRefresh !== null) return
   if (projectRefreshInFlight) {
@@ -233,6 +293,7 @@ function receiveProject(name: string | null): void {
   const store = useKoharuStore.getState()
   store.selectPages([])
   if (previous?.name !== name) {
+    clearPendingPageRevisions()
     store.selectLayers([])
     useConversation.setState(useConversation.getInitialState())
     // A chapter load and pipeline runs belong only to the open project.
@@ -290,31 +351,16 @@ function receiveChange(change: Change): void {
   const structural =
     change.pages.added.length > 0 || change.pages.removed.length > 0 || change.pages.reordered
   const affectsShownPage = structural || (shownPage !== null && named.includes(shownPage))
+  const affectsActiveReaderPage = hasActiveReaderPage(named)
   const pipelineBusy = Object.values(useKoharuStore.getState().jobs).some(
     (job) => job.state === 'running',
   )
-  // While a multi-page pipeline is actively committing background pages, avoid
-  // mutating `projectKey` synchronously on every intermediate stage write
-  // (Detect/Recognize/Inpaint/Translate), which would re-render all `useProject()`
-  // consumers and trigger 4× redundant GPU thumbnail / reader renders per page.
-  // `scheduleProjectRefresh()` coalesces those revisions and history updates
-  // cleanly within 500ms while the currently shown page still updates immediately.
-  if (affectsShownPage || !pipelineBusy) {
-    queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
-      project
-        ? {
-            ...project,
-            history: change.history,
-            revisions: {
-              ...project.revisions,
-              ...Object.fromEntries(named.map((page) => [page, change.revision])),
-            },
-          }
-        : project,
-    )
-  }
+  // Always record every changed page's revision before evicting stale inactive
+  // caches so coalesced background pipeline refreshes never drop a revision.
+  recordPendingPageRevisions(named, change.pages.removed, change.revision, change.history)
   // Undo and redo bring a revision back, but not always its thumbnail: the desktop draws the page
-  // as it is when the read gets there, which can be after a later change.
+  // as it is when the read gets there, which can be after a later change. Evict inactive caches
+  // before flushing revisions so reverting to an earlier revision refetches cleanly.
   queryClient.removeQueries({
     queryKey: thumbnailKey,
     type: 'inactive',
@@ -325,6 +371,15 @@ function receiveChange(change: Change): void {
     type: 'inactive',
     predicate: ({ queryKey }) => named.includes(queryKey[1] as PageId),
   })
+  // While a multi-page pipeline is actively committing off-screen pages, avoid
+  // mutating `projectKey` synchronously on every intermediate stage write
+  // (Detect/Recognize/Inpaint/Translate), which would re-render all `useProject()`
+  // consumers and trigger redundant GPU thumbnail renders. `scheduleProjectRefresh()`
+  // merges all buffered revisions within 500ms (and immediately on run end), while
+  // the shown page and any page mounted in Read mode update immediately.
+  if (affectsShownPage || affectsActiveReaderPage || !pipelineBusy) {
+    flushPendingPageRevisions()
+  }
   // A page's first read still under way may answer from before the change, and a refetch would
   // join it rather than start again, so it's dropped first.
   const stories = named.map((page) => [...pagesKey, page])

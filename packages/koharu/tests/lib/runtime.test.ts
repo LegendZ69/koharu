@@ -3,14 +3,24 @@ import { createElement, StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import Providers from '@/app/providers'
+import { Reader } from '@/components/editor/Reader'
 import { useExtensionChecker } from '@/components/start/ExtensionChecker'
-import { projectKey, queryClient, usePageStory, useProject, useProjects } from '@/lib/queries'
+import {
+  clearPendingPageRevisions,
+  projectKey,
+  queryClient,
+  usePageStory,
+  useProject,
+  useProjects,
+  type ProjectView,
+} from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import {
   commands,
   events,
   type Change,
   type Page,
+  type PageSummary,
   type Preferences,
   type ProjectSummary,
 } from '@koharu/ipc/protocol'
@@ -47,6 +57,7 @@ function desktop(open: () => string | null) {
 }
 
 beforeEach(() => {
+  clearPendingPageRevisions()
   handlers.clear()
   for (const name of Object.keys(events) as (keyof typeof events)[]) {
     vi.spyOn(events, name).mockImplementation(async (handler: (payload: never) => void) => {
@@ -340,6 +351,160 @@ describe('Tauri runtime', () => {
       queuedRecheck: false,
       actionBanner: null,
     })
+    view.unmount()
+  })
+
+  it('dynamically switches a visible Read mode page from original to translated as pipeline translation finishes', async () => {
+    const pages: PageSummary[] = [
+      {
+        id: 'p1',
+        size: { width: 800, height: 1200 },
+        background: { file: 'bg1', visible: true, region: null },
+        texts: 2,
+        translated: 2,
+      },
+      {
+        id: 'p2',
+        size: { width: 800, height: 1200 },
+        background: { file: 'bg2', visible: true, region: null },
+        texts: 3,
+        translated: 0,
+      },
+    ]
+    vi.spyOn(commands, 'getOpenProject').mockResolvedValue('Manga')
+    vi.spyOn(commands, 'getShownPage').mockResolvedValue('p1')
+    vi.spyOn(commands, 'query').mockImplementation(async (request) =>
+      request.query === 'get_project'
+        ? { id: 'manga', version: '1', pages: pages.map((page) => ({ ...page })), meta: {} }
+        : { steps: [], current: 0 },
+    )
+    vi.spyOn(commands, 'setViewport').mockResolvedValue(null)
+    vi.spyOn(commands, 'setOriginal').mockResolvedValue(null)
+    vi.spyOn(commands, 'show').mockResolvedValue(null)
+    const imageSpy = vi
+      .spyOn(commands, 'getPageImage')
+      .mockResolvedValue(new Uint8Array([0xff, 0xd8, 0xff]).buffer)
+    useKoharuStore.setState({ reading: true, readerLayout: 'continuous', jobs: {} })
+
+    const view = render(createElement(Providers, null, createElement(Reader)))
+    await waitFor(() => expect(imageSpy).toHaveBeenCalledWith('p2', false, expect.any(Number)))
+    imageSpy.mockClear()
+
+    // Pipeline starts translating p2 and p3 while p1 remains the shown page.
+    act(() => {
+      tell('pipeline', {
+        kind: 'queued',
+        run: 42,
+        steps: 4,
+        pages: ['p2', 'p3'],
+        stages: ['inpaint', 'translate'],
+        page_stages: { p2: ['inpaint', 'translate'], p3: ['inpaint', 'translate'] },
+      })
+    })
+    // While p2 awaits translation, Read mode shows its original scan rather than blank bubbles.
+    await waitFor(() => expect(imageSpy).toHaveBeenCalledWith('p2', true, expect.any(Number)))
+    imageSpy.mockClear()
+
+    // Inpaint commits on p2 while translate is still pending: no blank-bubble re-render happens.
+    act(() => {
+      tell('change', {
+        revision: 'rev-inpaint',
+        created: [],
+        layers: [],
+        history: { current: 1, steps: ['inpaint'] },
+        pages: { added: [], changed: ['p2'], removed: [], reordered: false },
+      } satisfies Change)
+    })
+    expect(imageSpy).not.toHaveBeenCalledWith('p2', false, expect.any(Number))
+
+    // Translate commits on p2 while the pipeline is still running for p3.
+    pages[1] = { ...pages[1], translated: 3 }
+    act(() => {
+      tell('change', {
+        revision: 'rev-translate',
+        created: [],
+        layers: [],
+        history: { current: 2, steps: ['inpaint', 'translate'] },
+        pages: { added: [], changed: ['p2'], removed: [], reordered: false },
+      } satisfies Change)
+      tell('pipeline', {
+        kind: 'finished',
+        run: 42,
+        page: 'p2',
+        stage: 'translate',
+        skipped: false,
+      })
+    })
+
+    // Revision is preserved (never dropped) and Read mode dynamically fetches the translated page.
+    await waitFor(() => expect(imageSpy).toHaveBeenCalledWith('p2', false, expect.any(Number)))
+    const project = queryClient.getQueryData<ProjectView | null>(projectKey)
+    expect(project?.revisions.p2).toBe('rev-translate')
+
+    useKoharuStore.setState({ reading: false, jobs: {} })
+    view.unmount()
+  })
+
+  it('preserves background page revisions across a running pipeline and flushes them on end', async () => {
+    vi.spyOn(commands, 'getOpenProject').mockResolvedValue('Manga')
+    vi.spyOn(commands, 'getShownPage').mockResolvedValue('p1')
+    vi.spyOn(commands, 'query').mockImplementation(async (request) =>
+      request.query === 'get_project'
+        ? {
+            id: 'manga',
+            version: '1',
+            pages: [
+              {
+                id: 'p1',
+                size: { width: 800, height: 1200 },
+                background: null,
+                texts: 1,
+                translated: 1,
+              },
+              {
+                id: 'p86',
+                size: { width: 800, height: 1200 },
+                background: null,
+                texts: 7,
+                translated: 7,
+              },
+            ],
+            meta: {},
+          }
+        : { steps: ['translate'], current: 1 },
+    )
+    const view = render(createElement(Providers, null, createElement(ProjectProbe)))
+    expect(await screen.findByText('Manga')).toBeInTheDocument()
+
+    act(() => {
+      tell('pipeline', {
+        kind: 'queued',
+        run: 99,
+        steps: 1,
+        pages: ['p86'],
+        stages: ['translate'],
+        page_stages: { p86: ['translate'] },
+      })
+      tell('change', {
+        revision: 'rev-86-translated',
+        created: [],
+        layers: [],
+        history: { current: 1, steps: ['translate'] },
+        pages: { added: [], changed: ['p86'], removed: [], reordered: false },
+      } satisfies Change)
+      tell('pipeline', {
+        kind: 'ended',
+        run: 99,
+        outcome: { kind: 'done' },
+      })
+    })
+
+    await waitFor(() =>
+      expect(queryClient.getQueryData<ProjectView | null>(projectKey)?.revisions.p86).toBe(
+        'rev-86-translated',
+      ),
+    )
+    useKoharuStore.setState({ jobs: {} })
     view.unmount()
   })
 })
