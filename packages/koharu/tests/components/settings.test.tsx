@@ -14,7 +14,12 @@ import {
   queryClient,
   vendorsKey,
 } from '@/lib/queries'
-import { DEFAULT_CANVAS_SETTINGS, DEFAULT_LIQUID_GLASS, useKoharuStore } from '@/lib/store'
+import {
+  DEFAULT_CANVAS_SETTINGS,
+  DEFAULT_HDR_ENABLED,
+  DEFAULT_LIQUID_GLASS,
+  useKoharuStore,
+} from '@/lib/store'
 import { commands, type Model, type Preferences } from '@koharu/ipc/protocol'
 import { TooltipProvider } from '@koharu/ui/components/tooltip'
 
@@ -665,6 +670,10 @@ describe('Appearance HDR & Dolby Vision detection and toggle', () => {
   beforeEach(() => {
     localStorage.clear()
     useKoharuStore.setState({ settingsOpen: true, settingsTab: 'appearance', hdrEnabled: true })
+  })
+
+  it('defaults HDR / Dolby Vision off to match Koharu sRGB and Apple EDR power docs', () => {
+    expect(DEFAULT_HDR_ENABLED).toBe(false)
   })
 
   it('displays detected HDR / Dolby Vision capabilities and toggles HDR output cleanly', async () => {

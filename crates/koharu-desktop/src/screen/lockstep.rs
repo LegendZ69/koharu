@@ -23,6 +23,9 @@ pub struct Lockstep {
     /// The canvas as the window last showed it, and where, in physical
     /// pixels.
     shown: Option<(wgpu::Texture, Rect)>,
+    /// Monotonic revision incremented whenever `shown` is redrawn, replaced,
+    /// moved, or cleared so the compositor knows when Layer 0 actually changed.
+    canvas_revision: u64,
 }
 
 impl Lockstep {
@@ -52,36 +55,59 @@ impl Lockstep {
     }
 
     /// The canvas as the window shows it at `viewport`'s corner, in physical
-    /// pixels: as before until the interface's frame lays it out anew. The
-    /// project closes before the interface leaves it, so a closed project's
-    /// page stays as long as the interface leaves it room.
+    /// pixels, together with its monotonic revision: as before until the
+    /// interface's frame lays it out anew. The project closes before the
+    /// interface leaves it, so a closed project's page stays as long as the
+    /// interface leaves it room.
     pub fn picture(
         &mut self,
         canvas: Option<&mut Canvas>,
         viewport: Rect,
-    ) -> Option<(&wgpu::Texture, Rect)> {
+    ) -> (Option<(&wgpu::Texture, Rect)>, u64) {
         if self.asked.is_none() {
             if viewport.is_zero_area() {
-                self.shown = None;
-            } else if let Some(canvas) = canvas {
-                if let Err(error) = canvas.draw() {
-                    tracing::error!("failed to draw the canvas: {error:#}");
+                if self.shown.take().is_some() {
+                    self.canvas_revision += 1;
                 }
-                self.shown = canvas.texture().map(|texture| {
+            } else if let Some(canvas) = canvas {
+                let mut redrew = false;
+                match canvas.draw() {
+                    Ok(Some(_)) => redrew = true,
+                    Ok(None) => {}
+                    Err(error) => tracing::error!("failed to draw the canvas: {error:#}"),
+                }
+                let next = canvas.texture().map(|texture| {
                     let size = (f64::from(texture.width()), f64::from(texture.height()));
                     (
                         texture.clone(),
                         Rect::from_origin_size(viewport.origin(), size),
                     )
                 });
+                let changed = redrew
+                    || match (&self.shown, &next) {
+                        (None, None) => false,
+                        (Some((old_tex, old_rect)), Some((new_tex, new_rect))) => {
+                            old_tex != new_tex || old_rect != new_rect
+                        }
+                        _ => true,
+                    };
+                if changed {
+                    self.canvas_revision += 1;
+                }
+                self.shown = next;
             }
         }
-        self.shown.as_ref().map(|(texture, rect)| (texture, *rect))
+        (
+            self.shown.as_ref().map(|(texture, rect)| (texture, *rect)),
+            self.canvas_revision,
+        )
     }
 
     /// Lets the canvas's picture go with the GPU it was on.
     pub fn lose(&mut self) {
-        self.shown = None;
+        if self.shown.take().is_some() {
+            self.canvas_revision += 1;
+        }
     }
 }
 

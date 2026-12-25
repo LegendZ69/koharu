@@ -444,10 +444,9 @@ html[data-native-glass='true'] header[data-borderless='true'] {
 }
 
 /* Transient elevated overlays (Layer 1B `NSGlassEffectContainerView`).
-   AppKit's Layer 1B `NSGlassEffectView` supplies the native Liquid Glass
-   specular rim, 3D elevation shadow, and canvas refraction; standard CSS
-   `backdrop-filter` + translucent veil cleanly frosts overlapping Layer 2
-   CEF controls (such as PageRail, ToolBar, or StartView cards). */
+   AppKit's Layer 1B `NSGlassEffectView` already provides native hardware Liquid
+   Glass blur, refraction, specular rim, and elevation shadow; omit redundant
+   Chromium `backdrop-filter` blur passes so CEF OSR doesn't double-blur. */
 html[data-native-glass='true'] [data-slot='popover-content'],
 html[data-native-glass='true'] [data-slot='dropdown-menu-content'],
 html[data-native-glass='true'] [data-slot='dropdown-menu-sub-content'],
@@ -463,7 +462,7 @@ html[data-native-glass='true'] [data-slot='toast'] {
   background-image: none;
   border-color: var(--glass-overlay-border);
   box-shadow: none;
-  backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: none;
 }
 
 /* Clear glass legibility over visually rich bright/dark artwork per Apple HIG. */

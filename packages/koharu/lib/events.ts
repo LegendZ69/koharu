@@ -1,7 +1,14 @@
 'use client'
 
 import { handleAnymexExtensionsChanged } from '@/components/start/ExtensionChecker'
-import { commands, events, type Change, type Loading, type PageId } from '@koharu/ipc/protocol'
+import {
+  commands,
+  events,
+  type Change,
+  type Loading,
+  type PageId,
+  type PipelineEvent,
+} from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
 import { useConversation } from './agent'
@@ -28,11 +35,55 @@ import {
   receiveCanvasSelection,
   receiveDownload,
   receivePickedColor,
-  receivePipeline,
+  receivePipelineBatch,
   receiveResources,
   receiveRuns,
   useKoharuStore,
 } from './store'
+
+/** Coalesces rapid non-terminal pipeline progress events (`started`, `finished`,
+ * `batch_started`, `batch_finished`) into one React/CEF update per window while
+ * flushing run lifecycle and error events immediately. */
+const PIPELINE_COALESCE_MS = 150
+let pendingPipelineEvents: PipelineEvent[] = []
+let pendingPipelineTimer: ReturnType<typeof setTimeout> | null = null
+
+function flushPipelineEvents(): void {
+  if (pendingPipelineTimer !== null) {
+    clearTimeout(pendingPipelineTimer)
+    pendingPipelineTimer = null
+  }
+  if (pendingPipelineEvents.length === 0) return
+  const batch = pendingPipelineEvents
+  pendingPipelineEvents = []
+  receivePipelineBatch(batch)
+}
+
+function clearPendingPipelineEvents(): void {
+  if (pendingPipelineTimer !== null) {
+    clearTimeout(pendingPipelineTimer)
+    pendingPipelineTimer = null
+  }
+  pendingPipelineEvents = []
+}
+
+function receivePipelineEvent(event: PipelineEvent): void {
+  pendingPipelineEvents.push(event)
+  const immediate =
+    event.kind === 'queued' ||
+    event.kind === 'ended' ||
+    event.kind === 'failed' ||
+    event.kind === 'stage_failed' ||
+    event.kind === 'stage_retried' ||
+    event.kind === 'stage_retrying'
+  if (immediate) {
+    flushPipelineEvents()
+    return
+  }
+  if (pendingPipelineTimer === null) {
+    pendingPipelineTimer = setTimeout(flushPipelineEvents, PIPELINE_COALESCE_MS)
+  }
+}
 
 /** Hears what the desktop tells for the interface's life, while `active` holds, which it doesn't
  * while React replays an effect: listening first, then reading the runs so far, so nothing told
@@ -69,7 +120,7 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.notice, (notice) =>
       toast.add({ type: 'info', title: i18n.t(`canvas.notice.${notice}`, { alt: altLabel }) }),
     ),
-    listen(events.pipeline, receivePipeline),
+    listen(events.pipeline, receivePipelineEvent),
     listen(events.download, receiveDownload),
     listen(events.chapter, receiveChapter),
     listen(events.stepPage, receiveStepPage),
@@ -158,6 +209,7 @@ function receiveProjects(): void {
  * selection starts again from the page shown, as those changes may have taken selected pages away. */
 function receiveProject(name: string | null): void {
   clearPendingProjectRefresh()
+  clearPendingPipelineEvents()
   const previous = queryClient.getQueryData<ProjectView | null>(projectKey)
   const store = useKoharuStore.getState()
   store.selectPages([])
@@ -216,18 +268,32 @@ function receiveChange(change: Change): void {
     selectLayers([])
   }
   const named = [...change.pages.added, ...change.pages.changed]
-  queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
-    project
-      ? {
-          ...project,
-          history: change.history,
-          revisions: {
-            ...project.revisions,
-            ...Object.fromEntries(named.map((page) => [page, change.revision])),
-          },
-        }
-      : project,
+  const structural =
+    change.pages.added.length > 0 || change.pages.removed.length > 0 || change.pages.reordered
+  const affectsShownPage = structural || (shownPage !== null && named.includes(shownPage))
+  const pipelineBusy = Object.values(useKoharuStore.getState().jobs).some(
+    (job) => job.state === 'running',
   )
+  // While a multi-page pipeline is actively committing background pages, avoid
+  // mutating `projectKey` synchronously on every intermediate stage write
+  // (Detect/Recognize/Inpaint/Translate), which would re-render all `useProject()`
+  // consumers and trigger 4× redundant GPU thumbnail / reader renders per page.
+  // `scheduleProjectRefresh()` coalesces those revisions and history updates
+  // cleanly within 500ms while the currently shown page still updates immediately.
+  if (affectsShownPage || !pipelineBusy) {
+    queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
+      project
+        ? {
+            ...project,
+            history: change.history,
+            revisions: {
+              ...project.revisions,
+              ...Object.fromEntries(named.map((page) => [page, change.revision])),
+            },
+          }
+        : project,
+    )
+  }
   // Undo and redo bring a revision back, but not always its thumbnail: the desktop draws the page
   // as it is when the read gets there, which can be after a later change.
   queryClient.removeQueries({
@@ -244,9 +310,6 @@ function receiveChange(change: Change): void {
   // join it rather than start again, so it's dropped first.
   const stories = named.map((page) => [...pagesKey, page])
   for (const queryKey of stories) void queryClient.cancelQueries({ queryKey, exact: true })
-  const structural =
-    change.pages.added.length > 0 || change.pages.removed.length > 0 || change.pages.reordered
-  const affectsShownPage = structural || (shownPage !== null && named.includes(shownPage))
   if (affectsShownPage) {
     clearPendingProjectRefresh()
     void refresh(projectKey, pageKey, ...stories).catch(() => undefined)

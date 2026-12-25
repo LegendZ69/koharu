@@ -554,7 +554,7 @@ impl Screen {
     /// Reads current display HDR / Dolby Vision / EDR capabilities and active state.
     pub async fn display_hdr(&self) -> DisplayHdrInfo {
         let Some(handle) = self.handle.get().cloned() else {
-            return hdr::detect(None, true, false);
+            return hdr::detect(None, false, false);
         };
         let label = self.label.clone();
         let (sender, receiver) = oneshot::channel();
@@ -562,19 +562,20 @@ impl Screen {
             .run_on_main_thread(move || {
                 let info = with(&label, |main| {
                     let info = main.current_display_hdr();
+                    main.hdr_supported = info.hdr_supported;
                     main.last_display_hdr = Some(info);
                     info
                 })
-                .unwrap_or_else(|| hdr::detect(None, true, false));
+                .unwrap_or_else(|| hdr::detect(None, false, false));
                 let _ = sender.send(info);
             })
             .is_err()
         {
-            return hdr::detect(None, true, false);
+            return hdr::detect(None, false, false);
         }
         receiver
             .await
-            .unwrap_or_else(|_| hdr::detect(None, true, false))
+            .unwrap_or_else(|_| hdr::detect(None, false, false))
     }
 
     /// Enables or disables HDR / Dolby Vision (EDR) compositing live for this window.
@@ -591,6 +592,7 @@ impl Screen {
                 let info = with(&label, |main| {
                     main.hdr_enabled = enabled;
                     let info = main.current_display_hdr();
+                    main.hdr_supported = info.hdr_supported;
                     main.last_display_hdr = Some(info);
                     main.request_redraw();
                     info
@@ -690,9 +692,16 @@ struct Main {
     /// Last reported `SystemGlass` snapshot for this window (to emit live updates on change).
     last_system_glass: Option<SystemGlass>,
     /// Whether HDR / Dolby Vision (EDR) output is enabled for this window.
+    /// Defaults to `false` to match Koharu's sRGB rendering docs and Apple's
+    /// official EDR power guidelines; opt-in via Settings -> Appearance.
     hdr_enabled: bool,
+    /// Cached display HDR capability refreshed on screen/monitor/toggle changes
+    /// so `present()` never invokes ObjC `NSScreen`/`AVPlayer` queries per frame.
+    hdr_supported: bool,
     /// Last reported `DisplayHdrInfo` snapshot for this window.
     last_display_hdr: Option<DisplayHdrInfo>,
+    /// Whether this window is currently hidden/occluded (`WindowEvent::Occluded`).
+    occluded: bool,
     /// Whether native traffic lights should remain visible.
     controls_visible: bool,
 }
@@ -890,6 +899,12 @@ impl Main {
     /// actually queries over the canvas viewport, avoiding main-thread Metal
     /// readback stalls during background repaints.
     fn take_shared(&mut self, type_: PaintElementType, info: &AcceleratedPaintInfo) -> Result<()> {
+        // Hidden/occluded windows pause CEF via `was_hidden(1)`; drop any
+        // late in-flight frames so they never stall the main thread on
+        // `wgpu::Device::poll(Wait)`.
+        if self.occluded {
+            return Ok(());
+        }
         // On a lost GPU, frames wait for the window to move to a new one.
         let Some(shared) = self.shared.as_mut().filter(|_| !self.gpu.lost()) else {
             return Ok(());
@@ -897,6 +912,7 @@ impl Main {
         let frame = shared.importer.take(&self.gpu, info)?;
         if type_ == PaintElementType::POPUP {
             self.painted.popup_frame = Some(frame);
+            self.painted.popup_seq += 1;
             return Ok(());
         }
         let number = self.lockstep.arrive();
@@ -1002,6 +1018,9 @@ impl Main {
     /// Composites the canvas and CEF's paint on the window, and answers the
     /// waiting captures with the same frame.
     fn present(&mut self, window: &Arc<dyn Window>) {
+        if self.occluded && self.captures.is_empty() {
+            return;
+        }
         let size = window.surface_size();
         // A minimized window has no surface to draw on; the restore's
         // resize draws again.
@@ -1065,13 +1084,18 @@ impl Main {
         {
             tracing::error!("failed to create the Liquid Glass UI overlay surface: {error:#}");
         }
-        let canvas = self.lockstep.picture(self.canvas.as_mut(), viewport);
-        let hdr_info = hdr::detect(
-            Some(window.as_ref()),
-            self.hdr_enabled,
-            compositor.supports_hdr(),
-        );
-        let want_hdr = self.hdr_enabled && hdr_info.hdr_supported;
+        let (canvas, canvas_revision) = self.lockstep.picture(self.canvas.as_mut(), viewport);
+        if self.last_display_hdr.is_none() {
+            let detected = hdr::detect(
+                Some(window.as_ref()),
+                self.hdr_enabled,
+                self.hdr_enabled && compositor.supports_hdr(),
+            );
+            self.hdr_supported = detected.hdr_supported;
+            self.last_display_hdr = Some(detected);
+        }
+        let want_hdr = self.hdr_enabled && self.hdr_supported;
+        let prev_hdr_active = compositor.hdr_active();
         if let Err(error) = compositor.present(
             &self.gpu,
             window.as_ref(),
@@ -1081,22 +1105,22 @@ impl Main {
             self.glass_tone,
             &mut self.painted,
             canvas,
+            canvas_revision,
             std::mem::take(&mut self.captures),
         ) {
             tracing::error!("failed to present the window: {error:#}");
             // The next frame makes the surface again, and draws what
             // `painted` still holds on it, as after a lost GPU.
             self.compositor = None;
-        } else {
+        } else if compositor.hdr_active() != prev_hdr_active {
             let live_hdr = hdr::detect(
                 Some(window.as_ref()),
                 self.hdr_enabled,
                 compositor.hdr_active(),
             );
-            if self.last_display_hdr != Some(live_hdr) {
-                self.last_display_hdr = Some(live_hdr);
-                events::DISPLAY_HDR.tell_window(&self.handle, &self.label, live_hdr);
-            }
+            self.hdr_supported = live_hdr.hdr_supported;
+            self.last_display_hdr = Some(live_hdr);
+            events::DISPLAY_HDR.tell_window(&self.handle, &self.label, live_hdr);
         }
     }
 }
@@ -1308,8 +1332,10 @@ pub fn open(
                 glass_regions: Vec::new(),
                 glass: NativeGlassHost::default(),
                 last_system_glass: None,
-                hdr_enabled: true,
+                hdr_enabled: false,
+                hdr_supported: false,
                 last_display_hdr: None,
+                occluded: false,
                 controls_visible: true,
             },
         );
@@ -1523,12 +1549,48 @@ pub fn on_window_event(app: &Arc<App>, label: &str, window: Arc<dyn Window>, eve
             change(label, Main::place);
             notify_display_hdr_if_changed(label);
         }
+        WindowEvent::Occluded(occluded) => {
+            let occluded = *occluded;
+            let host = with(label, |main| {
+                let changed = main.occluded != occluded;
+                main.occluded = occluded;
+                if !occluded && changed {
+                    main.request_redraw();
+                }
+                changed.then(|| main.host()).flatten()
+            })
+            .flatten();
+            if let Some(host) = host {
+                host.was_hidden(i32::from(occluded));
+                if !occluded {
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            }
+            app.window_occluded(label, occluded);
+        }
         WindowEvent::Focused(focused) => {
+            let mut revealed = false;
+            let host = with(label, |main| {
+                if *focused && main.occluded {
+                    main.occluded = false;
+                    revealed = true;
+                    main.request_redraw();
+                }
+                main.host()
+            })
+            .flatten();
             if *focused {
                 enable_ime(label, window.as_ref());
+                if revealed {
+                    app.window_occluded(label, false);
+                }
                 app.window_focused(label);
             }
-            if let Some(host) = with(label, |main| main.host()).flatten() {
+            if let Some(host) = host {
+                if revealed {
+                    host.was_hidden(0);
+                    host.invalidate(PaintElementType::VIEW);
+                }
                 host.set_focus(i32::from(*focused));
             }
         }
@@ -1626,6 +1688,7 @@ fn broadcast_display_hdr() {
                 .iter_mut()
                 .map(|(label, main)| {
                     let info = main.current_display_hdr();
+                    main.hdr_supported = info.hdr_supported;
                     main.last_display_hdr = Some(info);
                     main.request_redraw();
                     (main.handle.clone(), label.clone(), info)
@@ -1642,6 +1705,7 @@ fn broadcast_display_hdr() {
 fn notify_display_hdr_if_changed(label: &str) {
     let update = with(label, |main| {
         let info = main.current_display_hdr();
+        main.hdr_supported = info.hdr_supported;
         (main.last_display_hdr != Some(info)).then(|| {
             main.last_display_hdr = Some(info);
             main.request_redraw();

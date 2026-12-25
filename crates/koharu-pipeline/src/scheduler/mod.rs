@@ -326,13 +326,17 @@ impl Scheduler {
     }
 
     /// Global local-stage admission cap: exact `ahead()` when `parallel_stages`
-    /// is off (preserving upstream Koharu defaults & preset limits), or up to
-    /// 3 concurrent stage lanes (Detect / Recognize / Inpaint) stacked on top
-    /// of the active preset's `ahead()` limit when `parallel_stages` is on.
+    /// is off (preserving upstream Koharu defaults & preset limits). When
+    /// `parallel_stages` is on, allows at most 1 additional lane per distinct
+    /// secondary local stage (`ahead() + 2`, capped at 16) because local vision
+    /// stages still execute one call at a time on the single `koharu-pipeline-gpu`
+    /// thread (per `koharu-pipeline` docs); multiplying `ahead()` by 3 only
+    /// piled up decoded pages, CPU decode/fill contention, and multi-second GPU
+    /// queue waits.
     fn local_in_flight_cap(&self) -> usize {
         let ahead = self.ahead();
         if self.parallel_stages() {
-            ahead.saturating_mul(3).min(24)
+            ahead.saturating_add(2).min(16)
         } else {
             ahead
         }
@@ -1372,24 +1376,32 @@ impl Scheduler {
     /// Selects the next ready local `Mode::Batch` candidate fairly across all
     /// open projects. When `parallel_stages` is off, strictly honors upstream
     /// `AHEAD` and priority order; when on, distributes slots across distinct
-    /// ready stages (`Detect`, `Recognize`, `Inpaint`) so stages pipeline in
-    /// parallel up to `ahead()` per stage.
+    /// ready stages (`Detect`, `Recognize`, `Inpaint`) and beyond `ahead()`
+    /// admits only stages with zero active tasks so local vision work never
+    /// over-buffers decoded pages behind the single GPU thread.
     fn next_batch_candidate(&self, ready: &[Candidate]) -> Option<Candidate> {
         let parallel = self.parallel_stages();
-        let per_stage_cap = self.ahead();
-        if self.in_flight.total() >= self.local_in_flight_cap() {
+        let base_cap = self.ahead();
+        let total = self.in_flight.total();
+        if total >= self.local_in_flight_cap() {
             return None;
         }
         let in_flight = self.in_flight.batch_counts();
         let stage_counts = self.in_flight.stage_counts();
 
         if parallel {
+            let only_idle_stage = total >= base_cap;
             let mut best_per_project_stage: HashMap<(ProjectId, Stage), Candidate> = HashMap::new();
             for &candidate in ready
                 .iter()
                 .filter(|candidate| candidate.priority.mode == Mode::Batch)
             {
-                if stage_counts.get(&candidate.stage).copied().unwrap_or(0) >= per_stage_cap {
+                let active_for_stage = stage_counts.get(&candidate.stage).copied().unwrap_or(0);
+                if only_idle_stage {
+                    if active_for_stage > 0 {
+                        continue;
+                    }
+                } else if active_for_stage >= base_cap {
                     continue;
                 }
                 let project = self.runs[candidate.run].project;
@@ -2586,7 +2598,17 @@ mod tests {
             .expect("parallel mode must admit a different stage lane alongside 3 Detect slots");
         assert_ne!(picked.stage, Stage::Detect);
 
-        drop((s1, s2, s3));
+        // Once Recognize and Inpaint each hold one lane alongside the 3 Detect
+        // slots, total in-flight is capped at `AHEAD + 2` (5) so parallel_stages
+        // never over-buffers decoded pages behind the single vision GPU thread.
+        let s4 = scheduler.in_flight.acquire_batch(project, Stage::Recognize);
+        let s5 = scheduler.in_flight.acquire_batch(project, Stage::Inpaint);
+        assert!(
+            scheduler.next_batch_candidate(&ready).is_none(),
+            "parallel mode must cap local GPU lanes at AHEAD + 2 without duplicate stage pileup"
+        );
+
+        drop((s1, s2, s3, s4, s5));
         gpu.shutdown();
         Ok(())
     }

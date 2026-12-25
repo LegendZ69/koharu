@@ -45,6 +45,7 @@ import {
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
 import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
 import {
+  jobHasHaltedStage,
   pipelineStages,
   resumePlanForJobs,
   retryPlanForJobs,
@@ -129,17 +130,37 @@ export function TitleBar() {
   }
   const readerBorderless = useKoharuStore((state) => state.readerBorderless)
   const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
-  const jobs = useKoharuStore((state) => state.jobs)
+  // Narrow primitive signature so normal per-page pipeline progress events do
+  // not re-render the entire menubar on every stage tick.
+  const jobsMenuKey = useKoharuStore((state) => {
+    let running = 0
+    let stopped = ''
+    let retryable = ''
+    for (const job of Object.values(state.jobs)) {
+      if (job.state === 'running') {
+        running += 1
+        if (jobHasHaltedStage(job)) {
+          retryable += `${job.id}:${job.failed.length}:${job.haltedSteps},`
+        }
+      } else if (job.state === 'stopped') {
+        stopped += `${job.id}:${job.completed}/${job.total},`
+      } else if (job.state === 'failed') {
+        retryable += `${job.id}:${job.failed.length},`
+      }
+    }
+    return `${running}|${stopped}|${retryable}`
+  })
   const fitWidth = useKoharuStore((state) => Boolean(state.camera?.fit_width))
-  const activeRuns = Object.values(jobs).filter((job) => job.state === 'running')
-  const retryPlan = useMemo(
-    () => retryPlanForJobs(Object.values(jobs), new Set((project?.pages ?? []).map((p) => p.id))),
-    [jobs, project?.pages],
-  )
-  const resumePlan = useMemo(
-    () => resumePlanForJobs(Object.values(jobs), new Set((project?.pages ?? []).map((p) => p.id))),
-    [jobs, project?.pages],
-  )
+  const hasActiveRuns = !jobsMenuKey.startsWith('0|')
+  const { retryPlan, resumePlan } = useMemo(() => {
+    void jobsMenuKey
+    const allJobs = Object.values(useKoharuStore.getState().jobs)
+    const validPageIds = new Set((project?.pages ?? []).map((p) => p.id))
+    return {
+      retryPlan: retryPlanForJobs(allJobs, validPageIds),
+      resumePlan: resumePlanForJobs(allJobs, validPageIds),
+    }
+  }, [jobsMenuKey, project?.pages])
   const untranslatedPages = untranslatedPageIds(pages, pipelineStages)
   const selectedBlocks = (page?.layers ?? [])
     .flatMap(function flatten(layer: Layer): Layer[] {
@@ -515,8 +536,9 @@ export function TitleBar() {
                 disabled={resumePlan.runIds.length === 0}
                 onClick={() => {
                   const pageIds = new Set((project?.pages ?? []).map((p) => p.id))
+                  const currentJobs = useKoharuStore.getState().jobs
                   for (const id of resumePlan.runIds) {
-                    const job = jobs[String(id)]
+                    const job = currentJobs[String(id)]
                     const plan = job ? resumePlanForJobs([job], pageIds) : resumePlan
                     resumePipelineRun(id, { pages: plan.pages, stages: plan.stages })
                   }
@@ -533,7 +555,7 @@ export function TitleBar() {
                 {t('menu.retryFailed', { count: retryPlan.pages.length })}
               </MenubarItem>
               <MenubarItem
-                disabled={activeRuns.length === 0}
+                disabled={!hasActiveRuns}
                 variant='destructive'
                 onClick={() => send(commands.stopPipeline, null)}
               >

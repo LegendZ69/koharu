@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -70,6 +70,10 @@ pub struct App {
     workspaces: Mutex<HashMap<String, Arc<Workspace>>>,
     /// Label of the most recently focused editor window.
     focused: Mutex<String>,
+    /// Labels of windows currently hidden/occluded (`WindowEvent::Occluded(true)`).
+    occluded_windows: Mutex<HashSet<String>>,
+    /// Number of currently active pipeline runs across all windows.
+    active_runs: Arc<AtomicUsize>,
     /// Counter for secondary window labels (`workspace-1`, `workspace-2`, ...).
     next_window: AtomicU64,
     /// Held while it opens what the system asked, one request at a time.
@@ -155,6 +159,8 @@ impl App {
             resources,
             workspaces: Mutex::new(workspaces),
             focused: Mutex::new(screen::MAIN.to_owned()),
+            occluded_windows: Mutex::new(HashSet::new()),
+            active_runs: Arc::new(AtomicUsize::new(0)),
             next_window: AtomicU64::new(1),
             opening: Mutex::new(()),
             handle: OnceLock::new(),
@@ -301,8 +307,8 @@ impl App {
         let _ = self.handle.set(handle);
         let app = Arc::clone(self);
         let mut runs = self.pipeline.events();
-        let active_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let active_runs_poll = Arc::clone(&active_runs);
+        let active_runs = Arc::clone(&self.active_runs);
+        let active_runs_poll = Arc::clone(&self.active_runs);
         tauri::async_runtime::spawn(async move {
             loop {
                 match runs.recv().await {
@@ -314,11 +320,16 @@ impl App {
                                 }
                             }
                             PipelineEvent::Ended { .. } => {
-                                let _ = active_runs.try_update(
+                                let prev = active_runs.fetch_update(
                                     Ordering::Relaxed,
                                     Ordering::Relaxed,
                                     |n| Some(n.saturating_sub(1)),
                                 );
+                                // Refresh visible start views once the last active
+                                // pipeline finishes so progress counts settle promptly.
+                                if matches!(prev, Ok(1)) && app.has_visible_start_view_window() {
+                                    app.projects_dirty.notify_one();
+                                }
                             }
                             _ => {}
                         }
@@ -340,20 +351,23 @@ impl App {
             let mut forced_refresh = true;
             loop {
                 let busy = active_runs_poll.load(Ordering::Relaxed) > 0;
-                let models = app.loaded_models();
-                let col = Arc::clone(&collector);
-                if let Ok(snapshot) =
-                    tokio::task::spawn_blocking(move || col.lock().collect(models)).await
-                {
-                    app.resources.update(snapshot.clone());
-                    let should_emit = forced_refresh
-                        || busy
-                        || last_emitted
+                let targets = app.visible_editor_windows();
+                if forced_refresh || busy || !targets.is_empty() {
+                    let models = app.loaded_models();
+                    let col = Arc::clone(&collector);
+                    if let Ok(snapshot) =
+                        tokio::task::spawn_blocking(move || col.lock().collect(models)).await
+                    {
+                        app.resources.update(snapshot.clone());
+                        let changed = last_emitted
                             .as_ref()
                             .is_none_or(|prev| !prev.visually_equal(&snapshot));
-                    if should_emit {
-                        last_emitted = Some(snapshot.clone());
-                        app.emit(events::RESOURCES, snapshot);
+                        if !targets.is_empty() && (forced_refresh || changed) {
+                            last_emitted = Some(snapshot.clone());
+                            for label in targets {
+                                app.emit_to(&label, events::RESOURCES, snapshot.clone());
+                            }
+                        }
                     }
                 }
                 let interval = if busy {
@@ -387,7 +401,7 @@ impl App {
         let watch_app = Arc::clone(self);
         let dirty = Arc::clone(&self.projects_dirty);
         match self.library.watch(move || {
-            if watch_app.has_start_view_window() {
+            if watch_app.has_visible_start_view_window() {
                 dirty.notify_one();
             }
         }) {
@@ -399,25 +413,42 @@ impl App {
             }
         }
         let dirty = Arc::clone(&self.projects_dirty);
+        let active_runs_projects = Arc::clone(&self.active_runs);
         tauri::async_runtime::spawn(async move {
-            const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
-            const MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+            const IDLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+            const IDLE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(1200);
+            const BUSY_THROTTLE: std::time::Duration = std::time::Duration::from_secs(5);
+            let mut last_emit = tokio::time::Instant::now()
+                .checked_sub(BUSY_THROTTLE)
+                .unwrap_or_else(tokio::time::Instant::now);
             loop {
                 dirty.notified().await;
-                let deadline = tokio::time::Instant::now() + MAX_WAIT;
-                loop {
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        break;
+                let busy = active_runs_projects.load(Ordering::Relaxed) > 0;
+                if busy {
+                    let elapsed = last_emit.elapsed();
+                    if elapsed < BUSY_THROTTLE {
+                        tokio::time::sleep(BUSY_THROTTLE - elapsed).await;
                     }
-                    let wait = DEBOUNCE.min(deadline - now);
-                    match tokio::time::timeout(wait, dirty.notified()).await {
-                        Ok(()) => continue,
-                        Err(_) => break,
+                } else {
+                    let deadline = tokio::time::Instant::now() + IDLE_MAX_WAIT;
+                    loop {
+                        let now = tokio::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let wait = IDLE_DEBOUNCE.min(deadline - now);
+                        match tokio::time::timeout(wait, dirty.notified()).await {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
                     }
                 }
-                if app.has_start_view_window() {
-                    app.emit(events::PROJECTS, ());
+                let start_views = app.visible_start_view_windows();
+                if !start_views.is_empty() {
+                    last_emit = tokio::time::Instant::now();
+                    for label in start_views {
+                        app.emit_to(&label, events::PROJECTS, ());
+                    }
                 }
             }
         });
@@ -521,10 +552,64 @@ impl App {
         }
     }
 
-    /// Whether any open window is currently showing the start screen (no open project).
-    pub fn has_start_view_window(&self) -> bool {
+    /// Visible (non-occluded) windows currently showing the start screen.
+    pub fn visible_start_view_windows(&self) -> Vec<String> {
+        let occluded = self.occluded_windows.lock().clone();
         let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
-        workspaces.into_iter().any(|ws| ws.project.lock().is_none())
+        workspaces
+            .into_iter()
+            .filter(|ws| !occluded.contains(&ws.label) && ws.project.lock().is_none())
+            .map(|ws| ws.label.clone())
+            .collect()
+    }
+
+    /// Whether any visible (non-occluded) window is showing the start screen.
+    pub fn has_visible_start_view_window(&self) -> bool {
+        !self.visible_start_view_windows().is_empty()
+    }
+
+    /// Visible (non-occluded) windows currently holding an open project (where
+    /// the Editor's ResourceMonitor is mounted).
+    pub fn visible_editor_windows(&self) -> Vec<String> {
+        let occluded = self.occluded_windows.lock().clone();
+        let workspaces: Vec<Arc<Workspace>> = self.workspaces.lock().values().cloned().collect();
+        workspaces
+            .into_iter()
+            .filter(|ws| !occluded.contains(&ws.label) && ws.project.lock().is_some())
+            .map(|ws| ws.label.clone())
+            .collect()
+    }
+
+    /// Tracks OS window occlusion (`WindowEvent::Occluded`) so background/hidden
+    /// windows skip redundant resource and project-list broadcasts, and refreshes
+    /// them once revealed.
+    pub fn window_occluded(&self, label: &str, occluded: bool) {
+        let changed = {
+            let mut set = self.occluded_windows.lock();
+            if occluded {
+                set.insert(label.to_owned())
+            } else {
+                set.remove(label)
+            }
+        };
+        if !occluded && changed {
+            let on_start_view = self
+                .workspaces
+                .lock()
+                .get(label)
+                .cloned()
+                .map(|ws| ws.project.lock().is_none());
+            match on_start_view {
+                Some(true) => self.emit_to(label, events::PROJECTS, ()),
+                Some(false) => {
+                    let snapshot = self.system_resources();
+                    if snapshot.updated_at_ms > 0 {
+                        self.emit_to(label, events::RESOURCES, snapshot);
+                    }
+                }
+                None => {}
+            }
+        }
     }
 
     /// Called when window `label` gains focus.
@@ -545,6 +630,7 @@ impl App {
     /// Called when window `label` is destroyed.
     pub fn window_closed(&self, label: &str) {
         self.close(label);
+        self.occluded_windows.lock().remove(label);
         self.workspaces.lock().remove(label);
         self.sync_mcp();
     }

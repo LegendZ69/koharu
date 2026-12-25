@@ -74,7 +74,7 @@ export type ReaderFit = 'width' | 'window'
 export const pipelineStages: readonly Stage[] = ['detect', 'recognize', 'inpaint', 'translate']
 
 export const DEFAULT_LIQUID_GLASS: GlassStyle = 'regular'
-export const DEFAULT_HDR_ENABLED = true
+export const DEFAULT_HDR_ENABLED = false
 
 export const DEFAULT_CANVAS_SETTINGS = {
   rulers: false,
@@ -743,6 +743,21 @@ export function receivePipeline(event: PipelineEvent): void {
   useKoharuStore.setState((state) => ({
     jobs: { ...state.jobs, [String(event.run)]: fold(state.jobs[String(event.run)], event) },
   }))
+}
+
+/** Folds a coalesced burst of pipeline events in a single Zustand store commit,
+ * preventing rapid per-page stage events from triggering redundant React renders
+ * and CEF repaints during large multi-page runs. */
+export function receivePipelineBatch(events: readonly PipelineEvent[]): void {
+  if (events.length === 0) return
+  useKoharuStore.setState((state) => {
+    const jobs = { ...state.jobs }
+    for (const event of events) {
+      const key = String(event.run)
+      jobs[key] = fold(jobs[key], event)
+    }
+    return { jobs }
+  })
 }
 
 /** `job` with a page a stage failed on, which shows once the run ends. */

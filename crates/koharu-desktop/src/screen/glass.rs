@@ -393,7 +393,8 @@ mod macos {
         installed: Option<InstalledLayers>,
         applied_style: Option<GlassStyle>,
         applied_tone: Option<GlassTone>,
-        applied_regions: Vec<GlassRegion>,
+        applied_chrome_regions: Vec<GlassRegion>,
+        applied_overlay_regions: Vec<GlassRegion>,
     }
 
     impl NativeGlassHost {
@@ -481,16 +482,15 @@ mod macos {
             regions: &[GlassRegion],
         ) -> bool {
             let active = available!(macos = 26.0) && style.is_enabled();
-            let unchanged = self.applied_style == Some(style)
-                && self.applied_tone == Some(tone)
-                && (!active || (self.installed.is_some() && self.applied_regions == regions));
-            if unchanged {
-                return active;
-            }
-
-            apply_window_background(window, tone);
-
+            let style_changed = self.applied_style != Some(style);
+            let tone_changed = self.applied_tone != Some(tone);
             if !active {
+                if !style_changed && !tone_changed {
+                    return false;
+                }
+                if tone_changed {
+                    apply_window_background(window, tone);
+                }
                 if let Some(installed) = &self.installed {
                     installed.chrome.hide_all();
                     installed.overlay.hide_all();
@@ -499,8 +499,35 @@ mod macos {
                 }
                 self.applied_style = Some(style);
                 self.applied_tone = Some(tone);
-                self.applied_regions.clear();
+                self.applied_chrome_regions.clear();
+                self.applied_overlay_regions.clear();
                 return false;
+            }
+
+            let chrome_changed = style_changed
+                || self.installed.is_none()
+                || !regions_eq(
+                    &self.applied_chrome_regions,
+                    regions
+                        .iter()
+                        .copied()
+                        .filter(|region| region.layer == GlassLayer::Chrome),
+                );
+            let overlay_changed = style_changed
+                || self.installed.is_none()
+                || !regions_eq(
+                    &self.applied_overlay_regions,
+                    regions
+                        .iter()
+                        .copied()
+                        .filter(|region| region.layer == GlassLayer::Overlay),
+                );
+            if !tone_changed && !chrome_changed && !overlay_changed {
+                return true;
+            }
+
+            if tone_changed {
+                apply_window_background(window, tone);
             }
 
             if self.ensure_installed(window).is_none() {
@@ -510,29 +537,39 @@ mod macos {
                 return false;
             };
             if let Some(installed) = &mut self.installed {
-                installed.glass_host.setHidden(false);
-                installed.ui_overlay_view.setHidden(false);
-                installed.chrome.sync(
-                    mtm,
-                    style,
-                    regions
-                        .iter()
-                        .copied()
-                        .filter(|region| region.layer == GlassLayer::Chrome),
-                );
-                installed.overlay.sync(
-                    mtm,
-                    style,
-                    regions
-                        .iter()
-                        .copied()
-                        .filter(|region| region.layer == GlassLayer::Overlay),
-                );
+                if style_changed {
+                    installed.glass_host.setHidden(false);
+                    installed.ui_overlay_view.setHidden(false);
+                }
+                if chrome_changed {
+                    self.applied_chrome_regions.clear();
+                    self.applied_chrome_regions.extend(
+                        regions
+                            .iter()
+                            .copied()
+                            .filter(|region| region.layer == GlassLayer::Chrome),
+                    );
+                    installed
+                        .chrome
+                        .sync(mtm, style, self.applied_chrome_regions.iter().copied());
+                }
+                if overlay_changed {
+                    self.applied_overlay_regions.clear();
+                    self.applied_overlay_regions.extend(
+                        regions
+                            .iter()
+                            .copied()
+                            .filter(|region| region.layer == GlassLayer::Overlay),
+                    );
+                    installed.overlay.sync(
+                        mtm,
+                        style,
+                        self.applied_overlay_regions.iter().copied(),
+                    );
+                }
             }
             self.applied_style = Some(style);
             self.applied_tone = Some(tone);
-            self.applied_regions.clear();
-            self.applied_regions.extend_from_slice(regions);
             true
         }
 
@@ -544,8 +581,19 @@ mod macos {
             }
             self.applied_style = None;
             self.applied_tone = None;
-            self.applied_regions.clear();
+            self.applied_chrome_regions.clear();
+            self.applied_overlay_regions.clear();
         }
+    }
+
+    fn regions_eq(current: &[GlassRegion], next: impl Iterator<Item = GlassRegion>) -> bool {
+        let mut iter = next;
+        for region in current {
+            if iter.next().as_ref() != Some(region) {
+                return false;
+            }
+        }
+        iter.next().is_none()
     }
 
     fn appkit_handle(view: &PassThroughView) -> RawWindowHandle {

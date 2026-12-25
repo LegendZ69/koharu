@@ -47,6 +47,13 @@ function normalizeGlassStyle(style: GlassStyle | string): GlassStyle {
 }
 
 function visibleCornerRadius(element: Element): number | null {
+  const hasCheckVisibility = typeof element.checkVisibility === 'function'
+  if (
+    hasCheckVisibility &&
+    !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+  ) {
+    return null
+  }
   const style = getComputedStyle(element)
   if (
     style.display === 'none' ||
@@ -55,17 +62,19 @@ function visibleCornerRadius(element: Element): number | null {
   ) {
     return null
   }
-  let parent = element.parentElement
-  for (let depth = 0; depth < 3 && parent; depth += 1) {
-    const parentStyle = getComputedStyle(parent)
-    if (
-      parentStyle.display === 'none' ||
-      parentStyle.visibility === 'hidden' ||
-      Number.parseFloat(parentStyle.opacity) <= 0.01
-    ) {
-      return null
+  if (!hasCheckVisibility) {
+    let parent = element.parentElement
+    for (let depth = 0; depth < 3 && parent; depth += 1) {
+      const parentStyle = getComputedStyle(parent)
+      if (
+        parentStyle.display === 'none' ||
+        parentStyle.visibility === 'hidden' ||
+        Number.parseFloat(parentStyle.opacity) <= 0.01
+      ) {
+        return null
+      }
+      parent = parent.parentElement
     }
-    parent = parent.parentElement
   }
   const parsed = Number.parseFloat(style.borderTopLeftRadius)
   return Number.isFinite(parsed) ? parsed : 12
@@ -99,10 +108,10 @@ function regionRole(element: Element): {
 function measureGlassRegions(nodes: Iterable<Element>): GlassRegion[] {
   const regions: GlassRegion[] = []
   for (const node of nodes) {
-    const rawRadius = visibleCornerRadius(node)
-    if (rawRadius === null) continue
     const rect = node.getBoundingClientRect()
     if (rect.width < 2 || rect.height < 2) continue
+    const rawRadius = visibleCornerRadius(node)
+    if (rawRadius === null) continue
     const maxRadius = Math.min(rect.width, rect.height) * 0.5
     const radius = Math.min(Math.max(rawRadius, 0), maxRadius)
     const role = regionRole(node)
@@ -251,19 +260,22 @@ export function LiquidGlassBridge() {
           const target = record.target
           if (!(target instanceof Element)) continue
           if (observed.has(target) || target.matches(GLASS_SURFACE_SELECTOR)) return true
-          for (const element of observed) {
-            if (target.contains(element)) return true
+          // Only walk ancestors for visibility/layout attributes, skipping routine
+          // style/class updates on unrelated leaf nodes (progress bars, badges, etc.).
+          if (target.childElementCount > 0) {
+            for (const element of observed) {
+              if (target.contains(element)) return true
+            }
           }
           continue
         }
         for (const list of [record.addedNodes, record.removedNodes]) {
           for (const node of list) {
             if (!(node instanceof Element)) continue
-            if (
-              observed.has(node) ||
-              node.matches(GLASS_SURFACE_SELECTOR) ||
-              node.querySelector(GLASS_SURFACE_SELECTOR) !== null
-            ) {
+            if (observed.has(node) || node.matches(GLASS_SURFACE_SELECTOR)) {
+              return true
+            }
+            if (node.childElementCount > 0 && node.querySelector(GLASS_SURFACE_SELECTOR) !== null) {
               return true
             }
           }
@@ -292,14 +304,12 @@ export function LiquidGlassBridge() {
       ],
     })
     window.addEventListener('resize', schedule)
-    window.addEventListener('scroll', schedule, true)
 
     return () => {
       if (raf !== 0) window.cancelAnimationFrame(raf)
       mutationObserver.disconnect()
       resizeObserver.disconnect()
       window.removeEventListener('resize', schedule)
-      window.removeEventListener('scroll', schedule, true)
     }
   }, [nativeGlassActive])
 

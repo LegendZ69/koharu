@@ -65,9 +65,38 @@ const READER_ACTIVITY_REACH = 80
 type TelemetryTab = 'stages' | 'batches' | 'pages'
 
 /** Shared 1-second clock so StatusBar and ActivityCenter update in the same
- * React commit and CEF frame while a run is active, with zero idle timers. */
+ * React commit and CEF frame while a run is active, pausing automatically when
+ * the document is hidden/occluded so background windows never wake or repaint. */
 const clockListeners = new Set<(now: number) => void>()
 let clockTimer: ReturnType<typeof setInterval> | null = null
+let visibilityBound = false
+
+function startClockTimer() {
+  if (clockTimer !== null || clockListeners.size === 0) return
+  if (typeof document !== 'undefined' && document.hidden) return
+  clockTimer = setInterval(() => {
+    const tick = Date.now()
+    for (const notify of clockListeners) notify(tick)
+  }, 1000)
+}
+
+function stopClockTimer() {
+  if (clockTimer !== null) {
+    clearInterval(clockTimer)
+    clockTimer = null
+  }
+}
+
+function handleClockVisibilityChange() {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    stopClockTimer()
+  } else if (clockListeners.size > 0) {
+    const tick = Date.now()
+    for (const notify of clockListeners) notify(tick)
+    startClockTimer()
+  }
+}
 
 export function useRunningClock(active: boolean): number {
   const [now, setNow] = useState(() => Date.now())
@@ -76,17 +105,19 @@ export function useRunningClock(active: boolean): number {
     setNow(Date.now())
     const listener = (tick: number) => setNow(tick)
     clockListeners.add(listener)
-    if (clockTimer === null) {
-      clockTimer = setInterval(() => {
-        const tick = Date.now()
-        for (const notify of clockListeners) notify(tick)
-      }, 1000)
+    if (!visibilityBound && typeof document !== 'undefined') {
+      visibilityBound = true
+      document.addEventListener('visibilitychange', handleClockVisibilityChange)
     }
+    startClockTimer()
     return () => {
       clockListeners.delete(listener)
-      if (clockListeners.size === 0 && clockTimer !== null) {
-        clearInterval(clockTimer)
-        clockTimer = null
+      if (clockListeners.size === 0) {
+        stopClockTimer()
+        if (visibilityBound && typeof document !== 'undefined') {
+          visibilityBound = false
+          document.removeEventListener('visibilitychange', handleClockVisibilityChange)
+        }
       }
     }
   }, [active])

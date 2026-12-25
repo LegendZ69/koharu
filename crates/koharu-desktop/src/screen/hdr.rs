@@ -58,23 +58,21 @@ mod macos {
 
     /// Queries `+[AVPlayer eligibleForHDRPlayback]` dynamically so Koharu doesn't
     /// hard-link AVFoundation while still getting Apple's authoritative macOS
-    /// HDR10 / HLG / Dolby Vision hardware eligibility check.
+    /// HDR10 / HLG / Dolby Vision hardware eligibility check. Cached once per
+    /// process because hardware HDR decoder eligibility does not change per frame.
     fn avplayer_eligible_for_hdr() -> Option<bool> {
-        static LOADED: OnceLock<()> = OnceLock::new();
-        LOADED.get_or_init(|| unsafe {
+        static ELIGIBLE: OnceLock<Option<bool>> = OnceLock::new();
+        *ELIGIBLE.get_or_init(|| unsafe {
             let path = c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation";
             libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-        });
-        let cls = AnyClass::get(c"AVPlayer")?;
-        // SAFETY: `eligibleForHDRPlayback` is a public class property on AVPlayer (macOS 10.15+).
-        unsafe {
+            let cls = AnyClass::get(c"AVPlayer")?;
             let responds: bool = msg_send![cls, respondsToSelector: sel!(eligibleForHDRPlayback)];
             if !responds {
                 return None;
             }
             let eligible: bool = msg_send![cls, eligibleForHDRPlayback];
             Some(eligible)
-        }
+        })
     }
 
     fn screen_for(

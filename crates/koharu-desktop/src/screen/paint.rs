@@ -67,6 +67,9 @@ pub struct Painted {
     /// Which of the page's frames shows, counted from the first CEF
     /// painted.
     pub frame: u64,
+    /// Monotonic counter incremented whenever the popup changes (paint, hide,
+    /// or move) so the compositor detects popup-only UI updates cleanly.
+    pub popup_seq: u64,
 }
 
 impl Painted {
@@ -245,6 +248,7 @@ wrap_render_handler! {
                     main.painted.popup = None;
                     main.painted.popup_frame = None;
                     main.painted.popup_origin = None;
+                    main.painted.popup_seq += 1;
                 });
                 self.view.request_redraw();
             }
@@ -257,7 +261,12 @@ wrap_render_handler! {
                 (f64::from(rect.x) * scale).round() as i32,
                 (f64::from(rect.y) * scale).round() as i32,
             );
-            with(&self.label, |main| main.painted.popup_origin = Some(origin));
+            with(&self.label, |main| {
+                if main.painted.popup_origin != Some(origin) {
+                    main.painted.popup_origin = Some(origin);
+                    main.painted.popup_seq += 1;
+                }
+            });
         }
 
         fn on_paint(
@@ -283,6 +292,7 @@ wrap_render_handler! {
             let dirty = dirty_rects.unwrap_or_default();
             with(&self.label, |main| {
                 let slot = if type_ == PaintElementType::POPUP {
+                    main.painted.popup_seq += 1;
                     &mut main.painted.popup
                 } else {
                     // Shown as it arrives.

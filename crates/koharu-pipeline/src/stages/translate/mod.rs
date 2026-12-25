@@ -37,7 +37,6 @@ use koharu_llm::{
     },
 };
 use koharu_scene::{Block, LayerId, Op, PageId, Project};
-use rayon::prelude::*;
 use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::{Value, json};
@@ -241,20 +240,12 @@ pub(crate) async fn translate(
     let (vision, target) = (translator.vision, translator.target.clone());
     let (loaded, skipped): (Vec<(Member, Page)>, Vec<Member>) =
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let results: Vec<(Member, Option<Page>)> = members
-                .into_par_iter()
-                .map(|member| {
-                    let _span =
-                        info_span!("read", stage = %Stage::Translate, page = member.index + 1)
-                            .entered();
-                    let read = page(&member, vision, &target)?;
-                    Ok((member, read))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut out = Vec::with_capacity(results.len());
+            let mut out = Vec::with_capacity(members.len());
             let mut skipped = Vec::new();
-            for (member, read) in results {
-                match read {
+            for member in members {
+                let _span = info_span!("read", stage = %Stage::Translate, page = member.index + 1)
+                    .entered();
+                match page(&member, vision, &target)? {
                     Some(page) => out.push((member, page)),
                     None => skipped.push(member),
                 }

@@ -111,6 +111,32 @@ struct OverlaySurface {
     config: wgpu::SurfaceConfiguration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BaseSignature {
+    size: (u32, u32),
+    tone: GlassTone,
+    hdr_active: bool,
+    canvas_revision: u64,
+    canvas_rect: Option<[u64; 4]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UiSignature {
+    size: (u32, u32),
+    frame: u64,
+    popup_seq: u64,
+    popup_origin: Option<(i32, i32)>,
+}
+
+fn rect_bits(rect: Rect) -> [u64; 4] {
+    [
+        rect.x0.to_bits(),
+        rect.y0.to_bits(),
+        rect.x1.to_bits(),
+        rect.y1.to_bits(),
+    ]
+}
+
 pub struct Compositor {
     surface: wgpu::Surface<'static>,
     /// Layer 2 transparent Metal surface above AppKit's `NSGlassEffectContainerView`s
@@ -123,6 +149,9 @@ pub struct Compositor {
     sdr_format: wgpu::TextureFormat,
     supports_hdr_surface: bool,
     hdr_active: bool,
+    was_split: bool,
+    presented_base: Option<BaseSignature>,
+    presented_ui: Option<UiSignature>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The canvas, which covers its viewport (SDR).
@@ -321,6 +350,9 @@ impl Compositor {
             sdr_format: format,
             supports_hdr_surface,
             hdr_active: false,
+            was_split: false,
+            presented_base: None,
+            presented_ui: None,
             layout,
             sampler,
             opaque,
@@ -393,6 +425,12 @@ impl Compositor {
 
     /// Draws a frame of the window's `size`, from CEF's latest paints and
     /// the canvas's texture in its viewport, and answers `captures` with it.
+    ///
+    /// In 3-layer native Liquid Glass mode, Layer 0 (`surface`, backing tone +
+    /// canvas) and Layer 2 (`overlay`, CEF UI + popup) track dirty signatures
+    /// independently so CEF-only UI updates do not re-present Layer 0 or force
+    /// macOS WindowServer to recompute `NSGlassEffectView` refraction passes,
+    /// and canvas-only pans/zooms do not re-present Layer 2.
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
@@ -404,9 +442,15 @@ impl Compositor {
         tone: GlassTone,
         painted: &mut Painted,
         canvas: Option<(&wgpu::Texture, Rect)>,
+        canvas_revision: u64,
         captures: Vec<oneshot::Sender<RgbaImage>>,
     ) -> Result<()> {
         let split_layers = native_glass && self.overlay.is_some();
+        if split_layers != self.was_split {
+            self.was_split = split_layers;
+            self.presented_base = None;
+            self.presented_ui = None;
+        }
         let next_hdr = want_hdr && self.supports_hdr_surface;
         let next_format = if next_hdr {
             wgpu::TextureFormat::Rgba16Float
@@ -419,6 +463,10 @@ impl Compositor {
             (self.config.width, self.config.height) = size;
             self.config.format = next_format;
             self.hdr_active = next_hdr;
+            self.presented_base = None;
+            if !split_layers {
+                self.presented_ui = None;
+            }
             #[cfg(target_os = "linux")]
             if let Some(child) = &self.child {
                 child.resize(size)?;
@@ -426,62 +474,76 @@ impl Compositor {
             self.configure(gpu)?;
             super::hdr::apply_metal_layer(window, self.hdr_active);
         }
-        if split_layers && let Some(overlay) = &mut self.overlay {
-            if (overlay.config.width, overlay.config.height) != size {
-                (overlay.config.width, overlay.config.height) = size;
-                Self::configure_surface(gpu, &overlay.surface, &overlay.config)?;
-            }
-        }
-        self.view.rect = match &painted.view_frame {
-            Some(frame) => self
-                .view
-                .frame(gpu, &self.layout, &self.sampler, frame, (0, 0)),
-            None => self.view.upload(
-                gpu,
-                &self.layout,
-                &self.sampler,
-                painted.view.as_mut(),
-                (0, 0),
-            )?,
-        };
-        self.popup.rect = match (painted.popup_origin, &painted.popup_frame) {
-            (Some(origin), Some(frame)) => {
-                self.popup
-                    .frame(gpu, &self.layout, &self.sampler, frame, origin)
-            }
-            (Some(origin), None) => self.popup.upload(
-                gpu,
-                &self.layout,
-                &self.sampler,
-                painted.popup.as_mut(),
-                origin,
-            )?,
-            (None, _) => None,
-        };
-        self.canvas.rect = None;
-        if let Some((texture, viewport)) = canvas {
-            self.canvas.show(gpu, &self.layout, &self.sampler, texture);
-            self.canvas.rect = Some(viewport);
-        }
-        for layer in [&self.canvas, &self.view, &self.popup] {
-            layer.place(gpu, size);
+        if split_layers
+            && let Some(overlay) = &mut self.overlay
+            && (overlay.config.width, overlay.config.height) != size
+        {
+            (overlay.config.width, overlay.config.height) = size;
+            self.presented_ui = None;
+            Self::configure_surface(gpu, &overlay.surface, &overlay.config)?;
         }
 
-        let base_frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.configure(gpu)?;
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Lost => bail!("the window's surface was lost"),
-            wgpu::CurrentSurfaceTexture::Validation => {
-                bail!("the window's surface failed validation")
-            }
+        let base_sig = BaseSignature {
+            size,
+            tone,
+            hdr_active: self.hdr_active,
+            canvas_revision,
+            canvas_rect: canvas.map(|(_, rect)| rect_bits(rect)),
         };
+        let software_dirty = painted.view.as_ref().is_some_and(|p| !p.dirty.is_empty())
+            || painted.popup.as_ref().is_some_and(|p| !p.dirty.is_empty());
+        let ui_sig = UiSignature {
+            size,
+            frame: painted.frame,
+            popup_seq: painted.popup_seq,
+            popup_origin: painted.popup_origin,
+        };
+        let base_dirty = self.presented_base != Some(base_sig);
+        let ui_dirty = software_dirty || self.presented_ui != Some(ui_sig);
+
+        if !base_dirty && !ui_dirty && captures.is_empty() {
+            return Ok(());
+        }
+
+        if ui_dirty || !captures.is_empty() {
+            self.view.rect = match &painted.view_frame {
+                Some(frame) => self
+                    .view
+                    .frame(gpu, &self.layout, &self.sampler, frame, (0, 0)),
+                None => self.view.upload(
+                    gpu,
+                    &self.layout,
+                    &self.sampler,
+                    painted.view.as_mut(),
+                    (0, 0),
+                )?,
+            };
+            self.popup.rect = match (painted.popup_origin, &painted.popup_frame) {
+                (Some(origin), Some(frame)) => {
+                    self.popup
+                        .frame(gpu, &self.layout, &self.sampler, frame, origin)
+                }
+                (Some(origin), None) => self.popup.upload(
+                    gpu,
+                    &self.layout,
+                    &self.sampler,
+                    painted.popup.as_mut(),
+                    origin,
+                )?,
+                (None, _) => None,
+            };
+            for layer in [&self.view, &self.popup] {
+                layer.place(gpu, size);
+            }
+        }
+        if base_dirty || !captures.is_empty() {
+            self.canvas.rect = None;
+            if let Some((texture, viewport)) = canvas {
+                self.canvas.show(gpu, &self.layout, &self.sampler, texture);
+                self.canvas.rect = Some(viewport);
+            }
+            self.canvas.place(gpu, size);
+        }
 
         let sdr_clear = tone.clear_color();
         let surface_clear = if self.hdr_active {
@@ -490,16 +552,34 @@ impl Compositor {
             sdr_clear
         };
         if split_layers {
-            let ui_frame = {
+            let base_frame = if base_dirty {
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
+                    wgpu::CurrentSurfaceTexture::Outdated => {
+                        self.presented_base = None;
+                        self.configure(gpu)?;
+                        return Ok(());
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost => bail!("the window's surface was lost"),
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        bail!("the window's surface failed validation")
+                    }
+                }
+            } else {
+                None
+            };
+            let ui_frame = if ui_dirty {
                 let overlay = self.overlay.as_ref().expect("checked above");
                 match overlay.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
                     wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => {
-                        return Ok(());
-                    }
+                    | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
                     wgpu::CurrentSurfaceTexture::Outdated => {
+                        self.presented_ui = None;
                         Self::configure_surface(gpu, &overlay.surface, &overlay.config)?;
                         return Ok(());
                     }
@@ -510,22 +590,66 @@ impl Compositor {
                         bail!("the Liquid Glass overlay surface failed validation")
                     }
                 }
+            } else {
+                None
             };
-            let base_target = base_frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let ui_target = ui_frame
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            self.draw_split(gpu, &base_target, &ui_target, surface_clear);
-            gpu.queue.present(base_frame);
-            gpu.queue.present(ui_frame);
-        } else {
+            match (base_frame, ui_frame) {
+                (Some(base_frame), Some(ui_frame)) => {
+                    let base_target = base_frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let ui_target = ui_frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    self.draw_split(gpu, &base_target, &ui_target, surface_clear);
+                    gpu.queue.present(base_frame);
+                    gpu.queue.present(ui_frame);
+                    self.presented_base = Some(base_sig);
+                    self.presented_ui = Some(ui_sig);
+                }
+                (Some(base_frame), None) => {
+                    let base_target = base_frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    self.draw_base_only(gpu, &base_target, surface_clear);
+                    gpu.queue.present(base_frame);
+                    self.presented_base = Some(base_sig);
+                }
+                (None, Some(ui_frame)) => {
+                    let ui_target = ui_frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    self.draw_ui_only(gpu, &ui_target);
+                    gpu.queue.present(ui_frame);
+                    self.presented_ui = Some(ui_sig);
+                }
+                (None, None) => {}
+            }
+        } else if base_dirty || ui_dirty {
+            let base_frame = match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return Ok(());
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    self.presented_base = None;
+                    self.presented_ui = None;
+                    self.configure(gpu)?;
+                    return Ok(());
+                }
+                wgpu::CurrentSurfaceTexture::Lost => bail!("the window's surface was lost"),
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    bail!("the window's surface failed validation")
+                }
+            };
             let target = base_frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
             self.draw_combined(gpu, &target, surface_clear, self.hdr_active);
             gpu.queue.present(base_frame);
+            self.presented_base = Some(base_sig);
+            self.presented_ui = Some(ui_sig);
         }
 
         if !captures.is_empty() {
@@ -556,6 +680,66 @@ impl Compositor {
         })
     }
 
+    fn encode_base_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        base_target: &wgpu::TextureView,
+        clear: wgpu::Color,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("koharu compositor layer 0 (canvas)"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: base_target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
+            let opaque = if self.hdr_active {
+                self.hdr_opaque.as_ref().unwrap_or(&self.opaque)
+            } else {
+                &self.opaque
+            };
+            pass.set_pipeline(opaque);
+            pass.set_bind_group(0, &source.bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+    }
+
+    fn encode_ui_pass(&self, encoder: &mut wgpu::CommandEncoder, ui_target: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("koharu compositor layer 2 (cef ui)"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: ui_target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        for layer in [&self.view, &self.popup] {
+            if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
+                pass.set_pipeline(&self.blended);
+                pass.set_bind_group(0, &source.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+    }
+
     /// Native 3-layer Liquid Glass frame: Layer 0 draws the opaque window backing
     /// and GPU canvas; Layer 2 draws CEF's transparent UI + popup above AppKit's
     /// `NSGlassEffectContainerView`s in a single command buffer submission.
@@ -571,59 +755,28 @@ impl Compositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("koharu compositor (split)"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("koharu compositor layer 0 (canvas)"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: base_target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        self.encode_base_pass(&mut encoder, base_target, clear);
+        self.encode_ui_pass(&mut encoder, ui_target);
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn draw_base_only(&self, gpu: &Gpu, base_target: &wgpu::TextureView, clear: wgpu::Color) {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("koharu compositor (base)"),
             });
-            if let (Some(source), Some(_)) = (&self.canvas.source, self.canvas.rect) {
-                let opaque = if self.hdr_active {
-                    self.hdr_opaque.as_ref().unwrap_or(&self.opaque)
-                } else {
-                    &self.opaque
-                };
-                pass.set_pipeline(opaque);
-                pass.set_bind_group(0, &source.bind_group, &[]);
-                pass.draw(0..4, 0..1);
-            }
-        }
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("koharu compositor layer 2 (cef ui)"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: ui_target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        self.encode_base_pass(&mut encoder, base_target, clear);
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    fn draw_ui_only(&self, gpu: &Gpu, ui_target: &wgpu::TextureView) {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("koharu compositor (ui)"),
             });
-            for layer in [&self.view, &self.popup] {
-                if let (Some(source), Some(_)) = (&layer.source, layer.rect) {
-                    pass.set_pipeline(&self.blended);
-                    pass.set_bind_group(0, &source.bind_group, &[]);
-                    pass.draw(0..4, 0..1);
-                }
-            }
-        }
+        self.encode_ui_pass(&mut encoder, ui_target);
         gpu.queue.submit([encoder.finish()]);
     }
 
