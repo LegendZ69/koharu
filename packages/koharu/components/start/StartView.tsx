@@ -35,6 +35,7 @@ import { ListSearch } from '@/components/controls/PickerSearch'
 import { formatBytes } from '@/components/editor/ResourceMonitor'
 import { ExtensionChecker } from '@/components/start/ExtensionChecker'
 import { Gallery } from '@/components/start/Gallery'
+import { useGallery } from '@/lib/gallery'
 import {
   deleteProjectWithUndo,
   pageKey,
@@ -282,6 +283,7 @@ export function StartView() {
     mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
     onSuccess: async (_, { from, to }) => {
       renameProjectReadingMode(from, to)
+      useGallery.getState().renameReading(from, to)
       await refresh(projectsKey)
       setProjectToRename(null)
       setRenameValue('')
@@ -414,24 +416,25 @@ export function StartView() {
                   setGalleryOpen(next === 'gallery')
                 }}
                 aria-label={t('start.views')}
+                spacing={0.5}
                 data-liquid-glass='control'
-                className='liquid-glass-control rounded-xl border border-input bg-background p-0.5'
+                className='liquid-glass-control h-8 rounded-full border border-input bg-background p-0.5'
               >
                 <ToggleGroupItem
                   value='projects'
-                  className='h-7 gap-1.5 px-2.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                  className='h-full gap-1.5 rounded-full px-3 text-[10px] text-muted-foreground hover:bg-foreground/[0.06] aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
                 >
                   <Folder className='size-3' /> {t('start.projectList')}
                 </ToggleGroupItem>
                 <ToggleGroupItem
                   value='gallery'
-                  className='h-7 gap-1.5 px-2.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                  className='h-full gap-1.5 rounded-full px-3 text-[10px] text-muted-foreground hover:bg-foreground/[0.06] aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
                 >
                   <Library className='size-3' /> {t('gallery.title')}
                 </ToggleGroupItem>
                 <ToggleGroupItem
                   value='extensions'
-                  className='h-7 gap-1.5 px-2.5 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                  className='h-full gap-1.5 rounded-full px-3 text-[10px] text-muted-foreground hover:bg-foreground/[0.06] aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
                 >
                   <PackageCheck className='size-3' /> {t('start.extensions')}
                 </ToggleGroupItem>

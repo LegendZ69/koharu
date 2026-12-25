@@ -230,6 +230,48 @@ impl Store {
         Ok(())
     }
 
+    /// Moves this open project file from `from` to `to` while preserving the
+    /// live `Session`: checkpoints WAL, closes the SQLite handle cleanly so the
+    /// rename works on every OS (including Windows and case-only APFS renames),
+    /// renames the file and any sidecars, and reopens the database at `to`.
+    /// On failure, rolls back and reopens `from` so the session stays valid.
+    pub(crate) fn move_to(&mut self, from: &Path, to: &Path) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        let conn_slot = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let _ = conn_slot.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let placeholder = Connection::open_in_memory()?;
+        let old_conn = std::mem::replace(conn_slot, placeholder);
+        drop(old_conn);
+
+        if let Err(error) = Self::rename(from, to) {
+            if let Ok(reopened) = Connection::open_with_flags(from, flags()) {
+                let _ = configure(&reopened);
+                *conn_slot = reopened;
+            }
+            return Err(error);
+        }
+
+        match Connection::open_with_flags(to, flags()).and_then(|conn| {
+            configure(&conn)?;
+            Ok(conn)
+        }) {
+            Ok(conn) => {
+                *conn_slot = conn;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = Self::rename(to, from);
+                if let Ok(reopened) = Connection::open_with_flags(from, flags()) {
+                    let _ = configure(&reopened);
+                    *conn_slot = reopened;
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     /// Copies a closed project file (and any SQLite journals beside it) to `to`
     /// and assigns the copy a fresh `ProjectId` so both projects can stay open
     /// side by side without colliding.

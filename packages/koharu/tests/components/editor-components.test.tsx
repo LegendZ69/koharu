@@ -199,4 +199,67 @@ describe('window chrome', () => {
     await waitFor(() => expect(controlsSpy).toHaveBeenLastCalledWith(true))
     useKoharuStore.setState({ reading: false, readerBorderless: false })
   })
+
+  it('edits the open project title inline on double click and keeps borderless TitleBar visible while editing', async () => {
+    const user = userEvent.setup()
+    const renameSpy = vi.spyOn(commands, 'renameProject').mockResolvedValue(null)
+    vi.spyOn(commands, 'setWindowControlsVisible').mockResolvedValue(null)
+    queryClient.setQueryData(projectKey, {
+      name: 'Original Title',
+      page: 'p1',
+      pages: [
+        { id: 'p1', size: { width: 100, height: 100 }, background: null, texts: 0, translated: 0 },
+      ],
+      history: { steps: [], current: 0 },
+      meta: {},
+      revisions: {},
+    })
+    useKoharuStore.setState({
+      reading: true,
+      readerBorderless: true,
+      settingsOpen: false,
+      projectReadingModes: { 'Original Title': true },
+    })
+
+    const view = render(<TitleBar />)
+    const header = view.container.querySelector('header')!
+
+    fireEvent.pointerMove(window, { clientY: 6 })
+    expect(header).toHaveAttribute('data-visible', 'true')
+
+    const title = screen.getByTestId('titlebar-project-title')
+    expect(title).toHaveAttribute('data-tauri-drag-region', 'false')
+
+    await user.dblClick(title)
+    const input = screen.getByRole('textbox', { name: 'Rename project' })
+    expect(input).toHaveValue('Original Title')
+    expect(input).toHaveAttribute('data-tauri-drag-region', 'false')
+
+    // Moving pointer away while editing must keep the borderless TitleBar visible.
+    fireEvent.pointerMove(window, { clientY: 160 })
+    expect(header).toHaveAttribute('data-visible', 'true')
+
+    // Escape cancels without invoking renameProject.
+    await user.clear(input)
+    await user.type(input, 'Discarded{Escape}')
+    expect(renameSpy).not.toHaveBeenCalled()
+    expect(screen.getByTestId('titlebar-project-title')).toHaveTextContent('Original Title')
+
+    // Double-click again and press Enter to rename in place.
+    fireEvent.pointerMove(window, { clientY: 6 })
+    await user.dblClick(screen.getByTestId('titlebar-project-title'))
+    const renameInput = screen.getByRole('textbox', { name: 'Rename project' })
+    await user.clear(renameInput)
+    await user.type(renameInput, 'Renamed Title{Enter}')
+
+    await waitFor(() => expect(renameSpy).toHaveBeenCalledWith('Original Title', 'Renamed Title'))
+    await waitFor(() =>
+      expect(screen.getByTestId('titlebar-project-title')).toHaveTextContent('Renamed Title'),
+    )
+    expect(useKoharuStore.getState().projectReadingModes['Renamed Title']).toBe(true)
+    expect(useKoharuStore.getState().projectReadingModes['Original Title']).toBeUndefined()
+
+    view.unmount()
+    useKoharuStore.setState({ reading: false, readerBorderless: false, projectReadingModes: {} })
+  })
 })

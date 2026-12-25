@@ -90,11 +90,13 @@ describe('Tauri runtime', () => {
       tell('pipeline', { kind: 'started', run: 1, page: 'page', stage: 'detect' })
     })
 
-    expect(useKoharuStore.getState().jobs[1]).toMatchObject({
-      state: 'running',
-      total: 4,
-      stage: 'detect',
-    })
+    await waitFor(() =>
+      expect(useKoharuStore.getState().jobs[1]).toMatchObject({
+        state: 'running',
+        total: 4,
+        stage: 'detect',
+      }),
+    )
     view.unmount()
   })
 
@@ -148,6 +150,30 @@ describe('Tauri runtime', () => {
     act(() => tell('project', 'Completed'))
     expect(await screen.findByText('Completed')).toBeInTheDocument()
     expect(useKoharuStore.getState().jobs).toEqual({})
+    view.unmount()
+  })
+
+  it('renames the open project in place without resetting pipeline jobs or reading mode', async () => {
+    let open: string | null = 'Draft'
+    desktop(() => open)
+    useKoharuStore.setState({ reading: true, projectReadingModes: { Draft: true } })
+    const view = render(createElement(Providers, null, createElement(ProjectProbe)))
+    expect(await screen.findByText('Draft')).toBeInTheDocument()
+
+    act(() => {
+      tell('pipeline', { kind: 'queued', run: 9, steps: 2 })
+      tell('pipeline', { kind: 'started', run: 9, page: 'p1', stage: 'detect' })
+    })
+    expect(useKoharuStore.getState().jobs['9']).toMatchObject({ state: 'running' })
+
+    open = 'Final'
+    act(() => tell('projectRenamed', 'Final'))
+
+    expect(await screen.findByText('Final')).toBeInTheDocument()
+    expect(useKoharuStore.getState().jobs['9']).toMatchObject({ state: 'running' })
+    expect(useKoharuStore.getState().projectReadingModes.Final).toBe(true)
+    expect(useKoharuStore.getState().projectReadingModes.Draft).toBeUndefined()
+    useKoharuStore.setState({ reading: false, projectReadingModes: {} })
     view.unmount()
   })
 

@@ -159,6 +159,15 @@ impl Session {
         &self.path
     }
 
+    /// Moves this open session's project file to `to`, keeping the session,
+    /// undo/redo history, and change subscribers intact.
+    pub fn move_to(&mut self, to: impl AsRef<Path>) -> Result<()> {
+        let to = to.as_ref();
+        self.store.move_to(&self.path, to)?;
+        self.path = to.to_owned();
+        Ok(())
+    }
+
     /// The file's format version.
     pub(crate) fn version(&self) -> Result<String> {
         self.store.version()
@@ -601,6 +610,60 @@ mod tests {
         let reopened = Session::open(&copied, Meta::default()).expect("open copy");
         assert_ne!(reopened.id(), id);
         assert_eq!(reopened.project().pages().count(), 1);
+    }
+
+    #[test]
+    fn move_to_renames_open_session_in_place_without_losing_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = dir.path().join("open-first.khr");
+        let moved = dir.path().join("open-renamed.khr");
+
+        let mut session = Session::create(&original, Meta::default()).expect("create");
+        let id = session.id();
+        session
+            .apply(Edit {
+                label: "add".to_owned(),
+                ops: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "op": "add_page",
+                        "index": 0,
+                        "size": { "width": 120, "height": 240 }
+                    }))
+                    .expect("op"),
+                ],
+            })
+            .expect("apply");
+        assert_eq!(session.history().current, 1);
+
+        session.move_to(&moved).expect("move_to");
+        assert_eq!(session.path(), moved.as_path());
+        assert_eq!(session.id(), id);
+        assert!(!original.exists());
+        assert!(moved.exists());
+        assert_eq!(session.project().pages().count(), 1);
+        assert_eq!(session.history().current, 1);
+
+        // Subsequent writes and undo persist to the moved database file.
+        session
+            .apply(Edit {
+                label: "add-second".to_owned(),
+                ops: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "op": "add_page",
+                        "index": 1,
+                        "size": { "width": 120, "height": 240 }
+                    }))
+                    .expect("op"),
+                ],
+            })
+            .expect("apply after move");
+        assert_eq!(session.project().pages().count(), 2);
+        drop(session);
+
+        let reopened = Session::open(&moved, Meta::default()).expect("reopen moved");
+        assert_eq!(reopened.id(), id);
+        assert_eq!(reopened.project().pages().count(), 2);
+        assert_eq!(reopened.history().current, 2);
     }
 
     #[test]

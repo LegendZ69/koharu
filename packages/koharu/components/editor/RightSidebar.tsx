@@ -28,9 +28,9 @@ export function RightSidebar() {
   const next = panel === 'layers' ? 'story' : 'layers'
   useShortcut('layers', () => showPanel(next), { preventDefault: true, enableOnFormTags: true })
   const keyboard = useKeyboard()
-  // The shown tab in the accent colour, hovered or not, its underline too.
+  // The shown tab in the accent colour, hovered or not, its underline flush on the header border.
   const tab =
-    'h-7 flex-none gap-1 px-1.5 text-[10px] font-semibold after:bg-primary data-active:text-primary data-active:hover:text-primary [&_svg]:size-3'
+    'h-full flex-none gap-1.5 rounded-none px-2 text-[10px] font-semibold after:bg-primary group-data-horizontal/tabs:after:bottom-0 data-active:text-primary data-active:hover:text-primary dark:data-active:text-primary dark:data-active:hover:text-primary [&_svg]:size-3'
   return (
     <aside
       data-liquid-glass='chrome'
@@ -43,7 +43,7 @@ export function RightSidebar() {
       >
         <TabsList
           variant='line'
-          className='h-10 w-full shrink-0 justify-start rounded-none border-b border-border/80 px-1'
+          className='h-10 w-full shrink-0 justify-start gap-1 rounded-none border-b border-border/60 px-2 py-0 group-data-horizontal/tabs:h-10'
         >
           {tabs.map(([value, Icon]) => (
             <Tooltip key={value} disabled={value !== next}>

@@ -906,6 +906,58 @@ impl App {
         self.refresh(label)
     }
 
+    /// Renames managed or open project `name` to `new_name`. When a window
+    /// currently holds `name` open, renames its underlying `.khr` file in place
+    /// without closing the project, losing undo history, or interrupting the
+    /// active canvas/reader state.
+    pub fn rename_project(&self, name: &str, new_name: &str) -> Result<String> {
+        let trimmed = Library::validate_name(new_name)?;
+        if trimmed == name {
+            return Ok(trimmed);
+        }
+        let case_only = name.eq_ignore_ascii_case(&trimmed);
+        if let Some(owner) = self.find_project_window(name) {
+            if !case_only
+                && let Some(other) = self.find_project_window(&trimmed)
+                && other != owner
+            {
+                anyhow::bail!("a project named {trimmed:?} already exists");
+            }
+            let ws = self.workspace(&owner);
+            let moved_paths = {
+                let mut guard = ws.project.lock();
+                if let Some(project) = guard.as_mut().filter(|p| p.name == name) {
+                    let mut session = project.session.lock();
+                    let old_path = session.path().to_path_buf();
+                    let new_path = if old_path.parent() == Some(self.library.root()) {
+                        self.library.file_path(&trimmed)?
+                    } else {
+                        old_path.with_file_name(format!("{trimmed}.{EXTENSION}"))
+                    };
+                    if !case_only && new_path.exists() {
+                        anyhow::bail!("a project named {trimmed:?} already exists");
+                    }
+                    session.move_to(&new_path)?;
+                    drop(session);
+                    project.name = trimmed.clone();
+                    Some((old_path, new_path))
+                } else {
+                    None
+                }
+            };
+            if let Some((old_path, new_path)) = moved_paths {
+                self.library.invalidate_cache(&old_path);
+                self.library.rename_last_page(&old_path, &new_path);
+                self.notify_projects_changed();
+                self.emit_to(&owner, events::PROJECT_RENAMED, trimmed.clone());
+                return Ok(trimmed);
+            }
+        }
+        self.library.rename(name, &trimmed)?;
+        self.notify_projects_changed();
+        Ok(trimmed)
+    }
+
     /// Closes window `label`'s open project, stopping only that project's runs
     /// so other windows' jobs continue uninterrupted.
     pub fn close(&self, label: &str) {

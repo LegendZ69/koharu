@@ -45,7 +45,8 @@ describe('Reader', () => {
 
     expect(screen.getByTestId('reader-continuous')).toBeInTheDocument()
     const bar = screen.getByTestId('reader-bar')
-    expect(bar).toHaveClass('bg-[var(--surface-floating)]/95', 'text-foreground')
+    expect(bar).toHaveClass('bg-[var(--surface-floating)]/95', 'text-foreground', 'rounded-full')
+    expect(bar).not.toHaveAttribute('data-liquid-glass')
     expect(screen.getByRole('button', { name: 'Continuous scroll' })).toHaveAttribute(
       'aria-pressed',
       'true',

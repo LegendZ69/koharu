@@ -28,7 +28,12 @@ import { Choice } from '@/components/controls/Choice'
 import { zoomStep } from '@/components/editor/CanvasWorkspace'
 import { openExtensionChecker } from '@/components/start/ExtensionChecker'
 import { allLayers, removableLayers } from '@/lib/document'
+import { useGallery } from '@/lib/gallery'
 import {
+  projectKey,
+  projectsKey,
+  queryClient,
+  refresh,
   resumePipelineRun,
   retryPipelineRun,
   send,
@@ -41,6 +46,7 @@ import {
   usePreferences,
   useProject,
   useSavePreferences,
+  type ProjectView,
 } from '@/lib/queries'
 import { applyDefaultStyles, deleteSelection } from '@/lib/scene'
 import { useKeyboard, useShortcut, type Shortcut } from '@/lib/shortcuts'
@@ -124,9 +130,83 @@ export function TitleBar() {
   const reading = useKoharuStore((state) => state.reading)
   const setReading = useKoharuStore((state) => state.setReading)
   const setProjectReadingMode = useKoharuStore((state) => state.setProjectReadingMode)
+  const renameProjectReadingMode = useKoharuStore((state) => state.renameProjectReadingMode)
   const updateReading = (next: boolean) => {
     if (project) setProjectReadingMode(project.name, next)
     else setReading(next)
+  }
+  const [editingTitle, setEditingTitle] = useState(false)
+  const [titleDraft, setTitleDraft] = useState('')
+  const titleInputRef = useRef<HTMLInputElement>(null)
+  const titleEditLockRef = useRef(false)
+  const failedTitleDraftRef = useRef<string | null>(null)
+  const renameProject = useMutation({
+    mutationFn: ({ from, to }: { from: string; to: string }) => commands.renameProject(from, to),
+    onSuccess: (_, { from, to }) => {
+      failedTitleDraftRef.current = null
+      if (from !== to) {
+        renameProjectReadingMode(from, to)
+        const store = useKoharuStore.getState()
+        if (store.reading && !(to in store.projectReadingModes)) {
+          store.setProjectReadingMode(to, true)
+        }
+        useGallery.getState().renameReading(from, to)
+        queryClient.setQueryData<ProjectView | null>(projectKey, (current) =>
+          current && current.name === from ? { ...current, name: to } : current,
+        )
+      }
+      setEditingTitle(false)
+      void refresh(projectsKey).catch(() => undefined)
+    },
+    onError: (_, { to }) => {
+      failedTitleDraftRef.current = to
+      titleEditLockRef.current = false
+      queueMicrotask(() => {
+        titleInputRef.current?.focus()
+        titleInputRef.current?.select()
+      })
+    },
+  })
+  const projectName = project?.name ?? null
+  useEffect(() => {
+    setEditingTitle(false)
+    failedTitleDraftRef.current = null
+  }, [projectName])
+  useEffect(() => {
+    if (!editingTitle) return
+    titleEditLockRef.current = false
+    failedTitleDraftRef.current = null
+    const input = titleInputRef.current
+    if (!input) return
+    input.focus()
+    input.select()
+  }, [editingTitle])
+  const startEditingTitle = () => {
+    if (!project || renameProject.isPending) return
+    setTitleDraft(project.name)
+    setEditingTitle(true)
+  }
+  const cancelEditingTitle = () => {
+    titleEditLockRef.current = true
+    failedTitleDraftRef.current = null
+    setEditingTitle(false)
+    setTitleDraft(project?.name ?? '')
+  }
+  const commitEditingTitle = (fromBlur = false) => {
+    if (titleEditLockRef.current || !editingTitle || !project || renameProject.isPending) return
+    const next = titleDraft.trim()
+    if (!next || next === project.name) {
+      titleEditLockRef.current = true
+      setEditingTitle(false)
+      return
+    }
+    if (fromBlur && failedTitleDraftRef.current === next) {
+      titleEditLockRef.current = true
+      setEditingTitle(false)
+      return
+    }
+    titleEditLockRef.current = true
+    renameProject.mutate({ from: project.name, to: next })
   }
   const readerBorderless = useKoharuStore((state) => state.readerBorderless)
   const setReaderBorderless = useKoharuStore((state) => state.setReaderBorderless)
@@ -213,6 +293,7 @@ export function TitleBar() {
     headerHovered ||
     headerFocused ||
     hasOpenMenu ||
+    editingTitle ||
     aboutOpen ||
     exportOpen
   const controlsHiddenRef = useRef(false)
@@ -724,13 +805,56 @@ export function TitleBar() {
         <div className='min-w-0 flex-1' />
         <div className='pointer-events-none absolute inset-y-0 left-1/2 flex max-w-[40vw] min-w-16 -translate-x-1/2 items-center justify-center px-3 text-[11px] text-muted-foreground select-none'>
           {project ? (
-            <span className='truncate'>
-              <span className='font-medium text-foreground'>{project.name}</span>
+            <span className='flex min-w-0 items-center'>
+              {editingTitle ? (
+                <input
+                  ref={titleInputRef}
+                  type='text'
+                  value={titleDraft}
+                  disabled={renameProject.isPending}
+                  aria-label={t('start.renameTitle')}
+                  data-tauri-drag-region='false'
+                  style={{ width: `${draftInputCh(titleDraft)}ch` }}
+                  className='pointer-events-auto h-6 max-w-[30vw] min-w-24 rounded-md border border-ring/70 bg-[var(--surface-panel)] px-2 text-center text-[11px] font-medium text-foreground ring-2 ring-ring/25 outline-none select-text disabled:opacity-60'
+                  onChange={(event) => {
+                    titleEditLockRef.current = false
+                    failedTitleDraftRef.current = null
+                    setTitleDraft(event.target.value)
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing) return
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      commitEditingTitle(false)
+                    } else if (event.key === 'Escape') {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      cancelEditingTitle()
+                    }
+                  }}
+                  onBlur={() => commitEditingTitle(true)}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                />
+              ) : (
+                <span
+                  data-testid='titlebar-project-title'
+                  data-tauri-drag-region='false'
+                  title={t('menu.doubleClickToRename')}
+                  onDoubleClick={(event) => {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    startEditingTitle()
+                  }}
+                  className='pointer-events-auto cursor-text truncate rounded-md px-1.5 py-0.5 font-medium text-foreground transition-colors hover:bg-foreground/[0.06]'
+                >
+                  {project.name}
+                </span>
+              )}
               {page && (
-                <>
-                  <span className='mx-2'>/</span>
+                <span className='shrink-0 whitespace-nowrap'>
+                  <span className='mx-1.5'>/</span>
                   <span>{t('navigator.pageNumber', { number: pageNumber })}</span>
-                </>
+                </span>
               )}
             </span>
           ) : (
@@ -739,7 +863,7 @@ export function TitleBar() {
         </div>
 
         {project && !settingsOpen && (
-          <div className='relative z-10 mr-2 flex shrink-0 items-center gap-1'>
+          <div className='relative z-10 mr-2.5 flex shrink-0 items-center gap-1'>
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -828,8 +952,14 @@ export function TitleBar() {
               value={[reading ? 'read' : 'edit']}
               onValueChange={([next]) => next && updateReading(next === 'read')}
               aria-label={t('reader.mode')}
+              spacing={0.5}
               data-liquid-glass={borderlessReading ? undefined : 'control'}
-              className='liquid-glass-control rounded-lg border border-input bg-background p-0.5'
+              className={cn(
+                'h-7 rounded-full border p-0.5',
+                borderlessReading
+                  ? 'border-border/60 bg-foreground/[0.08]'
+                  : 'liquid-glass-control border-input bg-background',
+              )}
             >
               {(
                 [
@@ -840,7 +970,7 @@ export function TitleBar() {
                 <ToggleGroupItem
                   key={value}
                   value={value}
-                  className='h-6 gap-1 px-2 text-[10px] text-muted-foreground aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
+                  className='h-full gap-1 rounded-full px-2.5 text-[10px] text-muted-foreground hover:bg-foreground/[0.06] aria-pressed:bg-primary aria-pressed:text-primary-foreground hover:aria-pressed:bg-primary/90'
                 >
                   <Icon className='size-3' />
                   {label}
@@ -1032,4 +1162,12 @@ function MenubarTrigger({ className, ...props }: ComponentProps<typeof UiMenubar
       {...props}
     />
   )
+}
+
+function draftInputCh(text: string): number {
+  let width = 0
+  for (const ch of text) {
+    width += (ch.codePointAt(0) ?? 0) > 0xff ? 2 : 1
+  }
+  return Math.min(Math.max(width + 4, 12), 44)
 }

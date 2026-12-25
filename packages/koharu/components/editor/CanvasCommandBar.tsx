@@ -38,7 +38,7 @@ export function CanvasCommandBar() {
   }
 
   return (
-    <header className='flex h-10 shrink-0 items-center gap-2 border-b border-border/80 bg-[var(--surface-toolbar)] px-2.5'>
+    <header className='flex h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-[var(--surface-toolbar)] px-2.5'>
       <div className='min-w-0 flex-1' />
       <InferenceControl disabled={!page} untranslatedCount={untranslated.length} onRun={run} />
     </header>

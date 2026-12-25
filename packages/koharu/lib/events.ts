@@ -13,6 +13,7 @@ import { toast } from '@koharu/ui/components/toast'
 
 import { useConversation } from './agent'
 import { toHex } from './color'
+import { useGallery } from './gallery'
 import i18n from './i18n'
 import {
   deletedProjectsKey,
@@ -100,6 +101,7 @@ export function hear(active: () => boolean): Promise<void> {
   return Promise.all([
     listen(events.change, receiveChange),
     listen(events.project, receiveProject),
+    listen(events.projectRenamed, receiveProjectRenamed),
     listen(events.projects, receiveProjects),
     listen(events.anymexExtensions, handleAnymexExtensionsChanged),
     listen(events.page, receivePage),
@@ -201,6 +203,23 @@ function scheduleProjectRefresh(): void {
 /** The managed projects folder changed on disk or in another window. */
 function receiveProjects(): void {
   void refresh(projectsKey, deletedProjectsKey).catch(() => undefined)
+}
+
+/** The open project was renamed in place without closing or resetting its session. */
+function receiveProjectRenamed(name: string): void {
+  const previous = queryClient.getQueryData<ProjectView | null>(projectKey)
+  const store = useKoharuStore.getState()
+  if (previous && previous.name !== name) {
+    store.renameProjectReadingMode(previous.name, name)
+    if (store.reading && !(name in useKoharuStore.getState().projectReadingModes)) {
+      store.setProjectReadingMode(name, true)
+    }
+    useGallery.getState().renameReading(previous.name, name)
+  }
+  queryClient.setQueryData<ProjectView | null>(projectKey, (project) =>
+    project ? { ...project, name } : project,
+  )
+  void refresh(projectsKey).catch(() => undefined)
 }
 
 /** Another project opened, or the open one closed: its selection and its conversation start empty,

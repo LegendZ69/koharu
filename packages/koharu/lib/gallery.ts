@@ -18,6 +18,8 @@ interface GalleryState {
   forget: (url: string) => void
   /** Keeps how the chapter a project was read from reads. */
   remember: (reading: Reading) => void
+  /** Moves saved chapter reading metadata when a project is renamed. */
+  renameReading: (from: string, to: string) => void
 }
 
 /** What the gallery keeps between runs, in this browser's storage: nothing the desktop needs. */
@@ -33,6 +35,14 @@ export const useGallery = create<GalleryState>()(
       forget: (url) => set((state) => ({ shelf: state.shelf.filter((kept) => kept.url !== url) })),
       remember: ({ project, ...reading }) =>
         set((state) => ({ readings: { ...state.readings, [project]: reading } })),
+      renameReading: (from, to) =>
+        set((state) => {
+          if (from === to || !(from in state.readings)) return state
+          const readings = { ...state.readings }
+          readings[to] = readings[from]
+          delete readings[from]
+          return { readings }
+        }),
     }),
     {
       name: 'koharu.gallery',

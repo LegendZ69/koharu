@@ -58,6 +58,8 @@ impl<T: Serialize + Clone> Event<T> {
 pub const CHANGE: Event<Change> = Event::new("change");
 /// The open project's name, or none once it closes.
 pub const PROJECT: Event<Option<String>> = Event::new("project");
+/// The open project was renamed in place without closing or resetting its session.
+pub const PROJECT_RENAMED: Event<String> = Event::new("project_renamed");
 /// The projects folder changed on disk or in another window, so the start
 /// screen's project list should refresh.
 pub const PROJECTS: Event<()> = Event::new("projects");
@@ -109,6 +111,7 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
     vec![
         CHANGE.binding(types),
         PROJECT.binding(types),
+        PROJECT_RENAMED.binding(types),
         PROJECTS.binding(types),
         ANYMEX_EXTENSIONS.binding(types),
         PAGE.binding(types),

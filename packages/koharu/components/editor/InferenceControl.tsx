@@ -108,7 +108,7 @@ export function InferenceControl({
       <Button
         type='button'
         size='sm'
-        className='rounded-lg bg-primary/80 px-2.5 text-[11px] hover:bg-primary/90'
+        className='h-7 rounded-lg bg-primary px-2.5 text-[11px] text-primary-foreground hover:bg-primary/90'
         disabled={disabled || unavailable}
         aria-label={t('inference.runProcessing')}
         onClick={() => onRun(scope, stages)}
@@ -282,7 +282,7 @@ function RuntimeSelector({
         type='button'
         aria-label={t('inference.selector')}
         className={cn(
-          'flex h-7 max-w-52 items-center gap-1.5 rounded-lg bg-foreground/[0.05] px-2 text-[10px] text-muted-foreground transition-colors outline-none hover:bg-primary/10 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/25 data-open:bg-primary/10 data-open:text-foreground',
+          'flex h-7 max-w-52 items-center gap-1.5 rounded-lg border border-border/60 bg-[var(--surface-well)] px-2.5 text-[10px] text-foreground/85 transition-colors outline-none hover:border-border hover:bg-foreground/[0.1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/25 data-open:border-primary/40 data-open:bg-primary/10 data-open:text-foreground',
           running && 'text-foreground',
         )}
       >

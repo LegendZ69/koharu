@@ -764,18 +764,30 @@ impl Library {
         }
     }
 
-    /// A project's file, for a name that is a file name on every platform.
-    fn path(&self, name: &str) -> Result<PathBuf> {
-        ensure!(!name.trim().is_empty(), "a project name can't be empty");
+    /// Drops any cached summary stats for `path` (e.g. after renaming).
+    pub fn invalidate_cache(&self, path: &Path) {
+        self.stats_cache.lock().remove(path);
+    }
+
+    /// Validates and trims a project name so it is a legal filename on every platform.
+    pub fn validate_name(name: &str) -> Result<String> {
+        let trimmed = name.trim();
+        ensure!(!trimmed.is_empty(), "a project name can't be empty");
         let options = OptionsForCheck {
             windows: true,
             truncate: true,
         };
         ensure!(
-            sanitize_filename::is_sanitized_with_options(name, options),
-            "{name:?} can't be a file name"
+            sanitize_filename::is_sanitized_with_options(trimmed, options),
+            "{trimmed:?} can't be a file name"
         );
-        Ok(self.root.join(format!("{name}.{EXTENSION}")))
+        Ok(trimmed.to_owned())
+    }
+
+    /// A project's file, for a name that is a file name on every platform.
+    fn path(&self, name: &str) -> Result<PathBuf> {
+        let valid = Self::validate_name(name)?;
+        Ok(self.root.join(format!("{valid}.{EXTENSION}")))
     }
 }
 

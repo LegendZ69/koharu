@@ -806,7 +806,7 @@ function ReaderBar({
     readerLayout === 'spread' && !canSpread ? 'single' : readerLayout
 
   const buttonClass =
-    'h-6 shrink-0 gap-1 px-2 text-[11px] font-normal text-foreground/80 hover:bg-foreground/[0.08] hover:text-foreground aria-pressed:bg-primary/15 aria-pressed:font-medium aria-pressed:text-primary'
+    'h-6 shrink-0 gap-1 rounded-full px-2.5 text-[11px] font-normal text-foreground/85 hover:bg-foreground/[0.08] hover:text-foreground aria-pressed:bg-primary/20 aria-pressed:font-medium aria-pressed:text-primary'
 
   return (
     <div
@@ -817,11 +817,11 @@ function ReaderBar({
     >
       <div
         data-testid='reader-bar'
-        data-liquid-glass='control'
+        data-liquid-glass={barVisible ? 'surface' : undefined}
         onPointerEnter={() => onBarHoverChange(true)}
         onPointerLeave={() => onBarHoverChange(false)}
         className={cn(
-          'liquid-glass-control flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-border bg-[var(--surface-floating)]/95 px-3 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
+          'liquid-glass-surface flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-border bg-[var(--surface-floating)]/95 px-3.5 py-1.5 text-[11px] text-foreground shadow-[var(--shadow-floating)] backdrop-blur-md',
           barVisible && 'pointer-events-auto',
         )}
       >

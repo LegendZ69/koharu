@@ -156,6 +156,7 @@ html[data-native-glass='true'] {
   --glass-overlay-veil: rgb(252 252 254 / 74%);
   --glass-overlay-border: transparent;
   --glass-surface-veil: rgb(252 252 254 / 92%);
+  --glass-reader-veil: rgb(252 252 254 / 86%);
   --glass-surface-border: rgb(17 17 17 / 12%);
   --shadow-titlebar: none;
   --shadow-content: none;
@@ -178,6 +179,7 @@ html.dark[data-native-glass='true'] {
   --glass-overlay-veil: rgb(30 30 34 / 76%);
   --glass-overlay-border: transparent;
   --glass-surface-veil: rgb(26 26 30 / 93%);
+  --glass-reader-veil: rgb(24 24 28 / 86%);
   --glass-surface-border: rgb(255 255 255 / 14%);
   --shadow-titlebar: none;
   --shadow-content: none;
@@ -200,6 +202,7 @@ html.oled[data-native-glass='true'] {
   --glass-overlay-veil: rgb(14 14 16 / 82%);
   --glass-overlay-border: transparent;
   --glass-surface-veil: rgb(12 12 14 / 95%);
+  --glass-reader-veil: rgb(14 14 16 / 88%);
   --glass-surface-border: rgb(255 255 255 / 15%);
   --shadow-titlebar: none;
   --shadow-content: none;
@@ -209,6 +212,7 @@ html[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(255 255 255 / 96%);
   --glass-overlay-border: rgb(17 17 17 / 22%);
   --glass-surface-veil: rgb(255 255 255 / 98%);
+  --glass-reader-veil: rgb(255 255 255 / 98%);
   --glass-surface-border: rgb(17 17 17 / 22%);
 }
 
@@ -216,6 +220,7 @@ html.dark[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(28 28 32 / 96%);
   --glass-overlay-border: rgb(255 255 255 / 24%);
   --glass-surface-veil: rgb(24 24 28 / 98%);
+  --glass-reader-veil: rgb(24 24 28 / 98%);
   --glass-surface-border: rgb(255 255 255 / 24%);
 }
 
@@ -223,6 +228,7 @@ html.oled[data-native-glass='true'][data-reduce-transparency='true'] {
   --glass-overlay-veil: rgb(8 8 10 / 98%);
   --glass-overlay-border: rgb(255 255 255 / 26%);
   --glass-surface-veil: rgb(8 8 10 / 99%);
+  --glass-reader-veil: rgb(8 8 10 / 99%);
   --glass-surface-border: rgb(255 255 255 / 26%);
 }
 
@@ -277,6 +283,9 @@ html.oled[data-native-glass='false'][data-glass='clear'] {
 
   button,
   [role='button'],
+  input,
+  textarea,
+  [data-tauri-drag-region='false'],
   .window-resize-handle {
     -webkit-app-region: no-drag;
   }
@@ -404,6 +413,11 @@ html[data-native-glass='true'] .workspace-corner-mask::before {
   display: none;
 }
 
+html[data-native-glass='true'] .workspace-corner-mask,
+html[data-native-glass='true'] .workspace-corner-mask > main {
+  border-top-left-radius: 0;
+}
+
 /* Floating concentric sidebars & inspector (`NSGlassEffectViewStyleRegular`). */
 html[data-native-glass='true'] .liquid-glass-sidebar-panel {
   padding: 0 6px 6px 6px;
@@ -447,10 +461,17 @@ html[data-native-glass='true'] [data-liquid-glass='surface'] {
   backdrop-filter: none !important;
 }
 
-/* Reader bar adopts Apple HIG horizontal capsule geometry in Liquid Glass mode. */
+/* Reader bar adopts Apple HIG horizontal capsule geometry in Liquid Glass mode.
+   Keep a translucent frosted veil and Chromium backdrop blur so controls stay
+   high-contrast over both GPU-rendered PagedReader pages (Layer 0) and
+   DOM-rendered ContinuousReader images (Layer 2, painted above Layer 1 glass). */
 html[data-native-glass='true'] [data-testid='reader-bar'] {
   border-radius: 9999px;
   padding-inline: 14px;
+  background-color: var(--glass-reader-veil) !important;
+  border-color: var(--glass-surface-border) !important;
+  box-shadow: var(--shadow-floating) !important;
+  backdrop-filter: blur(20px) saturate(160%) !important;
 }
 
 html.dark[data-native-glass='true'] [data-testid='reader-bar'],
@@ -458,12 +479,14 @@ html.oled[data-native-glass='true'] [data-testid='reader-bar'] {
   text-shadow: 0 1px 2px rgb(0 0 0 / 0.35);
 }
 
-/* Borderless hover title bar floats as a concentric inset glass bar over the manga page. */
+/* Borderless hover title bar stays flush across the top edge so native macOS
+   traffic lights remain vertically centered with no artwork sliver above. */
 html[data-native-glass='true'] header[data-borderless='true'] {
-  left: 8px;
-  right: 8px;
-  top: 6px;
-  border-radius: 12px;
+  inset-inline: 0;
+  top: 0;
+  border-radius: 0;
+  background-color: var(--glass-reader-veil) !important;
+  backdrop-filter: blur(20px) saturate(160%) !important;
 }
 
 /* Transient elevated overlays (Layer 1B `NSGlassEffectContainerView`).

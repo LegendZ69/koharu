@@ -418,7 +418,8 @@
     "resumeStopped": "Resume Stopped Run ({{count}})",
     "retryFailed": "Retry Failed Pages ({{count}})",
     "stopAllRuns": "Stop All Runs",
-    "borderlessReading": "Borderless Reading"
+    "borderlessReading": "Borderless Reading",
+    "doubleClickToRename": "Double-click to rename"
   },
   "model": {
     "baseUrl": "Base URL",

@@ -2508,7 +2508,7 @@ export const commands = {
     runner('purge_deleted_projects', (options) =>
       invoke<number>('purge_deleted_projects', { id }, options),
     ),
-  /** Renames a project on disk. Fails if any window currently holds it open. */
+  /** Renames a project on disk, updating any open window in place if it is currently open. */
   renameProject: (name: string, newName: string) =>
     runner('rename_project', (options) =>
       invoke<null>('rename_project', { name, newName }, options),
@@ -2856,6 +2856,8 @@ export const events = {
     getCurrentWindow().listen<Change>('change', (event) => handler(event.payload)),
   project: (handler: (payload: string | null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<string | null>('project', (event) => handler(event.payload)),
+  projectRenamed: (handler: (payload: string) => void): Promise<UnlistenFn> =>
+    getCurrentWindow().listen<string>('project_renamed', (event) => handler(event.payload)),
   projects: (handler: (payload: null) => void): Promise<UnlistenFn> =>
     getCurrentWindow().listen<null>('projects', (event) => handler(event.payload)),
   anymexExtensions: (handler: (payload: null) => void): Promise<UnlistenFn> =>

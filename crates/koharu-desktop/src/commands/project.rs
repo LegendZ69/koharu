@@ -256,7 +256,7 @@ pub async fn purge_deleted_projects(app: State<'_, Arc<App>>, id: Option<String>
     .await??)
 }
 
-/// Renames a project on disk. Fails if any window currently holds it open.
+/// Renames a project on disk, updating any open window in place if it is currently open.
 #[tauri::command]
 #[specta::specta]
 pub async fn rename_project(
@@ -266,12 +266,7 @@ pub async fn rename_project(
 ) -> Result<()> {
     let app = Arc::clone(&app);
     Ok(tokio::task::spawn_blocking(move || {
-        ensure!(
-            !app.is_project_open(&name),
-            "close {name:?} before renaming it"
-        );
-        app.library.rename(&name, &new_name)?;
-        app.notify_projects_changed();
+        app.rename_project(&name, &new_name)?;
         anyhow::Ok(())
     })
     .await??)

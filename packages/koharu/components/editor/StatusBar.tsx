@@ -50,7 +50,7 @@ export function StatusBar({ onZoomChange }: StatusBarProps) {
   const activeElapsed = activeJob ? Math.max(0, now - activeJob.startedAt) : 0
 
   return (
-    <footer className='flex h-7 shrink-0 items-center gap-3 overflow-hidden border-t border-border/80 bg-[var(--surface-toolbar)] px-2.5 text-[10px] text-muted-foreground'>
+    <footer className='flex h-7 shrink-0 items-center gap-3 overflow-hidden border-t border-border/60 bg-[var(--surface-toolbar)] px-2.5 text-[10px] text-muted-foreground'>
       <div className='flex shrink-0 items-center gap-2'>
         {zoom !== null && (
           <>
