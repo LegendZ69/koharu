@@ -103,6 +103,9 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
                 app.bring_forward();
             }
         });
+    // Koharu's off-screen browser UI never plays audio; muting Chromium avoids
+    // opening CoreAudio streams or triggering macOS speaker-amp wake/sleep pops.
+    let cef = cef.command_line_arg("mute-audio", None::<&str>);
     // A shared texture opens only on the GPU that made it.
     let cef = match sharing.flatten() {
         Some(luid) => cef.command_line_arg("use-adapter-luid", Some(luid)),

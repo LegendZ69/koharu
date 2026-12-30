@@ -120,6 +120,7 @@ pub(crate) async fn inpaint(
     let member = &task.members[0];
     let (reader, painted) = (member.clone(), area.clone());
     let work = tokio::task::spawn_blocking(move || {
+        let _qos = koharu_runtime::enter_utility_qos();
         let _span =
             tracing::info_span!("read", stage = %Stage::Inpaint, page = reader.index + 1).entered();
         match &painted {

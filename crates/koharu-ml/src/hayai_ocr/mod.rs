@@ -53,7 +53,7 @@ impl HayaiOcr {
             config.vocab_size
         );
         let _turn = Turn::take(Library::Torch);
-        let processor = ImageProcessor::new(device);
+        let processor = ImageProcessor::new();
 
         let mut model = Model::new(&config, &tokenizer, device, kind)?;
         model.load(&weights)?;

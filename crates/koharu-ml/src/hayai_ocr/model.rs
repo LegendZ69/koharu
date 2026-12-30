@@ -25,6 +25,12 @@ use super::{
 /// `num_beams` and `repetition_penalty` arguments.
 const MAX_NEW_TOKENS: i64 = 128;
 const RMS_NORM_EPS: f64 = 1e-6;
+/// On Apple Silicon MPS, chunk crops into small power-of-two batch sizes and
+/// bucket sequence lengths so libtorch's unbounded `MPSGraphCache` stays tiny
+/// instead of compiling new graphs for every `(crops, patches, tokens, step)`.
+const MPS_MAX_BATCH: usize = 8;
+const MPS_PATCH_BUCKET: i64 = 128;
+const MPS_VISION_BUCKET: i64 = 64;
 
 #[derive(Debug)]
 pub(super) struct Model {
@@ -33,6 +39,8 @@ pub(super) struct Model {
     decoder: Decoder,
     text_rope_cos: Tensor,
     text_rope_sin: Tensor,
+    text_rope_cos_cpu: Option<Tensor>,
+    text_rope_sin_cpu: Option<Tensor>,
     bos_token_id: i64,
     eos_token_id: i64,
 }
@@ -61,6 +69,14 @@ impl Model {
         let angles = Tensor::cat(&[positions.alias()?, positions], -1)?;
         let text_rope_cos = angles.cos()?;
         let text_rope_sin = angles.sin()?;
+        let (text_rope_cos_cpu, text_rope_sin_cpu) = if device == Device::Mps {
+            (
+                Some(text_rope_cos.to(Device::Cpu)?),
+                Some(text_rope_sin.to(Device::Cpu)?),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             vs,
@@ -68,6 +84,8 @@ impl Model {
             decoder,
             text_rope_cos,
             text_rope_sin,
+            text_rope_cos_cpu,
+            text_rope_sin_cpu,
             bos_token_id: tokenizer.bos_token_id(),
             eos_token_id: tokenizer.eos_token_id(),
         })
@@ -75,6 +93,11 @@ impl Model {
 
     pub(super) fn load(&mut self, path: impl AsRef<Path>) -> Result<()> {
         self.vs.load(path)?;
+        if self.vs.root().device() == Device::Mps {
+            self.vision_encoder
+                .embeddings
+                .cache_cpu_position_embeddings()?;
+        }
         Ok(())
     }
 
@@ -87,7 +110,35 @@ impl Model {
         tokenizer: &Tokenizer,
         device: Device,
     ) -> Result<Vec<Vec<i64>>> {
+        ensure!(!inputs.is_empty(), "Hayai OCR needs at least one crop");
+        if device != Device::Mps {
+            let refs: Vec<&ImageInput> = inputs.iter().collect();
+            return self.generate_batch(&refs, tokenizer, device);
+        }
+        let mut out = Vec::with_capacity(inputs.len());
+        for chunk in inputs.chunks(MPS_MAX_BATCH) {
+            let actual = chunk.len();
+            let padded = actual.next_power_of_two();
+            let mut batch: Vec<&ImageInput> = Vec::with_capacity(padded);
+            batch.extend(chunk.iter());
+            while batch.len() < padded {
+                batch.push(&chunk[actual - 1]);
+            }
+            let mut decoded = self.generate_batch(&batch, tokenizer, device)?;
+            decoded.truncate(actual);
+            out.extend(decoded);
+        }
+        Ok(out)
+    }
+
+    fn generate_batch(
+        &self,
+        inputs: &[&ImageInput],
+        tokenizer: &Tokenizer,
+        device: Device,
+    ) -> Result<Vec<Vec<i64>>> {
         let kind = self.vs.kind();
+        let is_mps = device == Device::Mps;
         let rows = inputs.len();
         ensure!(rows > 0, "Hayai OCR needs at least one crop");
         let spatial_shapes = inputs
@@ -98,7 +149,12 @@ impl Model {
             .iter()
             .map(|&[height, width]| height * width)
             .collect::<Vec<_>>();
-        let patches = lengths.iter().copied().max().unwrap_or(1);
+        let raw_patches = lengths.iter().copied().max().unwrap_or(1);
+        let patches = if is_mps {
+            bucket_up(raw_patches, MPS_PATCH_BUCKET)
+        } else {
+            raw_patches
+        };
         let pixel_values = Tensor::stack(
             &inputs
                 .iter()
@@ -111,31 +167,36 @@ impl Model {
                 .collect::<koharu_torch::Result<Vec<_>>>()?,
             0,
         )?
+        .to(device)?
         .to_kind(kind)?;
 
         // Padded patches are masked as keys; their own rows are never read,
-        // since the projector gathers inside each crop's grid.
-        let key_mask = if lengths.iter().any(|&length| length < patches) {
-            let valid = lengths
+        // since the projector gathers inside each crop's grid. On MPS always
+        // pass the mask so SDPA compiles one uniform graph per bucket.
+        let key_mask = if is_mps || lengths.iter().any(|&length| length < patches) {
+            let valid: Vec<f32> = lengths
                 .iter()
-                .flat_map(|&length| (0..patches).map(move |patch| i64::from(patch < length)))
-                .collect::<Vec<_>>();
-            Some(additive_mask(
-                &Tensor::from_slice(&valid)?
-                    .view([rows as i64, patches])?
-                    .to(device)?,
-                kind,
-            )?)
+                .flat_map(|&length| {
+                    (0..patches).map(move |patch| if patch < length { 0.0 } else { f32::MIN })
+                })
+                .collect();
+            Some(
+                Tensor::from_slice(&valid)?
+                    .view([rows as i64, 1, 1, patches])?
+                    .to(device)?
+                    .to_kind(kind)?,
+            )
         } else {
             None
         };
         let (encoder_states, visual_features) =
             self.vision_encoder
                 .forward(&pixel_values, &spatial_shapes, key_mask.as_ref())?;
-        let (vision_embeddings, merged_shapes, blocks) = self
-            .decoder
-            .projector
-            .forward(&visual_features, &spatial_shapes)?;
+        let vision_bucket = if is_mps { MPS_VISION_BUCKET } else { 1 };
+        let (vision_embeddings, merged_shapes, blocks) =
+            self.decoder
+                .projector
+                .forward(&visual_features, &spatial_shapes, vision_bucket)?;
         // One residual onto the visual tokens for each decoder layer.
         let depth_residuals = self.decoder.depth_fusion.forward(
             &encoder_states,
@@ -155,70 +216,50 @@ impl Model {
         let m_vision = hidden.size()[1] - 1;
         let total_length = m_vision + 1;
         // Block-causal prefill mask: bidirectional across visual tokens, causal
-        // onto the text token (upstream `generate_block_causal_mask`).
-        let text_future = Tensor::cat(
-            &[
-                Tensor::full([m_vision, 1], f64::NEG_INFINITY, (kind, device))?,
-                Tensor::zeros([1, 1], (kind, device))?,
-            ],
-            0,
-        )?;
-        let prefill_mask = Tensor::cat(
-            &[
-                Tensor::zeros([total_length, m_vision], (kind, device))?,
-                text_future,
-            ],
-            1,
-        )?
-        .unsqueeze(0)?
-        .unsqueeze(0)?;
-
-        // Tokens past a crop's own merged grid only pad the batch; upstream
-        // masks them as keys in prefill and in every decoding step.
-        let vision_keys = merged_shapes
-            .iter()
-            .flat_map(|&[height, width]| {
-                (0..m_vision).map(move |token| i64::from(token < height * width))
-            })
-            .collect::<Vec<_>>();
-        let vision_key_mask = if vision_keys.contains(&0) {
-            Some(additive_mask(
-                &Tensor::from_slice(&vision_keys)?
-                    .view([rows as i64, m_vision])?
-                    .to(device)?,
-                kind,
-            )?)
-        } else {
-            None
-        };
-        let key_mask = |text_keys: i64| -> koharu_torch::Result<Option<Tensor>> {
-            vision_key_mask
-                .as_ref()
-                .map(|vision| {
-                    Tensor::cat(
-                        &[
-                            vision.alias()?,
-                            Tensor::zeros([rows as i64, 1, 1, text_keys], (kind, device))?,
-                        ],
-                        3,
-                    )
-                })
-                .transpose()
-        };
-        let prefill_mask = match key_mask(1)? {
-            Some(keys) => prefill_mask.add_tensor(&keys, 1)?,
-            None => prefill_mask,
-        };
+        // onto the text token (upstream `generate_block_causal_mask`), combined
+        // with per-crop visual padding masks on CPU for a single transfer.
+        let mut prefill_buf = vec![0.0f32; rows * (total_length * total_length) as usize];
+        for (row, &[height, width]) in merged_shapes.iter().enumerate() {
+            let valid = (height * width) as usize;
+            let total = total_length as usize;
+            let vision = m_vision as usize;
+            let row_offset = row * total * total;
+            for q in 0..total {
+                let q_offset = row_offset + q * total;
+                for k in valid..vision {
+                    prefill_buf[q_offset + k] = f32::MIN;
+                }
+                if q < vision {
+                    prefill_buf[q_offset + vision] = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let prefill_mask = Tensor::from_slice(&prefill_buf)?
+            .view([rows as i64, 1, total_length, total_length])?
+            .to(device)?
+            .to_kind(kind)?;
 
         // Each crop's angles: its merged grid's, then its padding tokens',
         // which upstream leaves at cos=1 / sin=0 (no rotation), then the
         // first text position's.
+        let rope_device = if is_mps {
+            Device::Cpu
+        } else {
+            self.text_rope_cos.device()
+        };
+        let rope_cos_src = self
+            .text_rope_cos_cpu
+            .as_ref()
+            .unwrap_or(&self.text_rope_cos);
+        let rope_sin_src = self
+            .text_rope_sin_cpu
+            .as_ref()
+            .unwrap_or(&self.text_rope_sin);
         let mut cos = Vec::with_capacity(rows);
         let mut sin = Vec::with_capacity(rows);
         for &[patch_height, patch_width] in &merged_shapes {
-            let (visual_cos, visual_sin) = self.visual_rope(patch_height, patch_width)?;
+            let (visual_cos, visual_sin) = visual_rope(patch_height, patch_width, rope_device)?;
             let padding_rows = m_vision - patch_height * patch_width;
-            let rope_device = self.text_rope_cos.device();
             let padding_cos = Tensor::ones(
                 [padding_rows, decoder::HEAD_DIM / 2],
                 (Kind::Float, rope_device),
@@ -228,18 +269,34 @@ impl Model {
                 (Kind::Float, rope_device),
             )?;
             cos.push(Tensor::cat(
-                &[visual_cos, padding_cos, self.text_rope_cos.narrow(0, 0, 1)?],
+                &[visual_cos, padding_cos, rope_cos_src.narrow(0, 0, 1)?],
                 0,
             )?);
             sin.push(Tensor::cat(
-                &[visual_sin, padding_sin, self.text_rope_sin.narrow(0, 0, 1)?],
+                &[visual_sin, padding_sin, rope_sin_src.narrow(0, 0, 1)?],
                 0,
             )?);
         }
-        let cos = Tensor::stack(&cos, 0)?;
-        let sin = Tensor::stack(&sin, 0)?;
+        let cos = Tensor::stack(&cos, 0)?.to(device)?;
+        let sin = Tensor::stack(&sin, 0)?.to(device)?;
 
-        let mut caches: Vec<LayerCache> = Vec::with_capacity(self.decoder.layers.len());
+        // Static KV-cache across all `MAX_NEW_TOKENS` steps: avoids O(T^2)
+        // reallocations and keeps every decode step on one fixed graph shape
+        // on MPS instead of compiling 128 distinct KV-length graphs per bucket.
+        let max_total_len = m_vision + MAX_NEW_TOKENS;
+        let mut caches = (0..self.decoder.layers.len())
+            .map(|_| {
+                LayerCache::new(
+                    rows as i64,
+                    decoder::KEY_VALUE_HEADS,
+                    max_total_len,
+                    decoder::HEAD_DIM,
+                    kind,
+                    device,
+                )
+            })
+            .collect::<koharu_torch::Result<Vec<_>>>()?;
+
         for (index, layer) in self.decoder.layers.iter().enumerate() {
             // Upstream `_reference_generate` adds each layer's depth
             // residual to the visual tokens before the layer runs.
@@ -252,14 +309,7 @@ impl Model {
                 ],
                 1,
             )?;
-            let (next_hidden_states, present) = layer.forward(
-                &hidden,
-                Some(&prefill_mask),
-                (&cos, &sin),
-                caches.get(index),
-            )?;
-            hidden = next_hidden_states;
-            caches.push(present);
+            hidden = layer.prefill(&hidden, &prefill_mask, (&cos, &sin), &mut caches[index])?;
         }
         let logits = self.decoder.logits(&hidden)?;
 
@@ -275,6 +325,23 @@ impl Model {
             .map(|(&token, &finished)| if finished { Vec::new() } else { vec![token] })
             .collect::<Vec<_>>();
 
+        // Base decode mask: masks padded vision keys (`valid..m_vision`) while
+        // leaving valid vision keys and text positions unmasked; each step adds
+        // a constant-shape future mask for positions `> m_vision + step`.
+        let mut base_decode = vec![0.0f32; rows * max_total_len as usize];
+        for (row, &[height, width]) in merged_shapes.iter().enumerate() {
+            let valid = (height * width) as usize;
+            let row_offset = row * max_total_len as usize;
+            for k in valid..m_vision as usize {
+                base_decode[row_offset + k] = f32::MIN;
+            }
+        }
+        let base_decode_mask = Tensor::from_slice(&base_decode)?
+            .view([rows as i64, 1, 1, max_total_len])?
+            .to(device)?
+            .to_kind(kind)?;
+        let cache_positions = Tensor::arange(max_total_len, (Kind::Int64, device))?;
+
         for step in 1..MAX_NEW_TOKENS {
             if finished.iter().all(|finished| *finished) {
                 break;
@@ -288,19 +355,32 @@ impl Model {
                 .view([rows as i64, 1])?
                 .to(device)?;
             let embedding = self.decoder.token_embeddings.forward(&current_input)?;
-            let cos_step = self.text_rope_cos.narrow(0, step, 1)?.unsqueeze(0)?;
-            let sin_step = self.text_rope_sin.narrow(0, step, 1)?.unsqueeze(0)?;
+            let step_idx = Tensor::from_slice(&[step])?.to(device)?;
+            let pos_idx = Tensor::from_slice(&[m_vision + step])?.to(device)?;
+            let cos_step = self
+                .text_rope_cos
+                .index_select(0, &step_idx)?
+                .unsqueeze(0)?;
+            let sin_step = self
+                .text_rope_sin
+                .index_select(0, &step_idx)?
+                .unsqueeze(0)?;
             hidden = embedding;
-            let step_mask = key_mask(step + 1)?;
+            let future_mask = cache_positions
+                .gt_tensor(&pos_idx)?
+                .to_kind(Kind::Float)?
+                .mul_scalar(f32::MIN as f64)?
+                .to_kind(kind)?
+                .view([1, 1, 1, max_total_len])?;
+            let step_mask = base_decode_mask.add_tensor(&future_mask, 1)?;
             for (index, layer) in self.decoder.layers.iter().enumerate() {
-                let (next_hidden_states, present) = layer.forward(
+                hidden = layer.decode_step(
                     &hidden,
-                    step_mask.as_ref(),
+                    &step_mask,
                     (&cos_step, &sin_step),
-                    caches.get(index),
+                    &mut caches[index],
+                    &pos_idx,
                 )?;
-                caches[index] = present;
-                hidden = next_hidden_states;
             }
             let step_logits = self.decoder.logits(&hidden)?;
             let next_tokens = Vec::<i64>::try_from(step_logits.argmax(-1, false)?)?;
@@ -317,24 +397,30 @@ impl Model {
         }
         Ok(tokens)
     }
+}
 
-    /// Interleaved 2D rotary angles over this image's patch grid
-    /// (upstream `_get_2d_visual_freqs`), returning `(cos, sin)` of shape
-    /// `(height * width, head_dim / 2)`.
-    fn visual_rope(&self, height: i64, width: i64) -> koharu_torch::Result<(Tensor, Tensor)> {
-        let device = self.text_rope_cos.device();
-        let inv_freq = inverse_frequencies(decoder::HEAD_DIM / 2, decoder::ROPE_THETA, device)?;
-        let grid_y = Tensor::arange(height, (Kind::Float, device))?
-            .unsqueeze(1)?
-            .matmul(&inv_freq.unsqueeze(0)?)?;
-        let grid_x = Tensor::arange(width, (Kind::Float, device))?
-            .unsqueeze(1)?
-            .matmul(&inv_freq.unsqueeze(0)?)?;
-        let grid_y = grid_y.unsqueeze(1)?.expand([height, width, -1], false)?;
-        let grid_x = grid_x.unsqueeze(0)?.expand([height, width, -1], false)?;
-        let angles = Tensor::cat(&[grid_y, grid_x], -1)?.flatten_using_ints(0, 1)?;
-        Ok((angles.cos()?, angles.sin()?))
+fn bucket_up(value: i64, bucket: i64) -> i64 {
+    if bucket <= 1 {
+        return value.max(1);
     }
+    ((value.max(1) + bucket - 1) / bucket) * bucket
+}
+
+/// Interleaved 2D rotary angles over this image's patch grid
+/// (upstream `_get_2d_visual_freqs`), returning `(cos, sin)` of shape
+/// `(height * width, head_dim / 2)`.
+fn visual_rope(height: i64, width: i64, device: Device) -> koharu_torch::Result<(Tensor, Tensor)> {
+    let inv_freq = inverse_frequencies(decoder::HEAD_DIM / 2, decoder::ROPE_THETA, device)?;
+    let grid_y = Tensor::arange(height, (Kind::Float, device))?
+        .unsqueeze(1)?
+        .matmul(&inv_freq.unsqueeze(0)?)?;
+    let grid_x = Tensor::arange(width, (Kind::Float, device))?
+        .unsqueeze(1)?
+        .matmul(&inv_freq.unsqueeze(0)?)?;
+    let grid_y = grid_y.unsqueeze(1)?.expand([height, width, -1], false)?;
+    let grid_x = grid_x.unsqueeze(0)?.expand([height, width, -1], false)?;
+    let angles = Tensor::cat(&[grid_y, grid_x], -1)?.flatten_using_ints(0, 1)?;
+    Ok((angles.cos()?, angles.sin()?))
 }
 
 fn inverse_frequencies(d_axis: i64, theta: f64, device: Device) -> koharu_torch::Result<Tensor> {
@@ -372,17 +458,6 @@ fn apply_rotary_emb(
     Tensor::stack(&[rotated_even, rotated_odd], -1)?
         .reshape(&original_size)?
         .to_kind(original_kind)
-}
-
-/// Converts a `[batch, keys]` padding mask into an additive SDPA bias,
-/// `[batch, 1, 1, keys]`, where `0` entries become forbidden keys.
-fn additive_mask(mask: &Tensor, kind: Kind) -> koharu_torch::Result<Tensor> {
-    mask.lt_scalar(0.5)?
-        .to_kind(Kind::Float)?
-        .mul_scalar(f32::MIN as f64)?
-        .to_kind(kind)?
-        .unsqueeze(1)?
-        .unsqueeze(1)
 }
 
 #[derive(Debug)]
@@ -475,6 +550,9 @@ struct VisionEmbeddings {
     /// a linear layer over flattened patches.
     patch_embedding: nn::Linear,
     position_embedding: nn::Embedding,
+    /// Host copy of `position_embedding.ws` (F32) on MPS so per-crop 2D
+    /// bilinear resizing does not compile an MPSGraphExecutable per grid size.
+    position_embedding_cpu: Option<Tensor>,
 }
 
 impl VisionEmbeddings {
@@ -492,7 +570,18 @@ impl VisionEmbeddings {
                 siglip2::HIDDEN_SIZE,
                 Default::default(),
             )?,
+            position_embedding_cpu: None,
         })
+    }
+
+    fn cache_cpu_position_embeddings(&mut self) -> koharu_torch::Result<()> {
+        self.position_embedding_cpu = Some(
+            self.position_embedding
+                .ws
+                .to(Device::Cpu)?
+                .to_kind(Kind::Float)?,
+        );
+        Ok(())
     }
 
     /// Patch embeddings plus each image's position embeddings, resized to its
@@ -514,21 +603,37 @@ impl VisionEmbeddings {
                     .constant_pad_nd([0, 0, 0, patches - height * width], 0)
             })
             .collect::<koharu_torch::Result<Vec<_>>>()?;
-        patch_embeds.add_tensor(&Tensor::stack(&position_embeddings, 0)?, 1)
+        let stacked = Tensor::stack(&position_embeddings, 0)?;
+        let stacked = if self.position_embedding_cpu.is_some() {
+            stacked
+                .to(pixel_values.device())?
+                .to_kind(self.position_embedding.ws.kind())?
+        } else {
+            stacked
+        };
+        patch_embeds.add_tensor(&stacked, 1)
     }
 
     fn position_embeddings(&self, height: i64, width: i64) -> koharu_torch::Result<Tensor> {
         // Antialiased bilinear interpolation of the square base grid to this
         // image's patch shape, as upstream: a grid side under 16 shrinks.
         let size = siglip2::POSITION_EMBEDDING_SIZE;
-        self.position_embedding
-            .ws
+        let base = self
+            .position_embedding_cpu
+            .as_ref()
+            .unwrap_or(&self.position_embedding.ws);
+        let resized = base
             .reshape([size, size, siglip2::HIDDEN_SIZE])?
             .permute([2, 0, 1])?
             .unsqueeze(0)?
             .to_kind(Kind::Float)?
-            .internal_upsample_bilinear2d_aa([height, width], false, None::<f64>, None::<f64>)?
-            .to_kind(self.position_embedding.ws.kind())?
+            .internal_upsample_bilinear2d_aa([height, width], false, None::<f64>, None::<f64>)?;
+        let resized = if self.position_embedding_cpu.is_some() {
+            resized
+        } else {
+            resized.to_kind(self.position_embedding.ws.kind())?
+        };
+        resized
             .reshape([siglip2::HIDDEN_SIZE, height * width])?
             .transpose_int(0, 1)
     }
@@ -783,12 +888,13 @@ impl Projector {
 
     /// The tokens of `(batch, patches, d_vision)` patch features laid out
     /// row-major on `spatial_shapes`, padded to the batch's longest merged
-    /// grid, each crop's merged grid, and the flat patch index of each
-    /// token's 2x2 block, which depth fusion pools by.
+    /// grid (bucketed on MPS), each crop's merged grid, and the flat patch
+    /// index of each token's 2x2 block, which depth fusion pools by.
     fn forward(
         &self,
         visual_features: &Tensor,
         spatial_shapes: &[[i64; 2]],
+        length_bucket: i64,
     ) -> koharu_torch::Result<(Tensor, Vec<[i64; 2]>, Tensor)> {
         let r = decoder::DOWNSCALE;
         let size = visual_features.size();
@@ -797,12 +903,13 @@ impl Projector {
             .iter()
             .map(|&[height, width]| [(height + r - 1) / r, (width + r - 1) / r])
             .collect::<Vec<_>>();
-        let length = merged
+        let raw_length = merged
             .iter()
             .map(|&[height, width]| height * width)
             .max()
             .unwrap_or(0)
             .max(1);
+        let length = bucket_up(raw_length, length_bucket);
         // Upstream `gather_patches`: the r x r neighbours of every merged
         // token, clamped into the grid, which replicate-pads its bottom and
         // right edges. Tokens past a crop's own grid gather clamped garbage
@@ -1049,24 +1156,39 @@ impl DecoderLayer {
         })
     }
 
-    fn forward(
+    fn prefill(
         &self,
         hidden_states: &Tensor,
-        attention_mask: Option<&Tensor>,
+        attention_mask: &Tensor,
         rope: (&Tensor, &Tensor),
-        past_key_value: Option<&LayerCache>,
-    ) -> koharu_torch::Result<(Tensor, LayerCache)> {
+        cache: &mut LayerCache,
+    ) -> koharu_torch::Result<Tensor> {
         let normalized = self.attn_norm.forward(hidden_states)?;
-        let (attention, present) =
-            self.attn
-                .forward(&normalized, attention_mask, rope, past_key_value)?;
+        let attention = self
+            .attn
+            .prefill(&normalized, attention_mask, rope, cache)?;
         let hidden_states =
             hidden_states.add_tensor(&self.attn_res_scale.mul_tensor(&attention)?, 1)?;
         let ffn = self.ffn.forward(&self.ffn_norm.forward(&hidden_states)?)?;
-        Ok((
-            hidden_states.add_tensor(&self.ffn_res_scale.mul_tensor(&ffn)?, 1)?,
-            present,
-        ))
+        hidden_states.add_tensor(&self.ffn_res_scale.mul_tensor(&ffn)?, 1)
+    }
+
+    fn decode_step(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: &Tensor,
+        rope: (&Tensor, &Tensor),
+        cache: &mut LayerCache,
+        pos_idx: &Tensor,
+    ) -> koharu_torch::Result<Tensor> {
+        let normalized = self.attn_norm.forward(hidden_states)?;
+        let attention = self
+            .attn
+            .decode_step(&normalized, attention_mask, rope, cache, pos_idx)?;
+        let hidden_states =
+            hidden_states.add_tensor(&self.attn_res_scale.mul_tensor(&attention)?, 1)?;
+        let ffn = self.ffn.forward(&self.ffn_norm.forward(&hidden_states)?)?;
+        hidden_states.add_tensor(&self.ffn_res_scale.mul_tensor(&ffn)?, 1)
     }
 }
 
@@ -1119,13 +1241,11 @@ impl GroupedQueryAttention {
         })
     }
 
-    fn forward(
+    fn project(
         &self,
         hidden_states: &Tensor,
-        attention_mask: Option<&Tensor>,
         (cos, sin): (&Tensor, &Tensor),
-        past_key_value: Option<&LayerCache>,
-    ) -> koharu_torch::Result<(Tensor, LayerCache)> {
+    ) -> koharu_torch::Result<(Tensor, Tensor, Tensor, i64, i64)> {
         let size = hidden_states.size();
         let [batch_size, sequence_length] = [size[0], size[1]];
         let query_shape = [batch_size, sequence_length, self.query_heads, self.head_dim];
@@ -1156,26 +1276,30 @@ impl GroupedQueryAttention {
             .forward(hidden_states)?
             .view(kv_shape)?
             .transpose_int(1, 2)?;
+        Ok((query, key, value, batch_size, sequence_length))
+    }
 
-        let (key, value) = match past_key_value {
-            Some(cache) => (
-                Tensor::cat(&[cache.key.alias()?, key], 2)?,
-                Tensor::cat(&[cache.value.alias()?, value], 2)?,
-            ),
-            None => (key, value),
-        };
-        let present = LayerCache {
-            key: key.alias()?,
-            value: value.alias()?,
-        };
-
-        // Native GQA lets CUDA select flash or memory-efficient SDPA kernels
-        // instead of physically repeating K/V heads like the reference code.
+    fn prefill(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: &Tensor,
+        rope: (&Tensor, &Tensor),
+        cache: &mut LayerCache,
+    ) -> koharu_torch::Result<Tensor> {
+        let (query, key, value, batch_size, sequence_length) = self.project(hidden_states, rope)?;
+        cache
+            .key
+            .narrow(2, 0, sequence_length)?
+            .copy_(&key, false)?;
+        cache
+            .value
+            .narrow(2, 0, sequence_length)?
+            .copy_(&value, false)?;
         let attention = Tensor::scaled_dot_product_attention(
             &query,
             &key,
             &value,
-            attention_mask,
+            Some(attention_mask),
             0.0,
             false,
             (self.head_dim as f64).powf(-0.5),
@@ -1188,7 +1312,38 @@ impl GroupedQueryAttention {
             sequence_length,
             self.query_heads * self.head_dim,
         ])?;
-        Ok((self.w_o.forward(&attention)?, present))
+        self.w_o.forward(&attention)
+    }
+
+    fn decode_step(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: &Tensor,
+        rope: (&Tensor, &Tensor),
+        cache: &mut LayerCache,
+        pos_idx: &Tensor,
+    ) -> koharu_torch::Result<Tensor> {
+        let (query, key, value, batch_size, sequence_length) = self.project(hidden_states, rope)?;
+        cache.key.index_copy_(2, pos_idx, &key)?;
+        cache.value.index_copy_(2, pos_idx, &value)?;
+        let attention = Tensor::scaled_dot_product_attention(
+            &query,
+            &cache.key,
+            &cache.value,
+            Some(attention_mask),
+            0.0,
+            false,
+            (self.head_dim as f64).powf(-0.5),
+            true,
+        )?
+        .transpose_int(1, 2)?
+        .contiguous(koharu_torch::MemoryFormat::Contiguous)?
+        .reshape([
+            batch_size,
+            sequence_length,
+            self.query_heads * self.head_dim,
+        ])?;
+        self.w_o.forward(&attention)
     }
 }
 
@@ -1196,6 +1351,22 @@ impl GroupedQueryAttention {
 struct LayerCache {
     key: Tensor,
     value: Tensor,
+}
+
+impl LayerCache {
+    fn new(
+        rows: i64,
+        kv_heads: i64,
+        max_len: i64,
+        head_dim: i64,
+        kind: Kind,
+        device: Device,
+    ) -> koharu_torch::Result<Self> {
+        Ok(Self {
+            key: Tensor::zeros([rows, kv_heads, max_len, head_dim], (kind, device))?,
+            value: Tensor::zeros([rows, kv_heads, max_len, head_dim], (kind, device))?,
+        })
+    }
 }
 
 #[derive(Debug)]

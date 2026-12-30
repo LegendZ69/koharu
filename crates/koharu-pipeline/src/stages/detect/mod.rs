@@ -83,6 +83,7 @@ pub(crate) async fn detect(
     let member = &task.members[0];
     let read = member.clone();
     let scan = tokio::task::spawn_blocking(move || {
+        let _qos = koharu_runtime::enter_utility_qos();
         let _span =
             tracing::info_span!("read", stage = %Stage::Detect, page = read.index + 1).entered();
         read.scan()
@@ -121,6 +122,7 @@ pub(crate) async fn detect(
     let page = member.page;
     let name = config.model.to_string();
     let (layout, typography, masks, crops) = tokio::task::spawn_blocking(move || {
+        let _qos = koharu_runtime::enter_utility_qos();
         let pixels = scan.to_rgb8();
         let layout = {
             let _span = tracing::info_span!("layout").entered();

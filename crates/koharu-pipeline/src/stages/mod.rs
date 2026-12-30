@@ -190,6 +190,7 @@ impl Member {
     ) -> anyhow::Result<()> {
         let member = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _qos = koharu_runtime::enter_utility_qos();
             let _span = info_span!("write", %stage, page = member.index + 1).entered();
             let mut session = member.session.lock();
             if member.cancel.is_cancelled() {

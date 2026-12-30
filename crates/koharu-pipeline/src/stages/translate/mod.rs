@@ -260,6 +260,7 @@ pub(crate) async fn translate(
     let (vision, target) = (translator.vision, translator.target.clone());
     let (loaded, skipped): (Vec<(Member, Page)>, Vec<Member>) =
         tokio::task::spawn_blocking(move || -> Result<_> {
+            let _qos = koharu_runtime::enter_utility_qos();
             let mut out = Vec::with_capacity(members.len());
             let mut skipped = Vec::new();
             for member in members {

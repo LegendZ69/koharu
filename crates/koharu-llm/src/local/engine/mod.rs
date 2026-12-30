@@ -101,6 +101,7 @@ pub(super) fn serve(
     ready: SyncSender<Result<Loaded>>,
     queue: Receiver<Job>,
 ) {
+    koharu_runtime::set_utility_qos();
     let turn = Turn::take(Library::Ggml);
     let (model, size) = match load::model(&files, size) {
         Ok(loaded) => loaded,

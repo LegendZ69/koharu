@@ -139,6 +139,104 @@ pub(super) fn pad_img_to_modulo(tensor: Tensor, modulo: u32) -> Result<Tensor> {
         .index_select(3, &width_indices)?)
 }
 
+/// Builds symmetrically padded `[1, 3, out_height, out_width]` image and
+/// `[1, 1, out_height, out_width]` binary mask tensors on CPU before a single
+/// transfer to MPS so no arbitrary-shape tensor ever triggers an MPS graph.
+pub(super) fn prepare_mps_inputs(
+    image: &RgbImage,
+    mask: &GrayImage,
+    modulo: u32,
+) -> Result<(Tensor, Tensor, u32, u32)> {
+    let (width, height) = image.dimensions();
+    let out_width = ceil_modulo(width, modulo);
+    let out_height = ceil_modulo(height, modulo);
+    let src_x: Vec<usize> = (0..out_width)
+        .map(|x| crate::image::symmetric_index(x, width) as usize)
+        .collect();
+    let src_y: Vec<usize> = (0..out_height)
+        .map(|y| crate::image::symmetric_index(y, height) as usize)
+        .collect();
+
+    let (w, ow, oh) = (width as usize, out_width as usize, out_height as usize);
+    let plane = ow * oh;
+    let mut img_chw = vec![0.0f32; 3 * plane];
+    let mut mask_hw = vec![0.0f32; plane];
+    let img_raw = image.as_raw();
+    let mask_raw = mask.as_raw();
+
+    for (dy, &sy) in src_y.iter().enumerate() {
+        let dst_row = dy * ow;
+        let src_row_img = sy * w * 3;
+        let src_row_mask = sy * w;
+        for (dx, &sx) in src_x.iter().enumerate() {
+            let dst = dst_row + dx;
+            let p = src_row_img + sx * 3;
+            img_chw[dst] = f32::from(img_raw[p]) / 255.0;
+            img_chw[plane + dst] = f32::from(img_raw[p + 1]) / 255.0;
+            img_chw[2 * plane + dst] = f32::from(img_raw[p + 2]) / 255.0;
+            mask_hw[dst] = if mask_raw[src_row_mask + sx] > 0 {
+                1.0
+            } else {
+                0.0
+            };
+        }
+    }
+
+    let model_image = Tensor::from_slice(&img_chw)?
+        .view([1, 3, i64::from(out_height), i64::from(out_width)])?
+        .to(Device::Mps)?;
+    let model_mask = Tensor::from_slice(&mask_hw)?
+        .view([1, 1, i64::from(out_height), i64::from(out_width)])?
+        .to(Device::Mps)?;
+    Ok((model_image, model_mask, out_width, out_height))
+}
+
+/// Crops `[1, 3, out_height, out_width]` CHW `u8` predictions back to
+/// `image`'s dimensions and alpha-blends them with `image` by `mask` on CPU,
+/// matching the tensor postprocessing arithmetic without MPS shape graphs.
+pub(super) fn blend_mps_output(
+    predicted_chw: &[u8],
+    out_width: u32,
+    out_height: u32,
+    image: &RgbImage,
+    mask: &GrayImage,
+) -> Result<RgbImage> {
+    let (width, height) = image.dimensions();
+    let (w, h, ow, oh) = (
+        width as usize,
+        height as usize,
+        out_width as usize,
+        out_height as usize,
+    );
+    let plane = ow * oh;
+    anyhow::ensure!(
+        predicted_chw.len() == 3 * plane,
+        "unexpected LaMa output length {} for 3x{}x{}",
+        predicted_chw.len(),
+        oh,
+        ow
+    );
+    let img_raw = image.as_raw();
+    let mask_raw = mask.as_raw();
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let pred_row = y * ow;
+        let orig_row = y * w;
+        for x in 0..w {
+            let alpha = f32::from(mask_raw[orig_row + x]) / 255.0;
+            let inv_alpha = 1.0 - alpha;
+            let pred_idx = pred_row + x;
+            let dst = (orig_row + x) * 3;
+            for c in 0..3 {
+                let pred = f32::from(predicted_chw[c * plane + pred_idx]);
+                let orig = f32::from(img_raw[dst + c]);
+                rgb[dst + c] = (pred * alpha + orig * inv_alpha).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbImage::from_raw(width, height, rgb).context("failed to convert LaMa output to RGB image")
+}
+
 fn ceil_modulo(value: u32, modulo: u32) -> u32 {
     if value.is_multiple_of(modulo) {
         value
@@ -163,4 +261,50 @@ fn symmetric_indices(length: u32, output_length: u32, device: Device) -> Result<
         &indices.lt_scalar(length)?,
         &indices.sub_scalar(period, 1)?.neg()?.sub_scalar(1, 1)?,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{Luma, Rgb};
+
+    use super::*;
+
+    #[test]
+    fn blend_mps_output_crops_padded_canvas_and_blends_by_mask() -> Result<()> {
+        let mut image = RgbImage::new(3, 2);
+        let mut mask = GrayImage::new(3, 2);
+        for y in 0..2 {
+            for x in 0..3 {
+                image.put_pixel(x, y, Rgb([10, 20, 30]));
+            }
+        }
+        mask.put_pixel(0, 0, Luma([0]));
+        mask.put_pixel(1, 0, Luma([255]));
+        mask.put_pixel(2, 0, Luma([128]));
+
+        // Padded 4x4 CHW buffer filled with [210, 120, 60] inside the image region.
+        let (ow, oh) = (4u32, 4u32);
+        let plane = (ow * oh) as usize;
+        let mut pred = vec![0u8; 3 * plane];
+        for i in 0..plane {
+            pred[i] = 210;
+            pred[plane + i] = 120;
+            pred[2 * plane + i] = 60;
+        }
+        let out = blend_mps_output(&pred, ow, oh, &image, &mask)?;
+        assert_eq!(out.dimensions(), (3, 2));
+        // Unmasked pixel keeps original verbatim.
+        assert_eq!(*out.get_pixel(0, 0), Rgb([10, 20, 30]));
+        // Fully masked pixel takes predicted verbatim.
+        assert_eq!(*out.get_pixel(1, 0), Rgb([210, 120, 60]));
+        // Partially masked pixel matches alpha * pred + (1 - alpha) * orig.
+        let alpha = 128.0f32 / 255.0;
+        let expected = Rgb([
+            (210.0 * alpha + 10.0 * (1.0 - alpha)) as u8,
+            (120.0 * alpha + 20.0 * (1.0 - alpha)) as u8,
+            (60.0 * alpha + 30.0 * (1.0 - alpha)) as u8,
+        ]);
+        assert_eq!(*out.get_pixel(2, 0), expected);
+        Ok(())
+    }
 }

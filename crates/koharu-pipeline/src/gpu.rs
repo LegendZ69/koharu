@@ -115,6 +115,9 @@ impl Gpu {
                 };
                 let mut queue = FairQueue::default();
                 const IDLE_RESET: Duration = Duration::from_secs(5);
+                const MPS_TRIM_CHECK_INTERVAL: u32 = 8;
+                let mut calls_since_trim: u32 = 0;
+                koharu_runtime::set_utility_qos();
                 loop {
                     if models.shutdown.is_cancelled() {
                         break;
@@ -156,26 +159,46 @@ impl Gpu {
                             }
                             _ => None,
                         };
+                        if batch_project.is_some() {
+                            koharu_runtime::set_utility_qos();
+                        } else {
+                            koharu_runtime::set_user_initiated_qos();
+                        }
                         let started = Instant::now();
-                        (call.work)(&mut models);
+                        koharu_runtime::with_autorelease_pool(|| (call.work)(&mut models));
                         if let Some(project) = batch_project {
                             queue.record_batch(project, started.elapsed().as_micros() as u64);
                         }
-                        if is_stage && models.hardware.read().flush_gpu_cache_after_stage {
-                            models.empty_cache();
+                        if is_stage {
+                            calls_since_trim = calls_since_trim.saturating_add(1);
+                            let force_flush = models.hardware.read().flush_gpu_cache_after_stage;
+                            let metal_trim = matches!(
+                                models.device.map(|dev| dev.backend),
+                                Some(Backend::Metal)
+                            ) && (koharu_runtime::memory_pressure_elevated()
+                                || (calls_since_trim >= MPS_TRIM_CHECK_INTERVAL
+                                    && koharu_runtime::metal_memory_usage().is_some_and(
+                                        |(used, budget)| budget > 0 && used > budget / 5,
+                                    )));
+                            if force_flush || metal_trim {
+                                koharu_runtime::with_autorelease_pool(|| models.empty_cache());
+                                calls_since_trim = 0;
+                            }
                         }
                     }
                 }
                 // Drop every loaded model and flush libtorch's caching allocator
                 // before the thread exits so MPS/CUDA tensors are never freed
                 // concurrently with C++ static destructors at process exit.
-                if !models.loaded.is_empty() {
-                    models.loaded.clear();
-                    models.empty_cache();
-                    models.sync_mirror();
-                } else {
-                    models.empty_cache();
-                }
+                koharu_runtime::with_autorelease_pool(|| {
+                    if !models.loaded.is_empty() {
+                        models.loaded.clear();
+                        models.empty_cache();
+                        models.sync_mirror();
+                    } else {
+                        models.empty_cache();
+                    }
+                });
             })
             .expect("the OS starts a thread");
         Self(Arc::new(GpuInner {

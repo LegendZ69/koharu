@@ -96,6 +96,29 @@ impl Lama {
     fn pad_forward(&self, image: &RgbImage, mask: &GrayImage) -> Result<RgbImage> {
         let width = image.width();
         let height = image.height();
+        if self.device == Device::Mps {
+            // libtorch's MPS backend compiles and permanently caches an
+            // MPSGraphExecutable for every operator at every distinct input
+            // shape (koharu-rs/koharu#1295). Keeping both padding and alpha
+            // blending on the host guarantees that every tensor touching MPS
+            // has dimensions quantized to multiples of 128 (at most 49 shapes
+            // within `WHOLE`), preventing unbounded graph & wired Metal growth.
+            let (model_image, model_mask, out_width, out_height) =
+                processor::prepare_mps_inputs(image, mask, 128)?;
+            let output = self
+                .model
+                .forward(&model_image, &model_mask)?
+                .clamp(
+                    Some(koharu_torch::Scalar::from(0.0)),
+                    Some(koharu_torch::Scalar::from(1.0)),
+                )?
+                .mul_scalar(255.0)?
+                .to_kind(Kind::Uint8)?
+                .to(Device::Cpu)?
+                .view([-1])?;
+            let predicted = Vec::<u8>::try_from(&output)?;
+            return processor::blend_mps_output(&predicted, out_width, out_height, image, mask);
+        }
         let image_tensor = Tensor::from_slice(image.as_raw())?
             .view([i64::from(height), i64::from(width), 3])?
             .to(self.device)?
@@ -108,20 +131,10 @@ impl Lama {
             .unsqueeze(0)?
             .unsqueeze(0)?
             .contiguous(koharu_torch::MemoryFormat::Contiguous)?;
-        // Upstream pads to a multiple of 8. libtorch's MPS backend compiles a
-        // graph for each operator at each input shape, about 27 for a run
-        // here, and keeps them all, so windows of any size ran Koharu out of
-        // memory after some 600 of them (koharu-rs/koharu#1295). A multiple of
-        // 128 leaves at most 49 shapes within `WHOLE`.
-        let modulo = if self.device == Device::Mps { 128 } else { 8 };
-        let model_image = processor::pad_img_to_modulo(
-            image_tensor.to_kind(Kind::Float)?.div_scalar(255.0)?,
-            modulo,
-        )?;
-        let model_mask = processor::pad_img_to_modulo(
-            mask_tensor.gt_scalar(0.0)?.to_kind(Kind::Float)?,
-            modulo,
-        )?;
+        let model_image =
+            processor::pad_img_to_modulo(image_tensor.to_kind(Kind::Float)?.div_scalar(255.0)?, 8)?;
+        let model_mask =
+            processor::pad_img_to_modulo(mask_tensor.gt_scalar(0.0)?.to_kind(Kind::Float)?, 8)?;
         let output = (self
             .model
             .forward(&model_image, &model_mask)?
@@ -143,5 +156,44 @@ impl Lama {
             )?
             .to_kind(Kind::Uint8)?;
         processor::post_process(&output, width, height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
+
+    use super::Lama;
+
+    #[tokio::test]
+    #[ignore = "downloads the checkpoint and requires the LibTorch runtime"]
+    async fn mps_inference_preserves_unmasked_pixels_across_varied_sizes() -> Result<()> {
+        let device = koharu_runtime::device().await?;
+        let model = Lama::load(device).await?;
+        for (width, height) in [(241u32, 351u32), (302, 398), (490, 356)] {
+            let mut img = RgbImage::new(width, height);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                *px = Rgb([
+                    ((x * 7 + y) % 256) as u8,
+                    ((y * 5) % 256) as u8,
+                    ((x + y * 3) % 256) as u8,
+                ]);
+            }
+            let mut mask = GrayImage::new(width, height);
+            for y in 40..80 {
+                for x in 40..80 {
+                    mask.put_pixel(x, y, Luma([255]));
+                }
+            }
+            let out = model.inference(&DynamicImage::ImageRgb8(img.clone()), &mask)?;
+            assert_eq!(out.dimensions(), (width, height));
+            assert_eq!(out.get_pixel(0, 0), img.get_pixel(0, 0));
+            assert_eq!(
+                out.get_pixel(width - 1, height - 1),
+                img.get_pixel(width - 1, height - 1)
+            );
+        }
+        Ok(())
     }
 }

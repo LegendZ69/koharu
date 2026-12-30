@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use fast_image_resize::{FilterType, ResizeAlg};
 use image::DynamicImage;
-use koharu_torch::{Device, Kind, Tensor};
+use koharu_torch::{Kind, Tensor};
 use tokenizers::Tokenizer as HuggingFaceTokenizer;
 
 use super::config::siglip2;
@@ -24,23 +24,22 @@ const MIN_PATCHES: i64 = 64;
 const MAX_SCALE: f64 = 4.0;
 
 #[derive(Debug)]
-pub(super) struct ImageProcessor {
-    device: Device,
-}
+pub(super) struct ImageProcessor;
 
-/// One preprocessed crop in NaFlex layout.
+/// One preprocessed crop in NaFlex layout, kept on the host so a batch pads
+/// and transfers once without per-crop MPS graph compilation.
 #[derive(Debug)]
 pub(super) struct ImageInput {
-    /// Patchified pixels `(patches, channels * patch_size^2)`; generation
-    /// pads them to the batch's longest crop, as upstream does.
+    /// Patchified pixels `(patches, channels * patch_size^2)` on CPU;
+    /// generation pads them to the batch's bucketed length before transferring.
     pub(super) pixel_values: Tensor,
     /// Patch-grid dimensions of the image `(height_patches, width_patches)`.
     pub(super) spatial_shape: [i64; 2],
 }
 
 impl ImageProcessor {
-    pub(super) fn new(device: Device) -> Self {
-        Self { device }
+    pub(super) fn new() -> Self {
+        Self
     }
 
     pub(super) fn preprocess(&self, image: &DynamicImage) -> Result<ImageInput> {
@@ -70,7 +69,6 @@ impl ImageProcessor {
         // [0, 255] to [-1, 1].
         let patch = patch_size;
         let pixel_values = Tensor::from_slice(image.as_raw())?
-            .to(self.device)?
             .reshape([patch_height, patch, patch_width, patch, 3])?
             .permute([0, 2, 1, 3, 4])?
             .reshape([patch_height * patch_width, -1])?
