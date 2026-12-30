@@ -7,7 +7,6 @@ use anyhow::Result;
 use image::RgbaImage;
 use koharu_scene::{Blend, LayerId, MaskMode, Offset, PageId, Projection, Revision};
 use kurbo::{Affine, Rect, Shape as _};
-use vello_gpu::ResetOptions;
 
 use crate::{Drawing, Gpu, pixels::check_size, text::ResolvedText};
 
@@ -420,16 +419,13 @@ impl Frame {
         let gpu = Gpu::get()?;
         let side = PIECE.min(gpu.largest_texture());
         let mut image = RgbaImage::new(width, height);
-        // One drawing for all the pieces, so an image past `TEXTURE_BYTES`,
-        // which isn't kept, uploads once.
+        // One drawing for all the pieces, reusing `vello.textures` across
+        // adjacent pieces while resetting per-piece bindings to cap GPU memory.
         let mut drawing = gpu.drawing(side as u16, side as u16);
         for top in (0..height).step_by(side as usize) {
             for left in (0..width).step_by(side as usize) {
                 let (width, height) = (side.min(width - left), side.min(height - top));
-                drawing.scene.reset_with(ResetOptions {
-                    size: Some((width as u16, height as u16)),
-                    shrink: false,
-                });
+                drawing.reset(width as u16, height as u16);
                 self.paint(
                     Affine::translate((-f64::from(left), -f64::from(top))) * to_output,
                     Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
@@ -663,5 +659,67 @@ mod tests {
         assert_eq!(at(&frame.without(&[square])), [255; 4]);
         let unknown = LayerId(koharu_scene::Uuid::now_v7());
         assert_eq!(at(&frame.without(&[unknown])), [255, 0, 0, 255]);
+    }
+
+    /// A chunked raster painted at a fractional scale has zero antialiasing
+    /// conflation seam across interior 4096-pixel chunk boundaries.
+    #[test]
+    fn chunked_pixels_have_no_seam_at_fractional_scale() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let mut session =
+            Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())
+                .expect("a project");
+        let ops = vec![
+            json!({"op": "add_page", "id": "$page", "index": 0, "size": {"width": 32, "height": 10_000}}),
+            json!({"op": "add_layer", "id": "$paper", "page": "$page", "index": 0, "layer": {"kind": "raster"}}),
+        ];
+        let mut ops: Vec<Op> = ops
+            .into_iter()
+            .map(|op| serde_json::from_value(op).expect("an op"))
+            .collect();
+        let green = [0u8, 255, 0, 255].repeat(32 * 10_000);
+        ops.push(Op::WritePixels {
+            layer: Ref::try_from("$paper".to_owned()).expect("a label"),
+            rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 10_000,
+            },
+            pixels: green,
+        });
+        let change = session
+            .apply(Edit {
+                label: "test".into(),
+                ops,
+            })
+            .expect("an edit");
+        let Ok(gpu) = Gpu::get() else {
+            eprintln!("skipped without a GPU");
+            return;
+        };
+        let frame = Renderer::new()
+            .render(&session, change.pages.added[0])
+            .expect("a frame");
+        let mut drawing = gpu.drawing(32, 64);
+        let scale = 0.7;
+        let top_y = 4096.0 * scale - 32.0;
+        frame
+            .paint(
+                Affine::translate((0.0, -top_y)) * Affine::scale(scale),
+                Rect::new(0.0, 0.0, 22.0, 64.0),
+                &mut drawing,
+            )
+            .expect("painted");
+        let seam = drawing.read().expect("seam pixels");
+        for y in 0..64 {
+            for x in 2..20 {
+                assert_eq!(
+                    seam.get_pixel(x, y).0,
+                    [0, 255, 0, 255],
+                    "unexpected seam pixel at ({x}, {y})"
+                );
+            }
+        }
     }
 }

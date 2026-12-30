@@ -131,25 +131,79 @@ impl<'n> Painter<'_, '_, 'n> {
             Content::Pixels(pixels) => {
                 let transform = affine()?;
                 let scale = transform.determinant().abs().sqrt();
-                let (level, to_layer) = pixels.level(scale, self.drawing.gpu.largest_texture());
-                let image = self.drawing.image(&level)?;
-                let scene = &mut self.drawing.scene;
-                scene.set_transform(transform * to_layer);
-                scene.set_paint(PaintType::Image(Image {
-                    image,
-                    sampler: ImageSampler {
-                        x_extend: Extend::Pad,
-                        y_extend: Extend::Pad,
-                        quality: ImageQuality::Medium,
-                        alpha: 1.0,
-                    },
-                }));
-                // A level may reach past the image.
-                scene.fill_rect(
-                    &to_layer
-                        .inverse()
-                        .transform_rect_bbox(pixels.bounds(Affine::IDENTITY)),
-                );
+                let largest = self.drawing.gpu.largest_texture();
+                let multi = pixels.chunks().len() > 1;
+                let coeffs = transform.as_coeffs();
+                let axis_aligned =
+                    coeffs[1] == 0.0 && coeffs[2] == 0.0 && coeffs[0] != 0.0 && coeffs[3] != 0.0;
+                let (sx, sy, tx, ty) = (coeffs[0], coeffs[3], coeffs[4], coeffs[5]);
+                for chunk in pixels.chunks() {
+                    let bounds = chunk.bounds();
+                    if transform
+                        .transform_rect_bbox(bounds)
+                        .inflate(2.0, 2.0)
+                        .intersect(self.clip)
+                        .area()
+                        <= 0.0
+                    {
+                        continue;
+                    }
+                    let (level, to_layer) = chunk.level(scale, largest);
+                    let combined = transform * to_layer;
+                    let fill = if multi && axis_aligned {
+                        // Snap interior chunk seams to integer output pixels so adjacent
+                        // chunks meet without an antialiasing gap or double-compositing.
+                        let map_x = |x: f64, interior: bool| {
+                            let out = sx * x + tx;
+                            if interior { out.round() } else { out }
+                        };
+                        let map_y = |y: f64, interior: bool| {
+                            let out = sy * y + ty;
+                            if interior { out.round() } else { out }
+                        };
+                        let x0 = map_x(bounds.x0, chunk.col > 0);
+                        let x1 = map_x(bounds.x1, chunk.col + 1 < pixels.cols);
+                        let y0 = map_y(bounds.y0, chunk.row > 0);
+                        let y1 = map_y(bounds.y1, chunk.row + 1 < pixels.rows);
+                        let out_rect = Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                        if out_rect.area() <= 0.0 || out_rect.intersect(self.clip).area() <= 0.0 {
+                            continue;
+                        }
+                        combined.inverse().transform_rect_bbox(out_rect)
+                    } else {
+                        let mut rect = bounds;
+                        if multi && pixels.opaque && scale > 0.0 {
+                            let pad = 0.5 / scale;
+                            if chunk.col > 0 {
+                                rect.x0 -= pad;
+                            }
+                            if chunk.col + 1 < pixels.cols {
+                                rect.x1 += pad;
+                            }
+                            if chunk.row > 0 {
+                                rect.y0 -= pad;
+                            }
+                            if chunk.row + 1 < pixels.rows {
+                                rect.y1 += pad;
+                            }
+                        }
+                        to_layer.inverse().transform_rect_bbox(rect)
+                    };
+                    let image = self.drawing.image(&level)?;
+                    let scene = &mut self.drawing.scene;
+                    scene.set_transform(combined);
+                    scene.set_paint(PaintType::Image(Image {
+                        image,
+                        sampler: ImageSampler {
+                            x_extend: Extend::Pad,
+                            y_extend: Extend::Pad,
+                            quality: ImageQuality::Medium,
+                            alpha: 1.0,
+                        },
+                    }));
+                    // A level may reach past the chunk.
+                    scene.fill_rect(&fill);
+                }
             }
             Content::Coverage(shape) => {
                 let scene = &mut self.drawing.scene;

@@ -15,12 +15,18 @@ use kurbo::{Affine, Rect, Vec2};
 use rayon::prelude::*;
 use vello_gpu::{PixelMetadata, Pixmap, peniko::ImageAlphaType};
 
-/// The longest side of a surface the renderer draws or decodes.
-const MAX_SIDE: u32 = 32_768;
+/// The longest side of a surface the renderer draws or decodes (2¹⁸, enough
+/// for tall webtoon strips while rejecting degenerate 1×N surfaces).
+const MAX_SIDE: u32 = 262_144;
 
 /// The most pixels a surface the renderer draws or decodes has, a gigabyte of
 /// RGBA.
 const MAX_PIXELS: u64 = 1 << 28;
+
+/// The longest side of one uploaded pixel chunk. Power of two so mip halving
+/// lands on exact integer coordinates at every interior seam, and within both
+/// `vello_gpu::Pixmap`'s `u16` side limit and every GPU's 2D texture limit.
+const MAX_CHUNK: u32 = 4096;
 
 /// The smallest level kept: a view zoomed out further samples it.
 const SMALLEST: u32 = 512;
@@ -50,28 +56,32 @@ pub fn image_reader(bytes: &[u8]) -> io::Result<ImageReader<Cursor<&[u8]>>> {
     Ok(reader)
 }
 
-/// One layer's pixels, placed at `origin` in the layer's own pixel space.
-pub(crate) struct Pixels {
+/// One chunk of a layer's pixels, at most `MAX_CHUNK` on a side, with its
+/// halved levels built lazily when a view first needs them.
+pub(crate) struct PixelChunk {
+    pub col: u32,
+    pub row: u32,
     pub origin: Offset,
     pub width: u32,
     pub height: u32,
-    /// Level 0 holds the pixels as given; the others are built when a view
-    /// first needs them.
+    /// Level 0 holds the chunk's pixels as given; the others are built when a
+    /// view first needs them.
     levels: Vec<OnceLock<Arc<Pixmap>>>,
 }
 
-impl Pixels {
-    /// `image`, straight-alpha RGBA, placed at `origin`.
-    pub fn new(origin: Offset, image: RgbaImage) -> Self {
-        let (width, height) = image.dimensions();
-        let count = (width.max(height).max(1) as f64 / f64::from(SMALLEST))
-            .log2()
-            .ceil()
-            .max(0.0) as usize
-            + 1;
+impl PixelChunk {
+    fn new(
+        col: u32,
+        row: u32,
+        origin: Offset,
+        width: u32,
+        height: u32,
+        count: usize,
+        raw: Vec<u8>,
+    ) -> Self {
         let levels: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
         let pixmap = Pixmap::from_parts(
-            image.into_raw(),
+            raw,
             width as u16,
             height as u16,
             PixelMetadata {
@@ -81,6 +91,8 @@ impl Pixels {
         );
         let _ = levels[0].set(Arc::new(pixmap));
         Self {
+            col,
+            row,
             origin,
             width,
             height,
@@ -88,18 +100,13 @@ impl Pixels {
         }
     }
 
-    /// Where the pixels land on the page through `transform`.
-    pub fn bounds(&self, transform: Affine) -> Rect {
+    /// Where this chunk lands in the layer's pixel space.
+    pub fn bounds(&self) -> Rect {
         let origin = Vec2::from(self.origin).to_point();
-        transform.transform_rect_bbox(Rect::from_points(
+        Rect::from_points(
             origin,
             origin + Vec2::new(f64::from(self.width), f64::from(self.height)),
-        ))
-    }
-
-    /// What the full-size pixels and their levels take, for the cache.
-    pub fn bytes(&self) -> u64 {
-        u64::from(self.width) * u64::from(self.height) * 4 * 4 / 3
+        )
     }
 
     /// The level whose scale is the smallest at or above `scale`, output
@@ -123,6 +130,111 @@ impl Pixels {
         self.levels[index]
             .get_or_init(|| Arc::new(half(&self.nth(index - 1))))
             .clone()
+    }
+}
+
+/// One layer's pixels, placed at `origin` in the layer's own pixel space,
+/// partitioned into `MAX_CHUNK`-bounded chunks when wider or taller than
+/// `MAX_CHUNK`.
+pub(crate) struct Pixels {
+    pub origin: Offset,
+    pub width: u32,
+    pub height: u32,
+    pub cols: u32,
+    pub rows: u32,
+    /// Whether every pixel in a multi-chunk surface has full alpha.
+    pub opaque: bool,
+    chunks: Vec<PixelChunk>,
+}
+
+impl Pixels {
+    /// `image`, straight-alpha RGBA, placed at `origin`.
+    pub fn new(origin: Offset, image: RgbaImage) -> Self {
+        let (width, height) = image.dimensions();
+        let count = (width.max(height).max(1) as f64 / f64::from(SMALLEST))
+            .log2()
+            .ceil()
+            .max(0.0) as usize
+            + 1;
+        if width <= MAX_CHUNK && height <= MAX_CHUNK {
+            let chunk = PixelChunk::new(0, 0, origin, width, height, count, image.into_raw());
+            return Self {
+                origin,
+                width,
+                height,
+                cols: 1,
+                rows: 1,
+                opaque: false,
+                chunks: vec![chunk],
+            };
+        }
+        let cols = width.div_ceil(MAX_CHUNK);
+        let rows = height.div_ceil(MAX_CHUNK);
+        let raw = image.into_raw();
+        let opaque = raw.par_chunks_exact(4).all(|pixel| pixel[3] == u8::MAX);
+        let stride = width as usize * 4;
+        let chunks = (0..rows * cols)
+            .into_par_iter()
+            .map(|index| {
+                let col = index % cols;
+                let row = index / cols;
+                let x0 = col * MAX_CHUNK;
+                let y0 = row * MAX_CHUNK;
+                let cw = MAX_CHUNK.min(width - x0);
+                let ch = MAX_CHUNK.min(height - y0);
+                let data = if cols == 1 {
+                    raw[y0 as usize * stride..(y0 + ch) as usize * stride].to_vec()
+                } else {
+                    let row_bytes = cw as usize * 4;
+                    let mut buf = Vec::with_capacity(row_bytes * ch as usize);
+                    for y in y0..y0 + ch {
+                        let start = y as usize * stride + x0 as usize * 4;
+                        buf.extend_from_slice(&raw[start..start + row_bytes]);
+                    }
+                    buf
+                };
+                PixelChunk::new(
+                    col,
+                    row,
+                    Offset {
+                        x: origin.x + x0 as i32,
+                        y: origin.y + y0 as i32,
+                    },
+                    cw,
+                    ch,
+                    count,
+                    data,
+                )
+            })
+            .collect();
+        Self {
+            origin,
+            width,
+            height,
+            cols,
+            rows,
+            opaque,
+            chunks,
+        }
+    }
+
+    /// The chunks covering this surface.
+    pub fn chunks(&self) -> &[PixelChunk] {
+        &self.chunks
+    }
+
+    /// Where the pixels land on the page through `transform`.
+    pub fn bounds(&self, transform: Affine) -> Rect {
+        let origin = Vec2::from(self.origin).to_point();
+        transform.transform_rect_bbox(Rect::from_points(
+            origin,
+            origin + Vec2::new(f64::from(self.width), f64::from(self.height)),
+        ))
+    }
+
+    /// What the full-size pixels and their levels take, for the cache.
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4 * 4 / 3
     }
 }
 
@@ -330,10 +442,39 @@ mod tests {
     #[test]
     fn a_halved_odd_side_repeats_its_last_column() {
         let image = RgbaImage::from_pixel(3, 2, image::Rgba([200, 100, 50, 255]));
-        let half = half(&Pixels::new(Offset::default(), image).nth(0));
+        let half = half(&Pixels::new(Offset::default(), image).chunks()[0].nth(0));
         assert_eq!((half.width(), half.height()), (2, 1));
         let pixels = half.data_as_u8_slice();
         assert_eq!(pixels[..4], [200, 100, 50, 255]);
         assert_eq!(pixels[4..], [200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn tall_webtoon_surfaces_pass_size_check_and_split_into_chunks() {
+        assert!(check_size(1115, 57_600).is_ok());
+        assert!(check_size(1115, 64_000).is_ok());
+        assert!(check_size(800, 150_000).is_ok());
+        assert!(check_size(0, 100).is_err());
+        assert!(check_size(1, MAX_SIDE + 1).is_err());
+        assert!(check_size(20_000, 20_000).is_err());
+
+        // Tall strip splits cleanly along MAX_CHUNK rows without exceeding u16.
+        let tall = RgbaImage::from_pixel(4, 10_000, image::Rgba([10, 20, 30, 255]));
+        let pixels = Pixels::new(Offset { x: 2, y: 5 }, tall);
+        assert_eq!((pixels.cols, pixels.rows), (1, 3));
+        assert!(pixels.opaque);
+        assert_eq!(pixels.chunks().len(), 3);
+        assert_eq!(
+            (pixels.chunks()[0].origin, pixels.chunks()[0].height),
+            (Offset { x: 2, y: 5 }, 4096)
+        );
+        assert_eq!(
+            (pixels.chunks()[1].origin, pixels.chunks()[1].height),
+            (Offset { x: 2, y: 5 + 4096 }, 4096)
+        );
+        assert_eq!(
+            (pixels.chunks()[2].origin, pixels.chunks()[2].height),
+            (Offset { x: 2, y: 5 + 8192 }, 1808)
+        );
     }
 }

@@ -3,13 +3,12 @@
 //! its file embeds, as Photoshop and browsers read it; a file with none is
 //! sRGB.
 
-use std::io::Cursor;
-
 use anyhow::Result;
 use image::{
-    ExtendedColorType, ImageDecoder as _, ImageEncoder as _, ImageReader,
+    ExtendedColorType, ImageDecoder as _, ImageEncoder as _,
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
+use koharu_renderer::image_reader;
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 
 /// The encoded `image` in sRGB: its pixels converted from the profile it
@@ -22,9 +21,7 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 /// rather than becoming a larger PNG.
 pub fn to_srgb(image: Vec<u8>) -> Result<Vec<u8>> {
     let (icc, color) = {
-        let mut decoder = ImageReader::new(Cursor::new(&image))
-            .with_guessed_format()?
-            .into_decoder()?;
+        let mut decoder = image_reader(&image)?.into_decoder()?;
         (decoder.icc_profile()?, decoder.color_type())
     };
     let Some(profile) = icc.and_then(|icc| ColorProfile::new_from_slice(&icc).ok()) else {
@@ -45,7 +42,7 @@ pub fn to_srgb(image: Vec<u8>) -> Result<Vec<u8>> {
     ) else {
         return Ok(image);
     };
-    let decoded = image::load_from_memory(&image)?;
+    let decoded = image_reader(&image)?.decode()?;
     let (width, height) = (decoded.width(), decoded.height());
     let (source, color) = match layout {
         Layout::Rgb => (decoded.into_rgb8().into_raw(), ExtendedColorType::Rgb8),

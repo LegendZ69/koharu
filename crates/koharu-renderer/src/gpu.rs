@@ -17,8 +17,8 @@ use kurbo::{Affine, Stroke};
 use parking_lot::{Mutex, MutexGuard};
 use vello_gpu::{
     ImageSource, LayersConfig, MemorySettings, Pixmap, RenderOptions, RenderSettings, RenderTarget,
-    RenderTargetConfig, Renderer, Resources, Scene, SizeU16, TextureBindings, TextureId,
-    TextureRegion,
+    RenderTargetConfig, Renderer, ResetOptions, Resources, Scene, SizeU16, TextureBindings,
+    TextureId, TextureRegion,
 };
 use wgpu::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, TexelCopyBufferInfo,
@@ -351,6 +351,18 @@ pub struct Drawing<'a> {
 }
 
 impl Drawing<'_> {
+    /// Resets the scene for the next piece of a multi-piece rasterization and
+    /// drops per-piece texture bindings so chunks evicted from the GPU cache
+    /// aren't pinned across a very tall strip.
+    pub(crate) fn reset(&mut self, width: u16, height: u16) {
+        self.scene.reset_with(ResetOptions {
+            size: Some((width, height)),
+            shrink: false,
+        });
+        self.bindings = TextureBindings::new();
+        self.images.clear();
+    }
+
     /// Renders into a texture the scene's size and reads it back as
     /// straight-alpha RGBA.
     pub(crate) fn read(mut self) -> Result<RgbaImage> {

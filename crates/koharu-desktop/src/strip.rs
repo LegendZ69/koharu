@@ -8,13 +8,12 @@
 //! cuts near a set height at rows with no edge:
 //! https://github.com/MechTechnology/SmartStitch/blob/8a80e75ceb22f97acb6e85533d2c2817f84add89/core/detectors/pixel_comparison.py
 
-use std::io::Cursor;
-
 use anyhow::Result;
 use image::{
-    ExtendedColorType, ImageEncoder as _, ImageReader,
+    ExtendedColorType, ImageEncoder as _,
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
+use koharu_renderer::image_reader;
 use koharu_scene::Rect;
 
 /// The height a page is cut under when it can be: the long side the layout
@@ -43,13 +42,11 @@ type Pixel = [u8; 3];
 /// when it's a page itself, or those a long strip, a webtoon's episode in one
 /// image, is cut into.
 pub fn regions(image: &[u8]) -> Result<Option<Vec<Rect>>> {
-    let (width, height) = ImageReader::new(Cursor::new(image))
-        .with_guessed_format()?
-        .into_dimensions()?;
+    let (width, height) = image_reader(image)?.into_dimensions()?;
     if !long(width, height) {
         return Ok(None);
     }
-    let decoded = image::load_from_memory(image)?.into_rgb8();
+    let decoded = image_reader(image)?.decode()?.into_rgb8();
     let (pixels, _) = decoded.as_raw().as_chunks::<3>();
     let mut rows = Rows {
         flat: pixels
@@ -105,7 +102,7 @@ impl Strip {
     /// finished. An image of another width ends the strip before it, as
     /// pages are never resized.
     pub fn push(&mut self, image: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let image = image::load_from_memory(image)?.into_rgb8();
+        let image = image_reader(image)?.decode()?.into_rgb8();
         let mut pages = Vec::new();
         if image.width() != self.width {
             pages = self.finish()?;

@@ -514,6 +514,69 @@ fn a_background_region_draws_only_that_part_of_its_file() {
 }
 
 #[test]
+fn a_tall_strip_page_past_32768_renders_thumbnails_views_and_seams_cleanly() {
+    if !gpu() {
+        return;
+    }
+    // 32×57_600 (taller than the old 32,768 limit): red above 4096, green from
+    // 4096 to 50_000, blue below 50_000, all opaque.
+    let height = 57_600;
+    let strip = image::RgbaImage::from_fn(32, height, |_, y| {
+        if y < 4096 {
+            image::Rgba([255, 0, 0, 255])
+        } else if y < 50_000 {
+            image::Rgba([0, 255, 0, 255])
+        } else {
+            image::Rgba([0, 0, 255, 255])
+        }
+    });
+    let mut bytes = Vec::new();
+    strip
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .expect("a PNG");
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let mut session = Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())
+        .expect("a project");
+    let file = Hash::of(&bytes);
+    let page = apply(
+        &mut session,
+        vec![
+            json!({"op": "add_file", "bytes": bytes}),
+            json!({"op": "add_page", "index": 0, "background": file}),
+        ],
+    )
+    .pages
+    .added[0];
+    let frame = renderer().render(&session, page).expect("a frame");
+
+    // Thumbnail-scale rasterization must succeed and stay opaque at chunk seams.
+    let thumb = frame.rasterize_scaled(8, 512).expect("a thumbnail");
+    assert_eq!(thumb.dimensions(), (8, 512));
+    assert!(
+        thumb.pixels().all(|p| p.0[3] == 255),
+        "thumbnail stays opaque across all chunk seams"
+    );
+    assert_eq!(thumb.get_pixel(4, 10).0, [255, 0, 0, 255]);
+    assert_eq!(thumb.get_pixel(4, 256).0, [0, 255, 0, 255]);
+    assert_eq!(thumb.get_pixel(4, 500).0, [0, 0, 255, 255]);
+
+    // 1:1 crop deep down the strip (y = 49_990..50_010) renders crisp pixels.
+    let crop = frame
+        .rasterize_rect(kurbo::Rect::new(0.0, 49_990.0, 32.0, 50_010.0))
+        .expect("a crop");
+    assert_eq!(crop.dimensions(), (32, 20));
+    assert_eq!(crop.get_pixel(16, 9).0, [0, 255, 0, 255]);
+    assert_eq!(crop.get_pixel(16, 10).0, [0, 0, 255, 255]);
+
+    // Full-resolution rasterization of a 57_600px tall page succeeds across pieces.
+    let full = frame.rasterize().expect("full raster").image;
+    assert_eq!(full.dimensions(), (32, height));
+    assert_eq!(full.get_pixel(16, 4095).0, [255, 0, 0, 255]);
+    assert_eq!(full.get_pixel(16, 4096).0, [0, 255, 0, 255]);
+    assert_eq!(full.get_pixel(16, 57_599).0, [0, 0, 255, 255]);
+}
+
+#[test]
 fn the_background_draws_under_every_layer() {
     if !gpu() {
         return;
